@@ -1,0 +1,5 @@
+go test fuzz v1
+string("prod-hmac-key")
+string("1734000000")
+string("v1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+[]byte("{\"event_id\":\"evt-seed-1\",\"event_type\":\"invoice.paid\",\"source\":\"billing\",\"payload\":{}}")

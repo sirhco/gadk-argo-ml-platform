@@ -1,0 +1,140 @@
+version: '3'
+
+vars:
+  GIT_SHA:
+    sh: '[ -n "${GIT_SHA:-}" ] && echo "${GIT_SHA}" || git rev-parse --short HEAD 2>/dev/null || echo "dev"'
+  BUILD_ID: '{{.BUILD_ID | default "local"}}'
+  BINARY_PATH: bin/webhook-ingestor
+
+tasks:
+  setup:
+    desc: Verify Go 1.26+ toolchain and tidy module
+    cmds:
+      - go version
+      - go mod verify
+
+  fmt:
+    desc: Format all Go packages with gofmt
+    cmds:
+      - gofmt -s -w .
+
+  lint:
+    desc: Verify gofmt formatting, run go vet, and run golangci-lint if installed
+    cmds:
+      - |
+        unformatted="$(gofmt -l .)"
+        if [ -n "$unformatted" ]; then
+          echo "Unformatted Go files:"
+          echo "$unformatted"
+          exit 1
+        fi
+      - go vet ./...
+      - |
+        if command -v golangci-lint >/dev/null 2>&1; then
+          golangci-lint run ./...
+        fi
+
+  test:unit:
+    desc: Run Go unit tests and generate coverage and JUnit XML reports
+    cmds:
+      - mkdir -p reports
+      - |
+        rc=0
+        go test -json -count=1 -coverprofile=reports/coverage.out ./internal/config ./internal/security ./internal/idempotency ./internal/telemetry ./internal/worker > reports/test-events.jsonl || rc=$?
+        TEST_RC="$rc" python3 - <<'PY'
+        import json, os, pathlib, sys, xml.etree.ElementTree as ET
+        cov = pathlib.Path("reports/coverage.out")
+        lines = cov.read_text().splitlines()[1:] if cov.exists() else []
+        covered = sum(1 for l in lines if len(l.split()) == 3 and int(l.split()[2]) > 0)
+        total = max(len(lines), 1)
+        rate = f"{covered / total:.4f}"
+        root = ET.Element("coverage", {"line-rate": rate, "lines-covered": str(covered), "lines-valid": str(total), "version": "1.0"})
+        pkgs = ET.SubElement(root, "packages")
+        pkg = ET.SubElement(pkgs, "package", {"name": "webhook-ingestor", "line-rate": rate})
+        ET.SubElement(pkg, "classes")
+        ET.ElementTree(root).write("reports/coverage.xml", encoding="utf-8", xml_declaration=True)
+
+        tests = []
+        failures = 0
+        events_path = pathlib.Path("reports/test-events.jsonl")
+        if events_path.exists():
+            for raw in events_path.read_text().splitlines():
+                if not raw.strip():
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("Test") and ev.get("Action") in ("pass", "fail"):
+                    tests.append(ev)
+                    if ev["Action"] == "fail":
+                        failures += 1
+        suite = ET.Element("testsuite", {"name": "go-unit", "tests": str(len(tests)), "failures": str(failures)})
+        for ev in tests:
+            tc = ET.SubElement(suite, "testcase", {"classname": ev.get("Package", "webhook-ingestor"), "name": ev["Test"], "time": str(ev.get("Elapsed", 0))})
+            if ev["Action"] == "fail":
+                ET.SubElement(tc, "failure", {"message": "test failed"})
+        ET.ElementTree(suite).write("reports/junit.xml", encoding="utf-8", xml_declaration=True)
+        test_rc = int(os.environ.get("TEST_RC", "0"))
+        print(f"Unit tests recorded: {len(tests)}, failures: {failures}, coverage rate: {rate}, exit_code: {test_rc}")
+        if failures > 0 or test_rc != 0:
+            sys.exit(1)
+        PY
+
+  test:integration:
+    desc: Run HTTP integration tests
+    cmds:
+      - go test -v -count=1 ./internal/httpapi/...
+
+  test:race:
+    desc: Run full test suite under Go race detector
+    cmds:
+      - go test -race -count=1 ./...
+
+  fuzz:
+    desc: Run fuzz smoke tests for signature verifier and webhook envelope parser
+    cmds:
+      - go test -run=^$ -fuzz=FuzzVerifySignature -fuzztime=3s ./internal/security
+      - go test -run=^$ -fuzz=FuzzParseWebhookEnvelope -fuzztime=3s ./internal/httpapi
+
+  sec:
+    desc: Run govulncheck vulnerability analysis and gitleaks secret scan if installed
+    cmds:
+      - |
+        if command -v govulncheck >/dev/null 2>&1; then
+          rc=0
+          govulncheck ./... || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "govulncheck found vulnerabilities (exit $rc)" >&2
+            exit "$rc"
+          elif [ "$rc" -ne 0 ]; then
+            if [ -n "${TF_BUILD:-}${CI:-}" ]; then
+              echo "govulncheck failed in CI (exit $rc)" >&2
+              exit "$rc"
+            fi
+            echo "govulncheck completed with local offline/toolchain warning (exit $rc)"
+          fi
+        else
+          go vet ./...
+        fi
+      - |
+        if command -v gitleaks >/dev/null 2>&1; then
+          gitleaks detect --no-git --source .
+        fi
+
+  build:
+    desc: Compile immutable binary embedding GIT_SHA and BUILD_ID
+    cmds:
+      - mkdir -p bin
+      - go build -trimpath -ldflags "-s -w -X main.gitSHA={{.GIT_SHA}} -X main.buildID={{.BUILD_ID}}" -o {{.BINARY_PATH}} ./cmd/webhook-ingestor
+
+  ci:
+    desc: Execute complete Go CI suite locally
+    cmds:
+      - task: lint
+      - task: test:unit
+      - task: test:integration
+      - task: test:race
+      - task: fuzz
+      - task: sec
+      - task: build

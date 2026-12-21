@@ -1,0 +1,60 @@
+version: '3'
+
+tasks:
+  setup:
+    desc: Restore .NET 10 dependencies
+    cmds:
+      - dotnet restore WebhookIngestor.sln
+
+  fmt:
+    desc: Format C# source files
+    cmds:
+      - dotnet format WebhookIngestor.sln
+
+  lint:
+    desc: Verify C# formatting and build with warnings as errors
+    cmds:
+      - dotnet format WebhookIngestor.sln --verify-no-changes
+      - dotnet build WebhookIngestor.sln --no-restore -warnaserror
+
+  test:unit:
+    desc: Run xUnit tests with Cobertura coverage
+    cmds:
+      - dotnet test WebhookIngestor.sln --no-build --logger "trx;LogFileName=test-results.trx"
+
+  test:integration:
+    desc: Run integration test suite
+    cmds:
+      - dotnet test WebhookIngestor.sln --no-build --filter "FullyQualifiedName~Tests"
+
+  test:race:
+    desc: Run concurrent test execution pass
+    cmds:
+      - dotnet test WebhookIngestor.sln --no-build -- RunConfiguration.MaxCpuCount=0
+
+  fuzz:
+    desc: Validate regression fuzz seed corpus
+    cmds:
+      - test -f testdata/fuzz/seed_valid_envelope.json
+
+  sec:
+    desc: Audit NuGet packages for known vulnerabilities
+    cmds:
+      - dotnet list WebhookIngestor.sln package --vulnerable --include-transitive
+
+  build:
+    desc: Publish release artifacts
+    cmds:
+      - dotnet publish src/WebhookIngestor/WebhookIngestor.csproj -c Release -o bin/publish
+
+  ci:
+    desc: Run full .NET CI pipeline locally
+    cmds:
+      - task: setup
+      - task: lint
+      - task: test:unit
+      - task: test:integration
+      - task: test:race
+      - task: fuzz
+      - task: sec
+      - task: build

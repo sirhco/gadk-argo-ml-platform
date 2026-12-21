@@ -1,0 +1,28 @@
+[package]
+name = "service-starter"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Minimal Production Service Starter (Rust 2024)"
+
+[lib]
+name = "service_starter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "service"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+hex = "0.4"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

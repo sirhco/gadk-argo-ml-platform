@@ -1,0 +1,49 @@
+# Build artifacts & reports
+bin/
+dist/
+build/
+out/
+reports/
+coverage.out
+coverage.xml
+junit.xml
+sbom.cdx.json
+
+# Go
+*.test
+*.prof
+
+# Rust
+stacks/rust/target/
+target/
+stacks/rust/fuzz/target/
+stacks/rust/fuzz/artifacts/
+
+# .NET
+**/bin/
+**/obj/
+*.user
+*.suo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / TypeScript
+node_modules/
+*.tsbuildinfo
+
+# OS / Editor / Local Agent State
+.DS_Store
+.idea/
+.vscode/
+*.swp
+.env
+.env.local
+.agent-memory/
+.orchestration/
+.worktrees/

@@ -1,0 +1,121 @@
+version: '3'
+
+vars:
+  GIT_SHA:
+    sh: '[ -n "${GIT_SHA:-}" ] && echo "${GIT_SHA}" || git rev-parse --short HEAD 2>/dev/null || echo "dev"'
+  BUILD_ID: '{{.BUILD_ID | default "local"}}'
+  BINARY_PATH: bin/service
+
+tasks:
+  setup:
+    desc: Verify Go 1.26+ toolchain and module
+    cmds:
+      - go version
+      - go mod verify
+
+  fmt:
+    desc: Format all Go packages with gofmt
+    cmds:
+      - gofmt -s -w .
+
+  lint:
+    desc: Verify formatting and run go vet
+    cmds:
+      - |
+        unformatted="$(gofmt -l .)"
+        if [ -n "$unformatted" ]; then
+          echo "Unformatted Go files:"
+          echo "$unformatted"
+          exit 1
+        fi
+      - go vet ./...
+
+  test:unit:
+    desc: Run Go unit tests and generate JUnit/Cobertura reports
+    cmds:
+      - mkdir -p reports
+      - |
+        rc=0
+        go test -json -count=1 -coverprofile=reports/coverage.out ./internal/... > reports/test-events.jsonl || rc=$?
+        TEST_RC="$rc" python3 - <<'PY'
+        import json, os, pathlib, sys, xml.etree.ElementTree as ET
+        cov = pathlib.Path("reports/coverage.out")
+        lines = cov.read_text().splitlines()[1:] if cov.exists() else []
+        covered = sum(1 for l in lines if len(l.split()) == 3 and int(l.split()[2]) > 0)
+        total = max(len(lines), 1)
+        rate = f"{covered / total:.4f}"
+        root = ET.Element("coverage", {"line-rate": rate, "lines-covered": str(covered), "lines-valid": str(total), "version": "1.0"})
+        pkgs = ET.SubElement(root, "packages")
+        pkg = ET.SubElement(pkgs, "package", {"name": "service-starter", "line-rate": rate})
+        ET.SubElement(pkg, "classes")
+        ET.ElementTree(root).write("reports/coverage.xml", encoding="utf-8", xml_declaration=True)
+        tests, failures = [], 0
+        for raw in pathlib.Path("reports/test-events.jsonl").read_text().splitlines():
+            if not raw.strip():
+                continue
+            ev = json.loads(raw)
+            if ev.get("Test") and ev.get("Action") in ("pass", "fail"):
+                tests.append(ev)
+                if ev["Action"] == "fail":
+                    failures += 1
+        suite = ET.Element("testsuite", {"name": "go-unit", "tests": str(len(tests)), "failures": str(failures)})
+        for ev in tests:
+            tc = ET.SubElement(suite, "testcase", {"classname": ev.get("Package", "service-starter"), "name": ev["Test"], "time": str(ev.get("Elapsed", 0))})
+            if ev["Action"] == "fail":
+                ET.SubElement(tc, "failure", {"message": "test failed"})
+        ET.ElementTree(suite).write("reports/junit.xml", encoding="utf-8", xml_declaration=True)
+        test_rc = int(os.environ.get("TEST_RC", "0"))
+        if failures > 0 or test_rc != 0:
+            sys.exit(1)
+        PY
+
+  test:integration:
+    desc: Run HTTP integration tests
+    cmds:
+      - go test -v -count=1 ./internal/service/...
+
+  test:race:
+    desc: Run full test suite under Go race detector
+    cmds:
+      - go test -race -count=1 ./...
+
+  fuzz:
+    desc: Run fuzz smoke tests for request parser
+    cmds:
+      - go test -run=^$ -fuzz=FuzzParseEchoRequest -fuzztime=3s ./internal/service
+
+  sec:
+    desc: Run vulnerability and secret checks
+    cmds:
+      - |
+        if command -v govulncheck >/dev/null 2>&1; then
+          rc=0
+          govulncheck ./... || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            exit "$rc"
+          elif [ "$rc" -ne 0 ]; then
+            if [ -n "${TF_BUILD:-}${CI:-}" ]; then
+              exit "$rc"
+            fi
+            echo "govulncheck completed with local offline/toolchain warning (exit $rc)"
+          fi
+        else
+          go vet ./...
+        fi
+
+  build:
+    desc: Build release binary embedding GIT_SHA and BUILD_ID
+    cmds:
+      - mkdir -p bin
+      - go build -trimpath -ldflags "-s -w -X main.gitSHA={{.GIT_SHA}} -X main.buildID={{.BUILD_ID}}" -o {{.BINARY_PATH}} ./cmd/service
+
+  ci:
+    desc: Run full Go CI pipeline locally
+    cmds:
+      - task: lint
+      - task: test:unit
+      - task: test:integration
+      - task: test:race
+      - task: fuzz
+      - task: sec
+      - task: build

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"event_id\":\"evt-seed-1\",\"event_type\":\"order.created\",\"source\":\"billing\",\"payload\":{\"amount\":100}}")

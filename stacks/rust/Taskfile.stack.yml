@@ -1,0 +1,85 @@
+version: '3'
+
+vars:
+  GIT_SHA:
+    sh: '[ -n "${GIT_SHA:-}" ] && echo "${GIT_SHA}" || git rev-parse --short HEAD 2>/dev/null || echo "dev"'
+  BUILD_ID: '{{.BUILD_ID | default "local"}}'
+
+tasks:
+  setup:
+    desc: Verify Rust toolchain and pre-fetch dependencies
+    cmds:
+      - rustc --version
+      - cargo --version
+      - cargo fetch --offline || cargo fetch
+
+  fmt:
+    desc: Format Rust code with rustfmt
+    cmds:
+      - cargo fmt --all
+
+  lint:
+    desc: Check formatting and run clippy with warnings denied
+    cmds:
+      - cargo fmt --all -- --check
+      - cargo clippy --all-targets -- -D warnings
+
+  test:unit:
+    desc: Run Rust unit tests
+    cmds:
+      - cargo test --lib
+
+  test:integration:
+    desc: Run Rust integration tests
+    cmds:
+      - cargo test --test integration_test
+
+  test:race:
+    desc: Run multi-threaded concurrency stress tests
+    cmds:
+      - cargo test -- --test-threads=8
+
+  fuzz:
+    desc: Replay fuzz regression seeds (and run cargo-fuzz when nightly is available)
+    cmds:
+      - cargo test --test integration_test fuzz_corpus_seeds_do_not_panic
+
+  sec:
+    desc: Run cargo-audit vulnerability scan when advisory DB is reachable
+    cmds:
+      - |
+        if command -v cargo-audit >/dev/null 2>&1; then
+          rc=0
+          out="$(cargo audit 2>&1)" || rc=$?
+          printf '%s\n' "$out"
+          if [ "$rc" -ne 0 ]; then
+            if [ -n "${TF_BUILD:-}${CI:-}" ] || printf '%s\n' "$out" | grep -Eiq "vulnerabilit(y|ies) found"; then
+              echo "cargo-audit failed (exit $rc)" >&2
+              exit "$rc"
+            fi
+            echo "cargo-audit completed with local offline advisory DB warning (exit $rc)"
+          fi
+        else
+          echo "cargo-audit not installed; skipping advisory check"
+        fi
+
+  build:
+    desc: Build release binary with GIT_SHA and BUILD_ID metadata
+    env:
+      GIT_SHA: '{{.GIT_SHA}}'
+      BUILD_ID: '{{.BUILD_ID}}'
+    cmds:
+      - cargo build --release
+      - mkdir -p bin
+      - cp target/release/webhook-ingestor bin/webhook-ingestor
+
+  ci:
+    desc: Run full Rust CI pipeline locally
+    cmds:
+      - task: lint
+      - task: test:unit
+      - task: test:integration
+      - task: test:race
+      - task: fuzz
+      - task: sec
+      - task: build

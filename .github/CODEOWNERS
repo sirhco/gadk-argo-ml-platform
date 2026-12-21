@@ -1,0 +1,13 @@
+# Default engineering ownership
+* @platform-engineering
+
+# Operations, alerts, runbooks, and handoff gates require SRE review
+/docs/RUNBOOK.md @platform-sre
+/docs/HANDOFF_ACCEPTANCE.md @platform-sre @platform-security
+/ops/ @platform-sre
+
+# CI/CD, branch governance, and security verification require DevSecOps review
+/.github/ @platform-security
+/.azuredevops/ @platform-security
+/azure-pipelines.yml @platform-security
+/scripts/ @platform-sre @platform-security

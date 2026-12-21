@@ -1,0 +1,82 @@
+version: '3'
+
+vars:
+  STACK: '{{.STACK | default "go"}}'
+  STACK_DIR:
+    sh: |
+      if [ -f Taskfile.stack.yml ]; then
+        echo "."
+      else
+        echo "stacks/{{.STACK}}"
+      fi
+
+tasks:
+  default:
+    desc: List all uniform operational tasks
+    cmds:
+      - task --list
+
+  setup:
+    desc: Initialize active stack toolchain and dependencies
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" setup
+
+  fmt:
+    desc: Format source files for the active stack
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" fmt
+
+  lint:
+    desc: Run formatting and static lint checks for the active stack
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" lint
+
+  test:unit:
+    desc: Run unit tests for the active stack
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" test:unit
+
+  test:integration:
+    desc: Run integration tests for the active stack
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" test:integration
+
+  test:race:
+    desc: Run race/concurrency tests for the active stack
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" test:race
+
+  fuzz:
+    desc: Run fuzz smoke tests and regression seed checks for the active stack
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" fuzz
+
+  sec:
+    desc: Run vulnerability and secret checks for the active stack
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" sec
+
+  build:
+    desc: Build release binary/artifacts for the active stack
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" build
+
+  ci:
+    desc: Execute full CI gate for the active stack (identical to Azure Pipelines)
+    cmds:
+      - task -d "{{.STACK_DIR}}" -t "{{.STACK_DIR}}/Taskfile.stack.yml" ci
+
+  verify-handoff:
+    desc: Validate handoff docs, runbook anchors, fuzz seeds, and Taskfile contracts (pass -- --strict for pre-transfer sign-off gate)
+    cmds:
+      - ./scripts/verify-handoff.sh {{.CLI_ARGS}}
+
+  smoke:
+    desc: "Run live end-to-end smoke test & DLQ drill against SERVICE_URL (default http://127.0.0.1:8080)"
+    cmds:
+      - ./scripts/smoke-test.sh
+
+  init-stack:
+    desc: "Promote a stack to repo root and prune unused stacks/forges (usage: task init-stack -- go --forge github --mode minimal)"
+    cmds:
+      - ./scripts/init-stack.sh {{.CLI_ARGS}}

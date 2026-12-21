@@ -1,0 +1,12 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WebhookIngestor", "src\WebhookIngestor\WebhookIngestor.csproj", "{A1B2C3D4-1111-4444-8888-111111111111}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WebhookIngestor.Tests", "tests\WebhookIngestor.Tests\WebhookIngestor.Tests.csproj", "{A1B2C3D4-2222-4444-8888-222222222222}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+EndGlobal

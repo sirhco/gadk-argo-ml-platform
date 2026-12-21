@@ -1,0 +1,230 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  STACK: go
+  TASK_VERSION: "3.41.0"
+
+jobs:
+  QualityAndLint:
+    name: Quality, Handoff Gate & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            stacks/go/go.mod
+            go.mod
+
+      - name: Install Taskfile CLI
+        run: |
+          sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v${TASK_VERSION}"
+          task --version
+
+      - name: Run handoff readiness verification gate
+        run: task verify-handoff
+
+      - name: Setup active stack toolchain
+        run: task setup
+
+      - name: Run stack formatting and lint checks
+        run: task lint
+
+  UnitAndIntegrationTests:
+    name: Unit, Integration & Race Tests
+    needs: QualityAndLint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            stacks/go/go.mod
+            go.mod
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-${{ hashFiles('stacks/rust/Cargo.lock', 'templates/minimal/rust/Cargo.lock', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Install Taskfile CLI
+        run: sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v${TASK_VERSION}"
+
+      - name: Run unit tests and generate JUnit/Cobertura reports
+        run: task test:unit
+
+      - name: Run integration tests
+        run: task test:integration
+
+      - name: Run race detector tests
+        run: task test:race
+
+      - name: Verify minimal Go template (when in template mode)
+        run: |
+          if [ -d templates/minimal/go ]; then
+            (cd templates/minimal/go && go vet ./... && go test -race ./...)
+          fi
+
+      - name: Upload JUnit and Cobertura reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-${{ env.STACK }}-${{ github.run_id }}
+          path: |
+            **/reports/junit.xml
+            **/reports/coverage.xml
+          if-no-files-found: ignore
+
+  PolyglotStacks:
+    name: Polyglot Stack Matrix Verification
+    needs: QualityAndLint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-${{ hashFiles('stacks/rust/Cargo.lock', 'templates/minimal/rust/Cargo.lock', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Install Taskfile CLI
+        run: sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v${TASK_VERSION}"
+
+      - name: Verify Rust, Python, TypeScript stacks & minimal templates (when in template mode)
+        run: |
+          if [ -d stacks ]; then
+            STACK=rust task lint
+            STACK=rust task test:unit
+            STACK=rust task test:integration
+            STACK=rust task test:race
+            STACK=rust task fuzz
+            STACK=rust task build
+            if [ -d templates/minimal/rust ]; then
+              (cd templates/minimal/rust && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test)
+            fi
+            STACK=python task ci
+            STACK=typescript task ci
+          else
+            echo "Single-stack promoted repository; skipping multi-stack matrix."
+          fi
+
+  FuzzAndSecurity:
+    name: Fuzz Smoke, Vulnerability & Secret Scanning
+    needs: UnitAndIntegrationTests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            stacks/go/go.mod
+            go.mod
+
+      - name: Install Taskfile, govulncheck, and gitleaks
+        run: |
+          sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v${TASK_VERSION}"
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz -C /usr/local/bin gitleaks
+
+      - name: Run fuzz smoke tests
+        run: task fuzz
+
+      - name: Run stack vulnerability and secret checks
+        run: task sec
+
+      - name: Full repository secret scan
+        run: gitleaks detect --no-git --source . --redact
+
+  PackageAndAttest:
+    name: Build Artifact & CycloneDX SBOM Attestation
+    needs: [FuzzAndSecurity, PolyglotStacks]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            stacks/go/go.mod
+            go.mod
+
+      - name: Install Taskfile and Syft SBOM generator
+        run: |
+          sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v${TASK_VERSION}"
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+
+      - name: Build release artifact and CycloneDX SBOM
+        env:
+          GIT_SHA: ${{ github.sha }}
+          BUILD_ID: ${{ github.run_id }}
+        run: |
+          task build
+          mkdir -p dist/release
+          if [ -d "stacks/${STACK}/bin" ]; then
+            cp -R "stacks/${STACK}/bin/." dist/release/
+          elif [ -d "bin" ]; then
+            cp -R bin/. dist/release/
+          fi
+          syft dir:. -o cyclonedx-json=dist/release/sbom.cdx.json
+
+      - name: Publish release binary and CycloneDX SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: webhook-ingestor-${{ env.STACK }}-${{ github.run_id }}
+          path: dist/release

@@ -1,0 +1,29 @@
+{
+  "branch": "refs/heads/main",
+  "policies": {
+    "minimumReviewers": {
+      "enabled": true,
+      "blocking": true,
+      "minimumApproverCount": 2,
+      "creatorVoteCounts": false,
+      "allowDownvotes": false,
+      "resetOnSourcePush": true
+    },
+    "commentResolution": {
+      "enabled": true,
+      "blocking": true
+    },
+    "workItemLinking": {
+      "enabled": true,
+      "blocking": true
+    },
+    "buildValidation": {
+      "enabled": true,
+      "blocking": true,
+      "displayName": "production-blueprint CI",
+      "validDurationMinutes": 720,
+      "queueOnSourceUpdateOnly": true,
+      "manualQueueOnly": false
+    }
+  }
+}

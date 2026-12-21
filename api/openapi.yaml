@@ -1,0 +1,344 @@
+openapi: 3.1.0
+info:
+  title: Idempotent Webhook & Event Ingestion Engine API
+  version: 1.0.0
+  description: >
+    Versioned HTTP/JSON contract for the production-blueprint reference
+    Idempotent Webhook & Event Ingestion Engine. Enforces HMAC-SHA256
+    authentication, replay-window timestamp checks, deterministic idempotency
+    state transitions, bounded worker pool backpressure, and DLQ inspection/replay.
+servers:
+  - url: http://localhost:8080
+    description: Local development instance
+paths:
+  /v1/webhooks/events:
+    post:
+      operationId: ingestWebhookEvent
+      summary: Verify and enqueue an inbound webhook event idempotently
+      parameters:
+        - name: X-Webhook-Signature
+          in: header
+          required: true
+          description: Hex-encoded HMAC-SHA256 signature formatted as v1=<64-lowercase-hex>.
+          schema:
+            type: string
+            pattern: '^v1=[0-9a-f]{64}$'
+        - name: X-Webhook-Timestamp
+          in: header
+          required: true
+          description: Unix epoch timestamp in seconds when the webhook was signed.
+          schema:
+            type: string
+            pattern: '^[0-9]{10,13}$'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Caller-supplied idempotency key (1-128 ASCII chars in [A-Za-z0-9._:-]).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: traceparent
+          in: header
+          required: false
+          description: Optional W3C TraceContext header (00-<32hex>-<16hex>-<2hex>).
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookEventRequest'
+      responses:
+        '202':
+          description: Event accepted and enqueued for asynchronous processing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestResponse'
+        '200':
+          description: Duplicate delivery with matching payload hash; original record returned without re-enqueue.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestResponse'
+        '400':
+          description: Malformed JSON, missing required fields, or invalid Idempotency-Key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing/invalid HMAC-SHA256 signature or timestamp outside replay window.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Idempotency-Key already exists with a different payload SHA-256 hash.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Bounded worker queue is saturated or service is draining.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/events/{idempotency_key}:
+    get:
+      operationId: getEventRecord
+      summary: Retrieve current deterministic idempotency state for an event
+      parameters:
+        - name: idempotency_key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Event record found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventRecord'
+        '404':
+          description: No event found for the given idempotency key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /v1/dlq:
+    get:
+      operationId: listDeadLetterEvents
+      summary: List all events currently in DeadLettered state
+      responses:
+        '200':
+          description: Snapshot of dead-lettered event records.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DLQListResponse'
+  /v1/dlq/{idempotency_key}/replay:
+    post:
+      operationId: replayDeadLetterEvent
+      summary: Transition a DeadLettered event back to Received and re-enqueue for processing
+      parameters:
+        - name: idempotency_key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Dead-lettered event transitioned to Received and enqueued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventRecord'
+        '404':
+          description: Event not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Event exists but is not in DeadLettered state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Worker queue saturated or service draining.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: Liveness probe exposing immutable build provenance
+      responses:
+        '200':
+          description: Service process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /readyz:
+    get:
+      operationId: getReadiness
+      summary: Readiness probe reflecting worker pool and shutdown drain state
+      responses:
+        '200':
+          description: Ready to accept webhook traffic.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyResponse'
+        '503':
+          description: Not ready (draining or worker pool stopped).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyResponse'
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: Prometheus text exposition format metrics
+      responses:
+        '200':
+          description: Metrics snapshot.
+          content:
+            text/plain:
+              schema:
+                type: string
+components:
+  schemas:
+    WebhookEventRequest:
+      type: object
+      required:
+        - event_id
+        - event_type
+        - source
+        - payload
+      properties:
+        event_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        event_type:
+          type: string
+          minLength: 1
+          maxLength: 128
+        source:
+          type: string
+          minLength: 1
+          maxLength: 128
+        payload:
+          type: object
+          additionalProperties: true
+    EventState:
+      type: string
+      enum:
+        - Received
+        - Processing
+        - Succeeded
+        - DeadLettered
+    EventRecord:
+      type: object
+      required:
+        - idempotency_key
+        - event_id
+        - event_type
+        - source
+        - payload_hash
+        - state
+        - attempts
+        - replay_count
+        - created_at
+        - updated_at
+      properties:
+        idempotency_key:
+          type: string
+        event_id:
+          type: string
+        event_type:
+          type: string
+        source:
+          type: string
+        payload_hash:
+          type: string
+        state:
+          $ref: '#/components/schemas/EventState'
+        attempts:
+          type: integer
+          minimum: 0
+        replay_count:
+          type: integer
+          minimum: 0
+        last_error:
+          type: string
+        trace_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    IngestResponse:
+      type: object
+      required:
+        - deduplicated
+        - record
+      properties:
+        deduplicated:
+          type: boolean
+        record:
+          $ref: '#/components/schemas/EventRecord'
+    DLQListResponse:
+      type: object
+      required:
+        - count
+        - items
+      properties:
+        count:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EventRecord'
+    HealthResponse:
+      type: object
+      required:
+        - status
+        - service
+        - git_sha
+        - build_id
+        - uptime_seconds
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        service:
+          type: string
+        git_sha:
+          type: string
+        build_id:
+          type: string
+        uptime_seconds:
+          type: integer
+          minimum: 0
+    ReadyResponse:
+      type: object
+      required:
+        - status
+        - queue_depth
+        - queue_capacity
+      properties:
+        status:
+          type: string
+          enum: [ready, draining]
+        queue_depth:
+          type: integer
+          minimum: 0
+        queue_capacity:
+          type: integer
+          minimum: 1
+    ErrorResponse:
+      type: object
+      required:
+        - code
+        - message
+        - trace_id
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        trace_id:
+          type: string

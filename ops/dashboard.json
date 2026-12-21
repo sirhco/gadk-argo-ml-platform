@@ -1,0 +1,94 @@
+{
+  "uid": "webhook-ingestor-ops",
+  "title": "Idempotent Webhook & Event Ingestion Engine — Operations",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["production-blueprint", "webhooks", "sre"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Inbound Webhook Rate by Status",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (status) (rate(webhook_events_received_total[5m]))",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Processing Latency (p50 / p95 / p99)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(webhook_processing_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(webhook_processing_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(webhook_processing_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Dead-Letter Queue Depth",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "webhook_dlq_depth",
+          "legendFormat": "DLQ Depth"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "gauge",
+      "title": "Worker Queue Utilization",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 8 },
+      "targets": [
+        {
+          "expr": "webhook_worker_queue_depth / clamp_min(webhook_worker_queue_capacity, 1)",
+          "legendFormat": "Queue Ratio"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Signature & Replay Rejections by Reason",
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "sum by (reason) (rate(webhook_signature_failures_total[5m]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Worker Outcomes & Store Errors",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 14 },
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(webhook_events_processed_total[5m]))",
+          "legendFormat": "processed:{{outcome}}"
+        },
+        {
+          "expr": "sum by (operation) (rate(webhook_store_errors_total[5m]))",
+          "legendFormat": "store_err:{{operation}}"
+        }
+      ]
+    }
+  ]
+}

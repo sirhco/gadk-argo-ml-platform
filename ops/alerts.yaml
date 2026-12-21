@@ -1,0 +1,69 @@
+# Backend-neutral SLO & Alert Catalog (OTLP metric contracts).
+# Map these definitions to Azure Monitor Alerts, AWS CloudWatch Alarms, GCP Alerting Policies,
+# Datadog Monitors, or Grafana/Managed Prometheus. Every rule MUST link to a verified
+# docs/RUNBOOK.md#<anchor> enforced by `task verify-handoff`.
+
+service: webhook-ingestor
+telemetry_contract: docs/DATA_CONTRACTS.md
+
+alerts:
+  - name: WebhookHighDLQDepth
+    severity: critical
+    metric: webhook_dlq_depth
+    condition: "value > 10"
+    for: 5m
+    query_example: "webhook_dlq_depth > 10"
+    summary: "Dead-letter queue depth exceeded threshold (> 10 events)"
+    description: "More than 10 webhook events are dead-lettered and require triage and replay."
+    runbook_url: "docs/RUNBOOK.md#high-dlq-depth"
+
+  - name: WebhookSignatureVerificationSpike
+    severity: warning
+    metric: webhook_signature_failures_total
+    condition: "rate(5m) > 5/s"
+    for: 3m
+    query_example: "sum(rate(webhook_signature_failures_total[5m])) > 5"
+    summary: "Elevated webhook HMAC signature or replay-window rejections"
+    description: "Inbound authentication failures exceed 5 requests/second over 5 minutes."
+    runbook_url: "docs/RUNBOOK.md#signature-verification-spikes"
+
+  - name: WebhookUpstreamDBDegradation
+    severity: critical
+    metric: webhook_store_errors_total
+    condition: "rate(5m) > 1/s"
+    for: 2m
+    query_example: "sum(rate(webhook_store_errors_total[5m])) > 1"
+    summary: "Idempotency store errors detected"
+    description: "Store read/write/transition errors exceed 1/s over 5 minutes."
+    runbook_url: "docs/RUNBOOK.md#upstream-db-degradation"
+
+  - name: WebhookSecretRotationMismatch
+    severity: critical
+    metric: webhook_signature_failures_total
+    filter: 'reason="mismatch"'
+    condition: "rate(5m) > 1/s"
+    for: 2m
+    query_example: 'rate(webhook_signature_failures_total{reason="mismatch"}[5m]) > 1'
+    summary: "HMAC signature mismatches indicate secret rotation drift"
+    description: "Sustained signature mismatches detected; initiate dual-secret rotation checks."
+    runbook_url: "docs/RUNBOOK.md#zero-downtime-secret-rotation"
+
+  - name: WebhookElevatedProcessingLatency
+    severity: warning
+    metric: webhook_processing_duration_seconds
+    condition: "p99(5m) > 2s"
+    for: 5m
+    query_example: "histogram_quantile(0.99, sum(rate(webhook_processing_duration_seconds_bucket[5m])) by (le)) > 2"
+    summary: "Webhook handler p99 latency above 2 seconds"
+    description: "Processing latency breached SLO; evaluate recent deployments for rollback."
+    runbook_url: "docs/RUNBOOK.md#azure-devops-pipeline-rollbacks"
+
+  - name: WebhookWorkerQueueSaturation
+    severity: warning
+    metric: webhook_worker_queue_depth
+    condition: "webhook_worker_queue_depth / webhook_worker_queue_capacity > 0.85"
+    for: 3m
+    query_example: "(webhook_worker_queue_depth / clamp_min(webhook_worker_queue_capacity, 1)) > 0.85"
+    summary: "Bounded worker pool queue exceeds 85% capacity"
+    description: "Ingress is nearing or actively returning 503 backpressure responses."
+    runbook_url: "docs/RUNBOOK.md#worker-pool-saturation"

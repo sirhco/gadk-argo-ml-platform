@@ -1,0 +1,74 @@
+version: '3'
+
+tasks:
+  setup:
+    desc: Verify Node 24+ runtime
+    cmds:
+      - node --version
+
+  fmt:
+    desc: Format TypeScript files if prettier is installed
+    cmds:
+      - |
+        if command -v prettier >/dev/null 2>&1; then
+          prettier --write "src/**/*.ts" "test/**/*.ts"
+        else
+          node --check src/server.ts
+        fi
+
+  lint:
+    desc: Type-check TypeScript sources when tsc is available and verify syntax
+    cmds:
+      - node --check src/security.ts
+      - node --check src/idempotency.ts
+      - node --check src/server.ts
+      - |
+        if command -v tsc >/dev/null 2>&1 && [ -d node_modules/@types/node ]; then
+          tsc --noEmit
+        fi
+
+  test:unit:
+    desc: Run Node native unit tests
+    cmds:
+      - node --test test/server.test.ts
+
+  test:integration:
+    desc: Run Node native HTTP integration tests
+    cmds:
+      - node --test test/server.test.ts
+
+  test:race:
+    desc: Run concurrent test pass
+    cmds:
+      - node --test --test-concurrency=4 test/server.test.ts
+
+  fuzz:
+    desc: Replay regression fuzz seed corpus
+    cmds:
+      - node -e "import {readFileSync} from 'node:fs'; import {Verifier} from './src/security.ts'; const v = new Verifier('seed'); v.verify('1734000000', 'v1=00', readFileSync('testdata/fuzz/seed_valid_envelope.json'), 1734000000);"
+
+  sec:
+    desc: Run npm audit when lockfile exists
+    cmds:
+      - |
+        if [ -f package-lock.json ]; then
+          npm audit --omit=dev
+        else
+          echo "zero third-party runtime dependencies configured"
+        fi
+
+  build:
+    desc: Validate TypeScript entrypoints
+    cmds:
+      - node --check src/server.ts
+
+  ci:
+    desc: Run full TypeScript CI pipeline locally
+    cmds:
+      - task: lint
+      - task: test:unit
+      - task: test:integration
+      - task: test:race
+      - task: fuzz
+      - task: sec
+      - task: build

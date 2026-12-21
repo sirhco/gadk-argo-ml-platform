@@ -1,0 +1,189 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  STACK: go
+  GO_VERSION: '1.27.x'
+  GOCACHE: $(Pipeline.Workspace)/.cache/go-build
+  GOMODCACHE: $(Pipeline.Workspace)/.cache/go-mod
+  CARGO_HOME: $(Pipeline.Workspace)/.cache/cargo
+  TASK_VERSION: '3.41.0'
+
+stages:
+  - stage: QualityAndLint
+    displayName: Quality, Handoff Gate & Lint
+    jobs:
+      - job: LintAndGate
+        displayName: Verify Handoff & Run Lint
+        steps:
+          - task: GoTool@0
+            displayName: Use Go $(GO_VERSION)
+            condition: eq(variables['STACK'], 'go')
+            inputs:
+              version: '$(GO_VERSION)'
+
+          - task: Cache@2
+            displayName: Cache build & dependency caches
+            inputs:
+              key: 'deps | "$(Agent.OS)" | "$(STACK)" | stacks/go/go.mod | stacks/rust/Cargo.toml'
+              restoreKeys: |
+                deps | "$(Agent.OS)" | "$(STACK)"
+              path: $(Pipeline.Workspace)/.cache
+
+          - bash: |
+              set -euo pipefail
+              sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v$(TASK_VERSION)"
+              task --version
+            displayName: Install Taskfile CLI
+
+          - bash: task verify-handoff
+            displayName: Run handoff readiness verification gate
+
+          - bash: task setup
+            displayName: Setup active stack toolchain
+
+          - bash: task lint
+            displayName: Run stack formatting and lint checks
+
+  - stage: UnitAndIntegrationTests
+    displayName: Unit, Integration & Race Tests
+    dependsOn: QualityAndLint
+    jobs:
+      - job: TestSuite
+        displayName: Execute Test Suite & Publish Reports
+        steps:
+          - task: GoTool@0
+            displayName: Use Go $(GO_VERSION)
+            condition: eq(variables['STACK'], 'go')
+            inputs:
+              version: '$(GO_VERSION)'
+
+          - task: Cache@2
+            displayName: Restore build & dependency caches
+            inputs:
+              key: 'deps | "$(Agent.OS)" | "$(STACK)" | stacks/go/go.mod | stacks/rust/Cargo.toml'
+              restoreKeys: |
+                deps | "$(Agent.OS)" | "$(STACK)"
+              path: $(Pipeline.Workspace)/.cache
+
+          - bash: |
+              set -euo pipefail
+              sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v$(TASK_VERSION)"
+            displayName: Install Taskfile CLI
+
+          - bash: task test:unit
+            displayName: Run unit tests and generate coverage
+
+          - bash: task test:integration
+            displayName: Run integration tests
+
+          - bash: task test:race
+            displayName: Run race detector tests
+
+          - task: PublishTestResults@2
+            displayName: Publish JUnit test results
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: '**/reports/junit.xml'
+              failTaskOnFailedTests: true
+
+          - task: PublishCodeCoverageResults@2
+            displayName: Publish Cobertura coverage report
+            condition: succeededOrFailed()
+            inputs:
+              summaryFileLocation: '$(System.DefaultWorkingDirectory)/**/reports/coverage.xml'
+
+  - stage: FuzzAndSecurity
+    displayName: Fuzz Smoke, Vulnerability & Secret Scanning
+    dependsOn: UnitAndIntegrationTests
+    jobs:
+      - job: SecurityAndFuzz
+        displayName: Run Fuzzing, Vuln Scan & Gitleaks
+        steps:
+          - task: GoTool@0
+            displayName: Use Go $(GO_VERSION)
+            condition: eq(variables['STACK'], 'go')
+            inputs:
+              version: '$(GO_VERSION)'
+
+          - task: Cache@2
+            displayName: Restore build & dependency caches
+            inputs:
+              key: 'deps | "$(Agent.OS)" | "$(STACK)" | stacks/go/go.mod | stacks/rust/Cargo.toml'
+              restoreKeys: |
+                deps | "$(Agent.OS)" | "$(STACK)"
+              path: $(Pipeline.Workspace)/.cache
+
+          - bash: |
+              set -euo pipefail
+              sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v$(TASK_VERSION)"
+              go install golang.org/x/vuln/cmd/govulncheck@latest
+              echo "##vso[task.prependpath]$(go env GOPATH)/bin"
+              curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz -C /usr/local/bin gitleaks
+            displayName: Install Taskfile, govulncheck, and gitleaks
+
+          - bash: task fuzz
+            displayName: Run fuzz smoke tests
+
+          - bash: task sec
+            displayName: Run stack vulnerability & secret checks
+
+          - bash: gitleaks detect --no-git --source . --redact
+            displayName: Full repository secret scan
+
+  - stage: PackageAndAttest
+    displayName: Build Artifact & CycloneDX SBOM Attestation
+    dependsOn: FuzzAndSecurity
+    jobs:
+      - job: Package
+        displayName: Build Immutable Binary & Generate CycloneDX SBOM
+        steps:
+          - task: GoTool@0
+            displayName: Use Go $(GO_VERSION)
+            condition: eq(variables['STACK'], 'go')
+            inputs:
+              version: '$(GO_VERSION)'
+
+          - task: Cache@2
+            displayName: Restore build & dependency caches
+            inputs:
+              key: 'deps | "$(Agent.OS)" | "$(STACK)" | stacks/go/go.mod | stacks/rust/Cargo.toml'
+              restoreKeys: |
+                deps | "$(Agent.OS)" | "$(STACK)"
+              path: $(Pipeline.Workspace)/.cache
+
+          - bash: |
+              set -euo pipefail
+              sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v$(TASK_VERSION)"
+              curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+            displayName: Install Taskfile and Syft SBOM generator
+
+          - bash: |
+              set -euo pipefail
+              GIT_SHA="$(Build.SourceVersion)" BUILD_ID="$(Build.BuildId)" task build
+              mkdir -p "$(Build.ArtifactStagingDirectory)/release"
+              if [ -d "stacks/$(STACK)/bin" ]; then
+                cp -R "stacks/$(STACK)/bin/." "$(Build.ArtifactStagingDirectory)/release/"
+              elif [ -d "bin" ]; then
+                cp -R "bin/." "$(Build.ArtifactStagingDirectory)/release/"
+              fi
+              syft dir:. -o cyclonedx-json="$(Build.ArtifactStagingDirectory)/release/sbom.cdx.json"
+            displayName: Build release artifact and CycloneDX SBOM
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish release binary and CycloneDX SBOM
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/release'
+              artifact: 'webhook-ingestor-$(STACK)-$(Build.BuildId)'
+              publishLocation: 'pipeline'

@@ -1,0 +1,21 @@
+{
+  "name": "production-blueprint",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "remoteUser": "vscode",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {}
+  },
+  "postCreateCommand": "curl -fsSL https://mise.run | sh && export PATH=\"$HOME/.local/bin:$PATH\" && mise trust && mise install && echo 'eval \"$(~/.local/bin/mise activate bash)\"' >> ~/.bashrc",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "rust-lang.rust-analyzer",
+        "ms-python.python",
+        "ms-dotnettools.csdevkit",
+        "redhat.vscode-yaml",
+        "timonwong.shellcheck"
+      ]
+    }
+  }
+}

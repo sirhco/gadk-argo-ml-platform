@@ -1,0 +1,21 @@
+[package]
+name = "webhook-ingestor-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.webhook-ingestor]
+path = ".."
+
+[[bin]]
+name = "fuzz_verify_signature"
+path = "fuzz_targets/fuzz_verify_signature.rs"
+test = false
+doc = false
+bench = false

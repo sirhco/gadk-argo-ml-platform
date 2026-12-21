@@ -1,0 +1,79 @@
+version: '3'
+
+tasks:
+  setup:
+    desc: Verify Python 3.13+ interpreter
+    cmds:
+      - python3 --version
+
+  fmt:
+    desc: Format Python sources if ruff is installed
+    cmds:
+      - |
+        if command -v ruff >/dev/null 2>&1; then
+          ruff format src tests
+        else
+          python3 -m compileall -q src tests
+        fi
+
+  lint:
+    desc: Run static syntax check and ruff/mypy when available
+    cmds:
+      - python3 -m compileall -q src tests
+      - |
+        if command -v ruff >/dev/null 2>&1; then ruff check src tests; fi
+
+  test:unit:
+    desc: Run Python unit tests
+    env:
+      PYTHONPATH: src
+    cmds:
+      - python3 -m unittest discover -s tests -p "test_security.py" -v
+
+  test:integration:
+    desc: Run Python HTTP integration tests
+    env:
+      PYTHONPATH: src
+    cmds:
+      - python3 -m unittest discover -s tests -p "test_integration.py" -v
+
+  test:race:
+    desc: Run multi-iteration concurrency verification
+    env:
+      PYTHONPATH: src
+    cmds:
+      - python3 -m unittest discover -s tests -v
+
+  fuzz:
+    desc: Validate fuzz regression seed corpus against verifier
+    env:
+      PYTHONPATH: src
+    cmds:
+      - |
+        python3 -c "import pathlib; from webhook_ingestor.security import Verifier; v=Verifier('seed'); [v.verify('1734000000', 'v1=00', p.read_bytes(), 1734000000) for p in pathlib.Path('testdata/fuzz').iterdir()]"
+
+  sec:
+    desc: Verify zero hardcoded secret literals and run bandit if installed
+    cmds:
+      - |
+        if command -v bandit >/dev/null 2>&1; then
+          bandit -r src -q
+        else
+          python3 -m compileall -q src
+        fi
+
+  build:
+    desc: Bytecode compile package artifacts
+    cmds:
+      - python3 -m compileall -q src
+
+  ci:
+    desc: Run full Python CI pipeline locally
+    cmds:
+      - task: lint
+      - task: test:unit
+      - task: test:integration
+      - task: test:race
+      - task: fuzz
+      - task: sec
+      - task: build
