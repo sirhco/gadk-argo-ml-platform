@@ -286,3 +286,38 @@ async fn a_failed_tool_call_is_logged_without_its_arguments() {
     }
     assert!(!logs.contains("private-argument"), "{logs}");
 }
+
+#[tokio::test]
+async fn the_text_of_a_live_session_error_is_not_logged() {
+    let dir = team("{text: hi}");
+    std::fs::write(
+        dir.path().join("bot/deploy.yaml"),
+        "limits: {max_live_sessions: 1}\n",
+    )
+    .unwrap();
+    let addr = free_addr();
+    let child = runner(dir.path(), &["--local", "--listen", &addr])
+        .spawn()
+        .unwrap();
+    let mut child = Running(child);
+    open_session(&addr).await;
+    let mut live = TcpStream::connect(&addr).unwrap();
+    live.write_all(
+        format!("GET /run_live?app_name=bot&user_id=u&session_id=s HTTP/1.1\r\nhost: {addr}\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    // A fake model has no live sessions, so gadk sends its error and logs it.
+    let mut head = [0; 12];
+    live.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 101");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(live);
+    terminate(&child);
+    let logs = logs(&mut child);
+    assert!(!logs.contains("no live sessions"), "{logs}");
+    let warned = logs
+        .lines()
+        .any(|l| l.contains(r#""level":"WARN""#) && l.contains("live session"));
+    assert!(warned, "{logs}");
+}

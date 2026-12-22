@@ -63,6 +63,16 @@ fn service_accounts<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::E
     )
 }
 
+fn drain_delay<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let expected = format!("`drain_delay_seconds` to be at most {MAX_SECONDS}");
+    checked(d, &expected, |s| *s <= MAX_SECONDS)
+}
+
+fn drain_timeout<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let expected = format!("`drain_timeout_seconds` to be at most {MAX_SECONDS}");
+    checked(d, &expected, |s| *s <= MAX_SECONDS)
+}
+
 fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
@@ -355,9 +365,9 @@ pub struct PlatformFile {
     pub listen: SocketAddr,
     pub auth: Option<AuthEntry>,
     pub sessions: Option<SessionsEntry>,
-    #[serde(default = "default_drain_delay")]
+    #[serde(default = "default_drain_delay", deserialize_with = "drain_delay")]
     pub drain_delay_seconds: u64,
-    #[serde(default = "default_drain_timeout")]
+    #[serde(default = "default_drain_timeout", deserialize_with = "drain_timeout")]
     pub drain_timeout_seconds: u64,
 }
 
@@ -443,6 +453,10 @@ const MAX_MODEL_CALLS: u32 = 500;
 /// Far more than one process can serve, and far below where tokio's semaphore panics.
 const MAX_CONCURRENT_RUNS: usize = 10_000;
 
+/// A day, in seconds. Far longer than a run or a drain should take, and far below where adding
+/// the time to a clock panics.
+const MAX_SECONDS: u64 = 86_400;
+
 impl DeployFile {
     /// The file in `agent_dir`, or the defaults when there is none.
     pub fn load(agent_dir: &Path) -> Result<Self, Problem> {
@@ -475,13 +489,18 @@ impl DeployFile {
         for (key, max, ok) in [
             (
                 "max_concurrent_runs",
-                MAX_CONCURRENT_RUNS,
+                MAX_CONCURRENT_RUNS as u64,
                 l.max_concurrent_runs <= MAX_CONCURRENT_RUNS,
             ),
             (
                 "max_model_calls",
-                MAX_MODEL_CALLS as usize,
+                u64::from(MAX_MODEL_CALLS),
                 l.max_model_calls <= MAX_MODEL_CALLS,
+            ),
+            (
+                "run_timeout_seconds",
+                MAX_SECONDS,
+                l.run_timeout_seconds <= MAX_SECONDS,
             ),
         ] {
             if !ok {

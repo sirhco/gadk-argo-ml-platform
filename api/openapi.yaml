@@ -193,9 +193,11 @@ components:
     NotFound: { description: No such session. }
     StoreFailed: { description: The session database failed. The body says why. }
     Busy:
-      description: Every run slot is in use.
+      description: >-
+        Every run slot is in use. Without `Retry-After`, the server shut down during the run,
+        which may have done part of its work.
       headers:
-        Retry-After: { description: Seconds to wait., schema: { type: integer } }
+        Retry-After: { description: Seconds to wait. Only when every slot is in use., schema: { type: integer } }
   schemas:
     RunRequest:
       type: object

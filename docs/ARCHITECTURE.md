@@ -26,7 +26,9 @@ flowchart LR
 | `validate` | Checks a folder without contacting anything |
 | `limits` | Bounds the calls, tokens and time of each run |
 | `cost` | Adds up what an experiment spends |
-| `serve` | The HTTP server, its run slots and its drain |
+| `serve` | The HTTP server and its run slots |
+| `run` | The task that drives one run to its end, whether or not the client reads |
+| `connection` | Connections, their time limits and the drain |
 | `chat` | A conversation without a server |
 | `experiment` | Compares variants and records what was compared |
 | `sessions`, `telemetry`, `metrics` | Stored conversations; logs, traces and metrics |
@@ -46,9 +48,9 @@ The server rereads prompt files every 30 seconds, so a changed Kubernetes Config
 
 ## Shutdown
 
-On SIGTERM, `/readyz` answers 503 at once. The server keeps accepting requests for `drain_delay_seconds`, so load balancers can notice, then lets active runs finish for up to `drain_timeout_seconds`. It sends its remaining telemetry and exits 0.
+On SIGTERM, `/readyz` answers 503 at once. The server keeps accepting requests for `drain_delay_seconds`, so load balancers can notice, then lets active runs and live sessions finish for up to `drain_timeout_seconds`, and ends those that are left within two more seconds. It sends its remaining telemetry and exits 0.
 
-Set the pod's `terminationGracePeriodSeconds` above the sum of both.
+Set the pod's `terminationGracePeriodSeconds` to the sum of both plus at least 10 seconds, for these two and for sending telemetry.
 
 ## Experiments
 

@@ -27,7 +27,7 @@ impl Metrics {
         Self::on(&opentelemetry::global::meter("agent-runtime"), agent)
     }
 
-    fn on(meter: &Meter, agent: &str) -> Self {
+    pub(crate) fn on(meter: &Meter, agent: &str) -> Self {
         Self {
             agent: KeyValue::new("agent", agent.to_owned()),
             runs: meter.u64_counter("agent.runs").build(),

@@ -86,6 +86,8 @@ A run that reaches a limit ends with `limit reached: <name> (<value>)`.
 | `max_total_tokens` | Long conversations or large tool results |
 | `run_timeout_seconds` | A slow or stuck model or tool |
 
+A run also ends when its model replies `without token counts`, because `max_total_tokens` could not be checked. The error names the model. Make its server report `usage`, also in streams, or use another model.
+
 Find the cause in a trace before raising a limit in `deploy.yaml`.
 
 ## Prompt Does Not Change
@@ -120,6 +122,13 @@ Confirm the rollback:
 - *Image.* `git_sha` in the logs is the old one.
 - *Prompt or agent folder.* The files mounted in the pod match the reverted commit. The image has no shell, so read the ConfigMap or volume they come from. Prompts are reread within 60 seconds of the file changing; other files are read only when a pod starts.
 - *Either.* Hold one conversation with `task smoke`, and check that the answer is what the old version gives. Outside local mode, set `TOKEN`, and set `USER_ID` to the token's `sub` unless `act_as_users` is true.
+
+## Shutdown Takes Too Long
+
+A pod that stops serves for `drain_delay_seconds`, then waits up to `drain_timeout_seconds` for active runs and live sessions, then ends them within two seconds. Set `terminationGracePeriodSeconds` to the sum plus at least 10 seconds, or Kubernetes stops the pod before it has sent its telemetry.
+
+- `drain timed out; closing active requests` in the logs: some were still active. Clients of runs got an error that says `the server is shutting down`; live sessions were cut off.
+- `a live session did not close`: it was still connecting to its model. It ends with the process.
 
 ## Rotate a Secret
 

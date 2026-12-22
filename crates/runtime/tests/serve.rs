@@ -5,9 +5,11 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{TeamDir, main_model, token_auth};
+use common::{TeamDir, TestServer, main_model, run_body, token_auth};
 use futures::StreamExt as _;
 use runtime::serve::ServeConfig;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 #[tokio::test]
 async fn sessions_runs_and_health_checks_work() {
@@ -212,19 +214,20 @@ async fn a_failing_model_falls_back_once() {
     assert_eq!((s.calls("main"), s.calls("spare")), (1, 1));
 }
 
+async fn upgrade(s: &TestServer) -> reqwest::Response {
+    s.http
+        .get(s.url("/run_live?app_name=bot&user_id=u&session_id=a"))
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn live_sessions_are_off_unless_allowed() {
-    async fn upgrade(s: &common::TestServer) -> reqwest::Response {
-        s.http
-            .get(s.url("/run_live?app_name=bot&user_id=u&session_id=a"))
-            .header("connection", "upgrade")
-            .header("upgrade", "websocket")
-            .header("sec-websocket-version", "13")
-            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .send()
-            .await
-            .unwrap()
-    }
     let t = TeamDir::new(&main_model("{hang: true}"));
     let s = t.start().await;
     assert_eq!(upgrade(&s).await.status(), 404);
@@ -268,4 +271,218 @@ async fn draining_finishes_active_streams() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// Sends a run request and never reads the answer.
+async fn run_without_reading(s: &TestServer, path: &str, session: &str) -> TcpStream {
+    let body = run_body(session).to_string();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut client = TcpStream::connect(s.addr).await.unwrap();
+    client.write_all((head + &body).as_bytes()).await.unwrap();
+    client
+}
+
+/// Repeats a run until it gets a slot, for up to five seconds.
+async fn run_when_free(s: &TestServer, session: &str) -> String {
+    let started = Instant::now();
+    loop {
+        let r = s.run("/run", session).await;
+        if r.status() != 503 {
+            return r.text().await.unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "no free slot");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_never_reads_does_not_keep_its_slot() {
+    // More than the socket buffers of both sides hold.
+    let big = "x".repeat(20_000_000);
+    for path in ["/run_sse", "/run"] {
+        let t = TeamDir::new(&main_model(&format!("{{text: {big}}}, {{text: done}}")));
+        t.write(
+            "agents/bot/deploy.yaml",
+            "limits: {max_concurrent_runs: 1, run_timeout_seconds: 1}\n",
+        );
+        let cfg = ServeConfig {
+            drain_delay: Duration::ZERO,
+            drain_timeout: Duration::from_millis(200),
+            ..ServeConfig::local()
+        };
+        let mut s = t.start_with(cfg, Duration::ZERO).await;
+        s.session("a").await;
+        s.session("b").await;
+        let _client = run_without_reading(&s, path, "a").await;
+        while s.calls("main") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(run_when_free(&s, "b").await.contains("done"), "{path}");
+        // Nor does it hold up the end of the server.
+        s.stop.take().unwrap().send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), s.task)
+            .await
+            .unwrap_or_else(|_| panic!("{path}: the drain did not end"))
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_timeout_frees_the_slot() {
+    let t = TeamDir::new(&main_model("{hang: true}, {hang: true}, {text: done}"));
+    t.write(
+        "agents/bot/deploy.yaml",
+        "limits: {max_concurrent_runs: 1, run_timeout_seconds: 1}\n",
+    );
+    let s = t.start().await;
+    assert_eq!(s.run_text("/run", "a").await.0, 504);
+    let (_, sse) = s.run_text("/run_sse", "b").await;
+    assert!(last_frame(&sse).contains("run_timeout_seconds"), "{sse}");
+    let (status, body) = s.run_text("/run", "c").await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn the_drain_timeout_ends_active_runs() {
+    let t = TeamDir::new(&main_model("{hang: true}"));
+    let cfg = ServeConfig {
+        drain_delay: Duration::ZERO,
+        drain_timeout: Duration::from_millis(500),
+        ..ServeConfig::local()
+    };
+    let mut s = t.start_with(cfg, Duration::ZERO).await;
+    s.session("a").await;
+    s.session("b").await;
+    let sse = s.run("/run_sse", "a").await;
+    let stop = s.stop.take().unwrap();
+    let (run, ()) = tokio::join!(s.run("/run", "b"), async {
+        while s.calls("main") < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.send(()).unwrap();
+    });
+    assert_eq!(run.status(), 503);
+    assert!(run.text().await.unwrap().contains("shutting down"));
+    let sse = sse.text().await.unwrap();
+    let last = last_frame(&sse);
+    assert!(
+        last.starts_with("event: error") && last.contains("shutting down"),
+        "{sse}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), s.task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn new_runs_are_served_during_the_drain_delay() {
+    let t = TeamDir::new(&main_model("{text: still here}"));
+    let cfg = ServeConfig {
+        drain_delay: Duration::from_millis(800),
+        ..ServeConfig::local()
+    };
+    let mut s = t.start_with(cfg, Duration::ZERO).await;
+    s.stop.take().unwrap().send(()).unwrap();
+    while s.http.get(s.url("/readyz")).send().await.unwrap().status() != 503 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for (path, session) in [("/run", "a"), ("/run_sse", "b")] {
+        let (status, body) = s.run_text(path, session).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(body.contains("still here"), "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn half_a_request_does_not_hold_the_drain() {
+    let t = TeamDir::new(&main_model("{text: hi}"));
+    for sent in ["", "GET /healthz HTTP/1.1\r\nhost:"] {
+        let cfg = ServeConfig {
+            drain_delay: Duration::ZERO,
+            drain_timeout: Duration::from_secs(30),
+            ..ServeConfig::local()
+        };
+        let mut s = t.start_with(cfg, Duration::ZERO).await;
+        let mut client = TcpStream::connect(s.addr).await.unwrap();
+        client.write_all(sent.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s.stop.take().unwrap().send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), s.task)
+            .await
+            .unwrap_or_else(|_| panic!("{sent:?} held the drain"))
+            .unwrap();
+        assert_eq!(client.read(&mut [0; 16]).await.unwrap_or(0), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_live_session_gets_the_drain_timeout() {
+    let t = TeamDir::new(&main_model("{hang: true}"));
+    t.write("agents/bot/deploy.yaml", "limits: {max_live_sessions: 1}\n");
+    let cfg = ServeConfig {
+        drain_delay: Duration::ZERO,
+        drain_timeout: Duration::from_secs(1),
+        ..ServeConfig::local()
+    };
+    let mut s = t.start_with(cfg, Duration::ZERO).await;
+    s.session("a").await;
+    let live = upgrade(&s).await;
+    assert_eq!(live.status(), 101);
+    let started = Instant::now();
+    s.stop.take().unwrap().send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), s.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn replies_without_token_counts_end_the_run() {
+    // Without the check, this agent would go on to max_model_calls.
+    let t = TeamDir::new(&main_model("{text: again, no_tokens: true}"));
+    t.write(
+        "agents/bot/agent.yaml",
+        "agent_class: LoopAgent\nname: bot\nsub_agents: [{config_path: worker.yaml}]\n",
+    );
+    t.write(
+        "agents/bot/worker.yaml",
+        "name: worker\nmodel: main\ninstruction: Go on.\n",
+    );
+    let s = t.start().await;
+    let want = "without token counts, so max_total_tokens cannot be checked";
+    let (status, run) = s.run_text("/run", "a").await;
+    assert_eq!((status, s.calls("main")), (500, 1), "{run}");
+    assert!(run.contains(want) && run.contains("main"), "{run}");
+    let (_, sse) = s.run_text("/run_sse", "b").await;
+    assert_eq!(s.calls("main"), 2);
+    assert!(last_frame(&sse).contains(want), "{sse}");
+}
+
+#[tokio::test]
+async fn parallel_agents_share_one_limit() {
+    let t = TeamDir::new(&main_model("{text: again}"));
+    t.write(
+        "agents/bot/agent.yaml",
+        "agent_class: ParallelAgent\nname: bot\nsub_agents: [{config_path: a.yaml}, {config_path: b.yaml}, {config_path: c.yaml}]\n",
+    );
+    for name in ["a", "b", "c"] {
+        t.write(
+            &format!("agents/bot/{name}.yaml"),
+            &format!("name: {name}\nmodel: main\ninstruction: Go.\n"),
+        );
+    }
+    t.write("agents/bot/deploy.yaml", "limits: {max_model_calls: 2}\n");
+    let s = t.start().await;
+    let want = "limit reached: max_model_calls (2)";
+    let (status, run) = s.run_text("/run", "a").await;
+    assert_eq!((status, s.calls("main")), (500, 2), "{run}");
+    assert!(run.contains(want), "{run}");
+    let (_, sse) = s.run_text("/run_sse", "b").await;
+    assert_eq!(s.calls("main"), 4);
+    assert!(sse.contains(want), "{sse}");
 }

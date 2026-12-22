@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use runtime::config::{
-    DeployFile, ExperimentFile, ModelsFile, PlatformFile, PromptDoc, ToolsFile, read_yaml,
+    DeployFile, ExperimentFile, ModelsFile, PlatformFile, PromptDoc, ToolsFile, parse_yaml,
+    read_yaml,
 };
 use serde::de::DeserializeOwned;
 
@@ -307,6 +308,36 @@ fn concurrent_runs_have_a_maximum() {
             got.contains("limits.max_concurrent_runs: must be at most 10000"),
             "{got}"
         );
+    }
+}
+
+#[test]
+fn times_have_a_maximum() {
+    let dir = tempfile::tempdir().unwrap();
+    for (seconds, ok) in [(86_400, true), (86_401, false), (u64::MAX, false)] {
+        write(
+            dir.path(),
+            "deploy.yaml",
+            &format!("limits: {{run_timeout_seconds: {seconds}}}\n"),
+        );
+        match DeployFile::load(dir.path()) {
+            Ok(_) => assert!(ok, "{seconds}"),
+            Err(e) => {
+                let got = e.to_string();
+                let want = "limits.run_timeout_seconds: must be at most 86400";
+                assert!(!ok && got.contains(want), "{seconds}: {got}");
+            }
+        }
+        for key in ["drain_delay_seconds", "drain_timeout_seconds"] {
+            let text = format!("{key}: {seconds}\n");
+            if ok {
+                assert!(parse_yaml::<PlatformFile>(&text).is_ok(), "{text}");
+            } else {
+                let got = error::<PlatformFile>(&text);
+                let want = format!("`{key}` to be at most 86400");
+                assert!(got.contains(&want), "{text}: {got}");
+            }
+        }
     }
 }
 

@@ -3,31 +3,31 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use futures::{StreamExt as _, stream};
 use gadk_agent::SingleLoader;
 use gadk_engine::runner::PluginConfig;
 use gadk_server::authn::{self, Authenticator};
 use gadk_server::authz;
 use gadk_server::lifecycle::Readiness;
-use gadk_server::rest::{LocalAddr, Server, ServerConfig, Timeout};
+use gadk_server::rest::{Server, ServerConfig, Timeout};
 use gadk_session::SessionService;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot};
 use tracing::Instrument as _;
 
 use crate::agent::AgentBundle;
+use crate::connection::Active;
 use crate::error::Error;
-use crate::limits::{self, limit_message};
+use crate::limits;
 use crate::metrics::Metrics;
+use crate::run::{self, ActiveRun};
 
 pub struct ServeConfig {
     pub sessions: Arc<dyn SessionService>,
@@ -52,7 +52,8 @@ impl ServeConfig {
     }
 }
 
-/// Serves until `shutdown` completes and active requests end or run out of time.
+/// Serves until `shutdown` completes and active requests end or run out of time. Every run has
+/// been reported when it returns.
 pub async fn serve(
     listener: TcpListener,
     bundle: &AgentBundle,
@@ -61,38 +62,20 @@ pub async fn serve(
 ) -> Result<(), Error> {
     let addr = listener.local_addr().map_err(Error::runtime)?;
     let readiness = Readiness::new();
-    let app = router(bundle, &cfg, addr, &readiness)?;
-
-    let (stop, stopped) = oneshot::channel::<()>();
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<LocalAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = stopped.await;
-    });
-    let mut server = tokio::spawn(server.into_future());
+    let active = Active::default();
+    let app = router(bundle, &cfg, addr, &readiness, &active)?;
     readiness.set_ready(true);
     tracing::info!(%addr, "serving");
-
-    tokio::select! {
-        ended = &mut server => {
-            return Err(Error::Runtime(format!("the server stopped: {ended:?}")));
-        }
-        () = shutdown => {}
-    }
-    readiness.set_ready(false);
-    tracing::info!("draining");
-    // Load balancers need time to see the readiness change; keep accepting until they do.
-    tokio::time::sleep(cfg.drain_delay).await;
-    let _ = stop.send(());
-    if tokio::time::timeout(cfg.drain_timeout, &mut server)
-        .await
-        .is_err()
-    {
-        tracing::warn!("drain timed out; closing active requests");
-        server.abort();
-    }
+    let stop = async {
+        shutdown.await;
+        readiness.set_ready(false);
+        tracing::info!("draining");
+        // Load balancers need time to see the readiness change; keep accepting until they do.
+        tokio::time::sleep(cfg.drain_delay).await;
+    };
+    let run_timeout = bundle.limits.run_timeout();
+    active.accept(listener, app, run_timeout, stop).await;
+    active.drain(cfg.drain_timeout).await;
     Ok(())
 }
 
@@ -102,12 +85,13 @@ fn router(
     cfg: &ServeConfig,
     addr: SocketAddr,
     readiness: &Readiness,
+    active: &Active,
 ) -> Result<Router, Error> {
     let limits = &bundle.limits;
     let metrics = Metrics::new(bundle.agent.name());
     let mut api = ServerConfig::new(cfg.sessions.clone());
     api.agent_loader = Some(Arc::new(SingleLoader::new(bundle.agent.clone())));
-    // The guard below ends a run at its deadline and tells the client why.
+    // `run::drive` ends a run at its deadline and tells the client why.
     api.sse_write_timeout = Timeout::Disabled;
     api.plugin_config = PluginConfig {
         plugins: vec![limits::plugin(limits, true, metrics.clone())],
@@ -126,6 +110,7 @@ fn router(
         timeout: limits.run_timeout(),
         live: limits.max_live_sessions > 0,
         metrics,
+        active: active.clone(),
     };
     let mut app = Server::new(api)
         .map_err(Error::runtime)?
@@ -146,6 +131,7 @@ struct Guard {
     timeout: Duration,
     live: bool,
     metrics: Metrics,
+    active: Active,
 }
 
 /// The first path segment when it is the only one. gadk also serves `/run/` as `/run`, so
@@ -157,7 +143,7 @@ fn single_segment(path: &str) -> Option<String> {
     parts.next().is_none().then_some(first)
 }
 
-/// Bounds how many runs are active and how long each lasts.
+/// Bounds how many runs are active, and starts the task that bounds how long each lasts.
 async fn guard_run(State(guard): State<Guard>, req: Request, next: Next) -> Response {
     let streams = match single_segment(req.uri().path()).as_deref() {
         Some("run") => false,
@@ -174,117 +160,17 @@ async fn guard_run(State(guard): State<Guard>, req: Request, next: Next) -> Resp
         )
             .into_response();
     };
+    let run = ActiveRun::new(permit, guard.timeout, guard.metrics);
+    let shutdown = guard.active.end_runs;
+    let (client, response) = oneshot::channel();
     // `otel.name` makes this the root of the trace, so log lines and gadk's spans share its ID.
     let span = tracing::info_span!("run", otel.name = "run");
-    let deadline = tokio::time::Instant::now() + guard.timeout;
-    let mut run = ActiveRun {
-        outcome: "cancelled",
-        started: Instant::now(),
-        metrics: guard.metrics.clone(),
-        span: span.clone(),
-        _permit: permit,
-    };
-    let message = limit_message("run_timeout_seconds", guard.timeout.as_secs());
-    let answered = tokio::time::timeout_at(deadline, next.run(req).instrument(span)).await;
-    let Ok(response) = answered else {
-        run.time_limit();
-        return if streams {
-            let content_type = [(header::CONTENT_TYPE, "text/event-stream")];
-            (content_type, error_frame(&message)).into_response()
-        } else {
-            (StatusCode::GATEWAY_TIMEOUT, message).into_response()
-        };
-    };
-    run.outcome = if response.status().is_success() {
-        "ok"
-    } else if response.status().is_client_error() {
-        "rejected"
-    } else {
-        "error"
-    };
-    if !streams || run.outcome != "ok" {
-        // The run is over; the slot is kept until the body is sent.
-        return response.map(|body| Body::from_stream(hold(body.into_data_stream(), run)));
-    }
-    run.outcome = "cancelled";
-    response.map(|body| Body::from_stream(until(body.into_data_stream(), run, deadline, message)))
-}
-
-/// Holds a concurrency slot, and reports the run when dropped.
-struct ActiveRun {
-    outcome: &'static str,
-    started: Instant,
-    metrics: Metrics,
-    span: tracing::Span,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl ActiveRun {
-    fn time_limit(&mut self) {
-        self.outcome = "error";
-        self.metrics.limit_hit("run_timeout_seconds");
-    }
-}
-
-impl Drop for ActiveRun {
-    fn drop(&mut self) {
-        let took = self.started.elapsed();
-        self.metrics.run(self.outcome, took);
-        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
-        self.span
-            .in_scope(|| tracing::info!(outcome = self.outcome, duration_ms = ms, "run finished"));
-    }
-}
-
-type Chunk = Result<Bytes, axum::Error>;
-
-fn hold(body: BodyDataStream, run: ActiveRun) -> impl futures::Stream<Item = Chunk> {
-    stream::unfold((body, run), |(mut body, run)| async move {
-        let chunk = body.next().await?;
-        Some((chunk, (body, run)))
+    let task = run::drive(run, streams, shutdown, req, next, client);
+    guard.active.tasks.spawn(task.instrument(span));
+    response.await.unwrap_or_else(|_| {
+        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        (status, "the run broke off\n").into_response()
     })
-}
-
-/// The body's events, ending with an error event if `deadline` passes first.
-fn until(
-    body: BodyDataStream,
-    run: ActiveRun,
-    deadline: tokio::time::Instant,
-    message: String,
-) -> impl futures::Stream<Item = Chunk> {
-    stream::unfold(Some((body, run, message)), move |state| async move {
-        let (mut body, mut run, message) = state?;
-        let next = body.next().instrument(run.span.clone());
-        match tokio::time::timeout_at(deadline, next).await {
-            Ok(Some(chunk)) => {
-                // gadk sends one event per chunk.
-                if chunk
-                    .as_ref()
-                    .is_ok_and(|c| c.starts_with(b"event: error\n"))
-                {
-                    run.outcome = "error";
-                }
-                Some((chunk, Some((body, run, message))))
-            }
-            Ok(None) => {
-                if run.outcome == "cancelled" {
-                    run.outcome = "ok";
-                }
-                None
-            }
-            Err(_) => {
-                run.time_limit();
-                Some((Ok(error_frame(&message).into()), None))
-            }
-        }
-    })
-}
-
-fn error_frame(message: &str) -> String {
-    format!(
-        "event: error\ndata: {}\n\n",
-        serde_json::json!({ "error": message })
-    )
 }
 
 #[cfg(test)]

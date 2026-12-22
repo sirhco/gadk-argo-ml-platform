@@ -18,7 +18,7 @@ What other systems and people rely on: the HTTP API, the files a team writes, an
 | 403 | The token is valid but its service account is not allowed, the caller may not act as this user, or the browser origin is not allowed |
 | 404 | No such session, or live sessions are off |
 | 500 | The run or the session database failed; the body says why |
-| 503 | Every run slot is in use; retry after the seconds in `Retry-After`. On `/run_live`, every live session is in use, without that header. |
+| 503 | Every run slot is in use; retry after the seconds in `Retry-After`. Without that header: on `/run_live`, every live session is in use; on `/run` and `/run_sse`, the server shut down during the run, which may have done part of its work. |
 | 504 | The run reached `run_timeout_seconds` |
 
 `/run_sse` can fail before the run starts, with 400, 401, 403, 404, 500 or 503. Once the run starts it answers 200 and sends each event as `data: <JSON>`. A run that fails later ends with this frame:
@@ -27,6 +27,10 @@ What other systems and people rely on: the HTTP API, the files a team writes, an
 event: error
 data: {"error":"limit reached: max_model_calls (20)"}
 ```
+
+A stream that stops without a last frame, or whose connection closes early, was cut off. A run ends at its limits whether or not the client reads, and a client that is too slow may then miss events but not that last frame, if it goes on reading.
+
+**Connections** are HTTP/1.1. The server closes a connection that does not send its first request head within 30 seconds, and one whose next request does not start within `run_timeout_seconds` plus 620 seconds of the start of the last one. A load balancer that reuses idle connections must drop them before 620 seconds.
 
 `/healthz` answers 200 while the process runs. `/readyz` answers 200 when it accepts traffic, else 503.
 
@@ -41,7 +45,7 @@ Every file rejects unknown keys. No file holds a secret: keys ending in `_env` n
 | `provider` | `gemini_vertex`, `anthropic_vertex`, `openai` or `fake` |
 | `model` | The provider's model ID |
 | `location`, `project` | Vertex providers only. `project` defaults to `GOOGLE_CLOUD_PROJECT`. They use Application Default Credentials. |
-| `base_url` | `openai` only: the http or https URL of a compatible server, called through its Chat Completions API. Without it, OpenAI's Responses API is used. |
+| `base_url` | `openai` only: the http or https URL of a compatible server, called through its Chat Completions API. It must report token counts (`usage`), also in streams, or runs fail; see `max_total_tokens`. Without it, OpenAI's Responses API is used. |
 | `api_key_env` | `openai` only. Default `OPENAI_API_KEY`; required with `base_url`. |
 | `price` | `{ input, output }` in USD per million tokens. Required for a model an experiment uses. |
 | `fallback` | Another model of the same provider, used when this one fails before it answers. One level only. |
@@ -65,8 +69,8 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | `listen` | Default `0.0.0.0:8080` |
 | `auth` | Required: `type: google_oidc`, `audience`, `allowed_service_accounts`, and `act_as_users` (default false) |
 | `sessions` | Required: `{ url_env }`, naming the variable with the `postgres://` URL |
-| `drain_delay_seconds` | Default 5 |
-| `drain_timeout_seconds` | Default 300 |
+| `drain_delay_seconds` | Default 5, at most 86400. New requests are still served during this time. |
+| `drain_timeout_seconds` | Default 300, at most 86400. Active runs and live sessions are ended after it. |
 
 ### Agent folder
 
@@ -94,9 +98,9 @@ In agent files:
 | `max_concurrent_runs` | 16 | Active runs in one process. At most 10000. |
 | `max_model_calls` | 20 | Model calls in one run, sub-agents included. At most 500, where gadk stops every run. Leave `ADK_MAX_LLM_CALLS`, which changes that, unset. |
 | `max_output_tokens_per_call` | 4096 | Output tokens requested from the model. A reply cut short is not an error. |
-| `max_total_tokens` | 200000 | Tokens in one run. Checked before each model call. |
-| `run_timeout_seconds` | 300 | Time of one run. In an experiment, times the number of turns in the longest conversation. |
-| `max_live_sessions` | 0 | WebSocket sessions on `/run_live`. 0 turns them off. Other limits do not bound them. |
+| `max_total_tokens` | 200000 | Tokens in one run. Checked before each model call. A reply counts as the total its model reports or the sum of its input, output, thinking and tool-use tokens, whichever is larger. A complete reply without token counts ends the run with an error that names the model. |
+| `run_timeout_seconds` | 300 | Time of one run. At most 86400. In an experiment, times the number of turns in the longest conversation. |
+| `max_live_sessions` | 0 | WebSocket sessions on `/run_live`. 0 turns them off. Other limits do not bound them; only a drain ends them. |
 
 ### Experiment
 
@@ -132,8 +136,8 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event rec
 | `agent.limit.hits` | Counter | `agent`, `limit` |
 | `gen_ai.client.token.usage` | Histogram, tokens | `agent`, `gen_ai.token.type` (`input`, `output`) |
 
-`outcome` is `ok`, `error`, `rejected` (the request was not valid) or `cancelled` (the client left). `agent.run.duration` has bucket boundaries on a scale of seconds, 60 among them. `output` tokens include thinking tokens.
+`outcome` is `ok`, `error`, `rejected` (the request was not valid) or `cancelled` (the client left). A run ended by a shutdown, or that broke off, is an `error`. The duration of a run does not include sending an answer that is complete. `agent.run.duration` has bucket boundaries on a scale of seconds, 60 among them. `output` tokens include thinking tokens.
 
 Logs are JSON lines on stdout, at level INFO and above. Each has `timestamp`, `level`, `target`, `message`, `agent`, `git_sha` and `build_id`; lines about a run also have `trace_id`. The last two come from the environment variables `GIT_SHA` and `BUILD_ID`, which the image sets.
 
-Message content, tool arguments and credentials are not logged. The error text of a failed model or tool call can quote them, so it is only in the trace. gadk adds message content to exported records only when `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` is set.
+Message content, tool arguments and credentials are not logged. The error text of a failed model or tool call can quote them, so it is only in the trace. The text of a live session's warnings can too, so the log only gives the place in gadk that wrote it. gadk adds message content to exported records only when `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` is set.

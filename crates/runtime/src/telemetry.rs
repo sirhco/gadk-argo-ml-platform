@@ -16,6 +16,9 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::error::Error;
 
+/// Where gadk serves `/run_live`.
+const LIVE: &str = "gadk_server::rest::controllers::live";
+
 /// Installs the global providers and the log output. Pass the result to [`shutdown`] at exit.
 pub async fn init(agent: &str) -> Result<Providers, Error> {
     let exports_traces = [
@@ -89,6 +92,12 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for JsonLogs {
             // Errors of tools and models can quote tool arguments. Traces keep them.
             line.remove("otel.status_description");
             line.remove("error");
+        }
+        if meta.module_path().is_some_and(|m| m.starts_with(LIVE)) {
+            // These put the error in the message, and it can quote what the client sent.
+            let place = meta.line().unwrap_or_default();
+            let message = format!("live session warning (gadk's live.rs, line {place})");
+            line.insert("message".to_owned(), Value::String(message));
         }
         for (key, value) in [
             ("timestamp", jiff::Timestamp::now().to_string()),
