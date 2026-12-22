@@ -1,6 +1,8 @@
 //! Loads, runs, serves and compares gadk agents defined by a folder of files.
 
 pub mod agent;
+pub mod chat;
+pub mod commands;
 pub mod config;
 pub mod cost;
 pub mod error;
@@ -12,6 +14,7 @@ pub mod serve;
 pub mod sessions;
 pub mod telemetry;
 pub mod tools;
+pub mod validate;
 mod yaml_error;
 
 pub use error::{Error, Problem, Problems};
