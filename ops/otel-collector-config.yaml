@@ -1,5 +1,6 @@
 # Receives OTLP from agents and forwards it. To use another backend, change only `exporters`
-# and the pipelines below; the agents stay the same. On GKE, use the `googlecloud` exporter.
+# and the pipelines below; the agents stay the same. On Google Cloud, use `googlecloud` for traces
+# and logs, and `googlemanagedprometheus` for metrics, which keeps the names our queries use.
 receivers:
   otlp:
     protocols:

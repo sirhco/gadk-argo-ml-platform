@@ -38,6 +38,7 @@ paths:
             application/json:
               schema: { type: array, items: { type: string } }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
   /apps/{app_name}/users/{user_id}/sessions:
     parameters:
       - { $ref: "#/components/parameters/AppName" }
@@ -53,14 +54,17 @@ paths:
               schema: { type: array, items: { $ref: "#/components/schemas/Session" } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/StoreFailed" }
     post:
       operationId: createSession
       summary: Create a session with a generated ID
       requestBody: { $ref: "#/components/requestBodies/CreateSession" }
       responses:
         "200": { $ref: "#/components/responses/Session" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/StoreFailed" }
   /apps/{app_name}/users/{user_id}/sessions/{session_id}:
     parameters:
       - { $ref: "#/components/parameters/AppName" }
@@ -74,12 +78,14 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/StoreFailed" }
     post:
       operationId: createSessionWithId
       summary: Create a session with this ID
       requestBody: { $ref: "#/components/requestBodies/CreateSession" }
       responses:
         "200": { $ref: "#/components/responses/Session" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "500": { description: The session exists already, or could not be stored. }
@@ -90,6 +96,7 @@ paths:
         "200": { description: Deleted. }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/StoreFailed" }
   /run:
     post:
       operationId: run
@@ -106,7 +113,7 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "500":
-          description: The run failed. A limit is named as `limit reached` with its name and value.
+          description: The run or the session database failed. A limit is named as `limit reached` with its name and value.
           content: { text/plain: { schema: { type: string } } }
         "503": { $ref: "#/components/responses/Busy" }
         "504":
@@ -128,6 +135,9 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "500":
+          description: The run could not start, for example because the session database failed.
+          content: { text/plain: { schema: { type: string } } }
         "503": { $ref: "#/components/responses/Busy" }
   /run_live:
     get:
@@ -139,8 +149,11 @@ paths:
         - { name: session_id, in: query, required: true, schema: { type: string } }
       responses:
         "101": { description: Connected. }
+        "400": { description: Not a valid WebSocket handshake. }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { description: Live sessions are off (`max_live_sessions` is 0). }
+        "500": { description: A query parameter is empty. }
         "503": { description: Every live session is in use. There is no `Retry-After`. }
 components:
   securitySchemes:
@@ -173,8 +186,12 @@ components:
           schema: { $ref: "#/components/schemas/Session" }
     BadRequest: { description: The body is not valid. }
     Unauthorized: { description: No valid credentials. The body was not read. }
-    Forbidden: { description: The caller may not act as this user. }
+    Forbidden:
+      description: >-
+        The service account is not allowed, it may not act as this user, or the browser origin is
+        not allowed.
     NotFound: { description: No such session. }
+    StoreFailed: { description: The session database failed. The body says why. }
     Busy:
       description: Every run slot is in use.
       headers:
@@ -191,6 +208,7 @@ components:
         newMessage: { $ref: "#/components/schemas/Content" }
         streaming: { type: boolean, default: false, description: Also send partial text. }
         stateDelta: { type: object, description: Changes to the session state. }
+        functionCallEventId: { type: string, description: Accepted and ignored. }
     Content:
       type: object
       properties:
@@ -210,7 +228,7 @@ components:
         author: { type: string }
         timestamp: { type: number }
         partial: { type: boolean }
-        content: { $ref: "#/components/schemas/Content" }
+        content: { anyOf: [{ $ref: "#/components/schemas/Content" }, { type: "null" }] }
         usageMetadata: { type: [object, "null"] }
     Session:
       type: object

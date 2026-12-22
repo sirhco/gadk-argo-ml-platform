@@ -18,14 +18,14 @@ curl -sS -w ' %{http_code}\n' "$SERVICE_URL/readyz"    # 200 ready, 503 starting
 **Check**
 
 1. Which limit, if any: `sum by (limit) (rate(agent_limit_hits_total[5m]))`.
-2. When it started, and whether `git_sha` or the prompt changed then. Compare `git_sha` in the logs with the last deployment.
-3. A failing trace. The failing step is a model call, a tool call or the session database.
+2. When it started, and what changed then. `git_sha` in the logs identifies the runner image. Prompts and the rest of the agent folder change without it, so look at their Git history too.
+3. A failing trace, for a model or tool call that failed. If none did, the response names the cause: the body of the 500, or the `event: error` frame of `/run_sse`.
 
 **Causes and fixes**
 
 - *Model provider errors (429 or 5xx).* Check the provider's status and quota. If the model has no `fallback` in `models.yaml`, add one.
-- *A tool fails.* Contact its owner. The agent cannot work around a tool that is down.
-- *Postgres is unreachable.* Runs fail but the pods stay ready. Restore the database; no restart is needed.
+- *A tool fails.* Contact its owner. A failed call goes back to the model, which may work around it, so the run can end `ok`. The logs show `execute_tool failed`; the trace names the tool. An MCP server that cannot list its tools fails the run.
+- *Postgres is unreachable.* Runs fail but the pods stay ready. Traces and logs do not name the cause; the response to the client does. Restore the database; no restart is needed.
 - *A limit is reached.* See [Runs Reach a Limit](#runs-reach-a-limit).
 - *A new version.* [Roll back](#roll-back).
 
@@ -51,7 +51,7 @@ curl -sS -w ' %{http_code}\n' "$SERVICE_URL/readyz"    # 200 ready, 503 starting
 
 Every run slot is in use, so new runs get 503 with `Retry-After`. This protects the pods; clients should retry.
 
-**Check** whether traffic rose (`rate(agent_runs_total[5m])`) or runs became slower (see [High Latency](#high-latency)).
+**Check** whether traffic rose (`sum by (agent) (rate(agent_runs_total[5m]))`) or runs became slower (see [High Latency](#high-latency)).
 
 **Causes and fixes**
 
@@ -65,7 +65,7 @@ Every run slot is in use, so new runs get 503 with `Retry-After`. This protects 
 
 **Alert:** `AgentHighTokenUse`
 
-**Check** tokens per run: `rate(gen_ai_client_token_usage_sum[15m]) / rate(agent_runs_total[15m])`, over both token types.
+**Check** tokens per run: `sum by (agent) (rate(gen_ai_client_token_usage_sum[15m])) / sum by (agent) (rate(agent_runs_total[15m]))`. The dashboard shows input and output tokens separately.
 
 **Causes and fixes**
 
@@ -102,7 +102,7 @@ The runner prints the reason to stderr and exits 1.
 
 | Message | Fix |
 |---|---|
-| A file name and a key | Fix the file. `lab validate` finds the same problem. |
+| A file name and a key | Fix the file. `lab validate` finds the same problem, except in `platform.yaml`, which it does not read. |
 | `environment variable … is not set` | Set it in the deployment. |
 | `session database: …` | Check the database URL and network access. |
 | `… is fake` | The agent uses a test model. Name a real one. |
@@ -115,7 +115,11 @@ Needs a person's approval.
 - *Prompt.* In a clean checkout, point the label at the old version in the prompt's file, and merge that change. Running pods pick it up.
 - *Anything else.* Revert the commit that changed the agent folder or the image, merge and deploy.
 
-Confirm with `git_sha` in the logs and one conversation through `task smoke`.
+Confirm the rollback:
+
+- *Image.* `git_sha` in the logs is the old one.
+- *Prompt or agent folder.* The files mounted in the pod match the reverted commit. The image has no shell, so read the ConfigMap or volume they come from. Prompts are reread within 60 seconds of the file changing; other files are read only when a pod starts.
+- *Either.* Hold one conversation with `task smoke`, and check that the answer is what the old version gives. Outside local mode, set `TOKEN`, and set `USER_ID` to the token's `sub` unless `act_as_users` is true.
 
 ## Rotate a Secret
 

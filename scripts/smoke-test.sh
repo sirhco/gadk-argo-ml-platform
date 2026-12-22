@@ -2,9 +2,10 @@
 # Runs one conversation against a running agent.
 #
 # SERVICE_URL  default http://127.0.0.1:8080, where `lab serve` listens
-# TOKEN        a bearer token, when the server needs one
+# TOKEN        a bearer token; required unless the server runs in local mode
 # MESSAGE      default "Hello"
-# USER_ID      default "smoke"
+# USER_ID      default "smoke"; with TOKEN, set it to the token's `sub`, unless the server's
+#              platform.yaml has `act_as_users: true`
 set -euo pipefail
 
 SERVICE_URL="${SERVICE_URL:-http://127.0.0.1:8080}"

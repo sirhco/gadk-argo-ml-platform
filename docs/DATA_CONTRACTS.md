@@ -9,19 +9,19 @@ What other systems and people rely on: the HTTP API, the files a team writes, an
 - `appName` is the `name` in the root agent's `agent.yaml`, not the folder's name.
 - **Create a session before a run.** A run in a session that does not exist gets 404.
 - **Credentials:** `Authorization: Bearer <Google ID token>` for the `audience` in `platform.yaml`, from a service account it allows. In local mode there are none.
-- **Who may act for whom:** a caller may use only its own identity as `userId`, unless `act_as_users` is true.
+- **Who may act for whom:** `userId` must be the `sub` of the caller's token, unless `act_as_users` is true. For a service account that is its numeric unique ID, not the email listed in `platform.yaml`.
 
 | Status | Meaning |
 |---|---|
-| 400 | The body is not valid |
-| 401 | No valid credentials; the body was not read |
-| 403 | The caller may not act as this user, or the browser origin is not allowed |
+| 400 | The body or the WebSocket handshake is not valid |
+| 401 | No valid token; the body was not read |
+| 403 | The token is valid but its service account is not allowed, the caller may not act as this user, or the browser origin is not allowed |
 | 404 | No such session, or live sessions are off |
-| 500 | The run failed; the body says why |
+| 500 | The run or the session database failed; the body says why |
 | 503 | Every run slot is in use; retry after the seconds in `Retry-After`. On `/run_live`, every live session is in use, without that header. |
 | 504 | The run reached `run_timeout_seconds` |
 
-`/run_sse` answers 200 once the run starts, and sends each event as `data: <JSON>`. A run that fails later ends with this frame:
+`/run_sse` can fail before the run starts, with 400, 401, 403, 404, 500 or 503. Once the run starts it answers 200 and sends each event as `data: <JSON>`. A run that fails later ends with this frame:
 
 ```text
 event: error
@@ -131,7 +131,7 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event rec
 | `agent.limit.hits` | Counter | `agent`, `limit` |
 | `gen_ai.client.token.usage` | Histogram, tokens | `agent`, `gen_ai.token.type` (`input`, `output`) |
 
-`outcome` is `ok`, `error`, `rejected` (the request was not valid) or `cancelled` (the client left).
+`outcome` is `ok`, `error`, `rejected` (the request was not valid) or `cancelled` (the client left). `agent.run.duration` has bucket boundaries on a scale of seconds, 60 among them. `output` tokens include thinking tokens.
 
 Logs are JSON lines on stdout, at level INFO and above. Each has `timestamp`, `level`, `target`, `message`, `agent`, `git_sha` and `build_id`; lines about a run also have `trace_id`. The last two come from the environment variables `GIT_SHA` and `BUILD_ID`, which the image sets.
 
