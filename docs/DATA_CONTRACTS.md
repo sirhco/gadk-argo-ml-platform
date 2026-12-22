@@ -40,14 +40,16 @@ A stream that stops without a last frame, or whose connection closes early, was 
 
 Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables. A name or URL that is set must not be empty. A parse error gives the file, line and column. Except in agent files, it names an unknown key only if that looks like one of ours (lowercase letters and `_`), and never shows a value. Errors in agent files come from gadk and can quote part of a value, so agent files must hold no secrets.
 
+`validate` reports every file with a problem in one run. It needs no environment variables and contacts nothing. It leaves out a file that fails only because of another one it reports, and names that a broken `models.yaml` or `tools.yaml` should hold. It skips entries whose name starts with `..`, which is where a Kubernetes ConfigMap volume keeps copies.
+
 ### `models.yaml`
 
 | Key under `models.<name>` | Meaning |
 |---|---|
 | `provider` | `gemini_vertex`, `anthropic_vertex`, `openai` or `fake` |
 | `model` | The provider's model ID |
-| `location`, `project` | Vertex providers only. `project` defaults to `GOOGLE_CLOUD_PROJECT`. They use Application Default Credentials. |
-| `base_url` | `openai` only: the http or https URL of a compatible server, called through its Chat Completions API. It must report token counts (`usage`), also in streams, or runs fail; see `max_total_tokens`. Without it, OpenAI's Responses API is used. |
+| `location`, `project` | Vertex providers only. `location` is required for `anthropic_vertex`, whatever the environment has. `project` defaults to `GOOGLE_CLOUD_PROJECT`. They use Application Default Credentials. |
+| `base_url` | `openai` only: the http or https URL, with a host, of a compatible server, called through its Chat Completions API. It must report token counts (`usage`), also in streams, or runs fail; see `max_total_tokens`. Without it, OpenAI's Responses API is used. |
 | `api_key_env` | `openai` only. Default `OPENAI_API_KEY`; required with `base_url`. |
 | `price` | `{ input, output }` in USD per million tokens. Required for a model an experiment uses. |
 | `fallback` | Another model of the same provider, used when this one fails before it answers. One level only. |
@@ -60,7 +62,7 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | Key under `tools.<name>` | Meaning |
 |---|---|
 | `type` | `mcp` or `openapi` |
-| `endpoints` | `{ live, test }`, as http or https URLs. Experiments need `test`. |
+| `endpoints` | `{ live, test }`, as http or https URLs with a host. Experiments need `test`. |
 | `spec` | `openapi` only: the OpenAPI document, relative to `tools.yaml` |
 | `auth` | Optional: `{ bearer_env }`. The `test` endpoint gets the same token as the live one, so the token must be acceptable there. |
 
@@ -128,6 +130,15 @@ Reports go to `.lab/reports`, which Git ignores, or to `--out`:
 
 The output must be a folder, not a URL. An experiment that cannot write there fails before its first model call.
 
+Results go to stdout, and warnings to stderr. The exit code is:
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. Failing test cases do not change this. |
+| 1 | The files or the setup are wrong; nothing ran |
+| 2 | Something failed, or every run ended in an error, its own or a scorer's, so there is nothing to compare. In the second case the report is stored and stderr has the first error, which can quote content. |
+| 3 | The cost reached `max_cost_usd`; the partial report is stored |
+
 | Key in `runs/<report>.json` | Meaning |
 |---|---|
 | `report`, `experiment`, `agent` | The report's file name, the experiment's name and the first variant's root agent |
@@ -144,7 +155,7 @@ The output must be a folder, not a URL. An experiment that cannot write there fa
 
 ## 4. Telemetry
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event records over OTLP/HTTP.
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event records over OTLP/HTTP, when serving and in experiments. Start it with `http://` or `https://`: a value that cannot be parsed stops the start, but one without a scheme, such as `localhost:4318`, is accepted and exports nothing.
 
 | Metric | Type | Labels |
 |---|---|---|
@@ -156,6 +167,6 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event rec
 
 `outcome` is `ok`, `error`, `rejected` (the request was not valid) or `cancelled` (the client left). A run ended by a shutdown, or that broke off, is an `error`. The duration of a run does not include sending an answer that is complete. `agent.run.duration` has bucket boundaries on a scale of seconds, 60 among them. `output` tokens include thinking tokens.
 
-Logs are JSON lines on stdout, at level INFO and above. Each has `timestamp`, `level`, `target`, `message`, `agent`, `git_sha` and `build_id`; lines about a run also have `trace_id`. The last two come from the environment variables `GIT_SHA` and `BUILD_ID`, which the image sets.
+Logs are JSON lines, at level INFO and above. They go to stdout when serving, and to stderr in an experiment, whose results are on stdout. Each has `timestamp`, `level`, `target`, `message`, `agent`, `git_sha` and `build_id`; lines about a run also have `trace_id`. The last two come from the environment variables `GIT_SHA` and `BUILD_ID`, which the image sets.
 
 Message content, tool arguments and credentials are not logged. The error text of a failed model or tool call can quote them, so it is only in the trace. The text of a live session's warnings can too, so the log only gives the place in gadk that wrote it. gadk adds message content to exported records only when `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` is set.

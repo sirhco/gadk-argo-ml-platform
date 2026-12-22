@@ -108,6 +108,7 @@ The runner prints the reason to stderr and exits 1.
 | A file name and a key | Fix the file. `lab validate` finds the same problem, except in `platform.yaml`, which it does not read. |
 | `environment variable … is not set` | Set it in the deployment. |
 | `session database: …` | Check the database URL and network access. |
+| `telemetry: …` | Fix the variable `OTEL_EXPORTER_OTLP_ENDPOINT`, or the one for a single signal such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. It must be an http or https URL with a host. |
 | `… is fake` | The agent uses a test model. Name a real one. |
 | `auth: is required` or `sessions: is required` | Complete `platform.yaml`. |
 

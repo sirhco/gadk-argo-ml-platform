@@ -212,6 +212,15 @@ fn model_keys_need_the_right_provider_and_a_value() {
             "base_url",
         ),
         (
+            "provider: openai, model: f, api_key_env: K, base_url: 'http://'",
+            "base_url",
+        ),
+        (
+            "provider: openai, model: f, api_key_env: K, base_url: 'https:///v1'",
+            "base_url",
+        ),
+        ("provider: anthropic_vertex, model: f", "location"),
+        (
             "provider: fake, model: f, replies: [{call: {name: ''}}]",
             "replies[0].call.name",
         ),
@@ -238,6 +247,14 @@ fn tool_entries_are_checked() {
         (
             "type: mcp, endpoints: {live: 'https://a.example', test: a.example}".into(),
             "endpoints.test",
+        ),
+        (
+            "type: mcp, endpoints: {live: 'http://'}".into(),
+            "endpoints.live",
+        ),
+        (
+            "type: mcp, endpoints: {live: 'http://a.example:99999'}".into(),
+            "endpoints.live",
         ),
         (
             format!("type: mcp, {live}, auth: {{bearer_env: ''}}"),

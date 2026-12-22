@@ -77,7 +77,7 @@ async fn main() -> ExitCode {
     match run(cli.command).await {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("{e}");
+            commands::print_note(&e);
             ExitCode::from(e.exit_code())
         }
     }
@@ -107,9 +107,9 @@ async fn run(command: Command) -> Result<u8, Error> {
             Ok(0)
         }
         Command::Validate { files } => {
-            let team = commands::load_team(&files.models, &files.tools);
-            validate(team, std::slice::from_ref(&files.agent)).await?;
-            println!("{}: ok", files.agent.display());
+            let agents = std::slice::from_ref(&files.agent);
+            validate(&files.models, &files.tools, agents).await?;
+            commands::print_result(format_args!("{}: ok", files.agent.display()))?;
             Ok(0)
         }
         Command::Experiment { files, name, out } => {

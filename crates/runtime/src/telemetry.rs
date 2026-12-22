@@ -1,4 +1,4 @@
-//! JSON logs on stdout, and OTLP traces and metrics.
+//! JSON logs, and OTLP traces and metrics.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -19,8 +19,16 @@ use crate::error::Error;
 /// Where gadk serves `/run_live`.
 const LIVE: &str = "gadk_server::rest::controllers::live";
 
+/// Where log lines go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogOutput {
+    Stdout,
+    /// For commands that print results on stdout.
+    Stderr,
+}
+
 /// Installs the global providers and the log output. Pass the result to [`shutdown`] at exit.
-pub async fn init(agent: &str) -> Result<Providers, Error> {
+pub async fn init(agent: &str, output: LogOutput) -> Result<Providers, Error> {
     let exports_traces = [
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
@@ -36,11 +44,11 @@ pub async fn init(agent: &str) -> Result<Providers, Error> {
     }
     let providers = gadk_telemetry::new(&options)
         .await
-        .map_err(|e| Error::Runtime(format!("telemetry: {e}")))?;
+        .map_err(|e| Error::Setup(format!("telemetry: {e}")))?;
     providers.set_global_otel_providers();
     tracing_subscriber::registry()
         .with(providers.layer())
-        .with(JsonLogs::new(agent))
+        .with(JsonLogs::new(agent, output))
         .try_init()
         .map_err(Error::runtime)?;
     Ok(providers)
@@ -63,15 +71,17 @@ pub async fn shutdown(providers: &Providers) {
 
 /// One JSON object per event, at level INFO and above.
 struct JsonLogs {
+    output: LogOutput,
     agent: String,
     git_sha: String,
     build_id: String,
 }
 
 impl JsonLogs {
-    fn new(agent: &str) -> Self {
+    fn new(agent: &str, output: LogOutput) -> Self {
         let var = |k| std::env::var(k).unwrap_or_else(|_| "unknown".to_owned());
         Self {
+            output,
             agent: agent.to_owned(),
             git_sha: var("GIT_SHA"),
             build_id: var("BUILD_ID"),
@@ -117,8 +127,11 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for JsonLogs {
         }
         let mut text = Value::Object(line).to_string();
         text.push('\n');
-        // Nothing useful can be done when stdout is gone.
-        let _ = std::io::stdout().lock().write_all(text.as_bytes());
+        // Nothing useful can be done when the output is gone.
+        let _ = match self.output {
+            LogOutput::Stdout => std::io::stdout().lock().write_all(text.as_bytes()),
+            LogOutput::Stderr => std::io::stderr().lock().write_all(text.as_bytes()),
+        };
     }
 }
 

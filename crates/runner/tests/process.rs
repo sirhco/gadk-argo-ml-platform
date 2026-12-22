@@ -2,14 +2,20 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+/// How long to wait for anything. Far more than it takes, for a machine that is busy.
+const DEADLINE: Duration = Duration::from_secs(60);
+
+/// An address where nothing listens.
+const NOBODY: &str = "127.0.0.1:1";
 
 fn team(replies: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -28,10 +34,14 @@ fn team(replies: &str) -> tempfile::TempDir {
 }
 
 fn runner(dir: &Path, args: &[&str]) -> Command {
+    command(dir, "serve", args)
+}
+
+fn command(dir: &Path, name: &str, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_runner"));
     c.current_dir(dir)
         .args([
-            "serve",
+            name,
             "--agent",
             "bot",
             "--models",
@@ -44,6 +54,25 @@ fn runner(dir: &Path, args: &[&str]) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     c
+}
+
+/// Runs a command that ends by itself.
+fn output(mut c: Command) -> Output {
+    let child = c.spawn().unwrap();
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    match rx.recv_timeout(DEADLINE) {
+        Ok(out) => out.unwrap(),
+        Err(_) => {
+            signal(pid, "-KILL");
+            panic!("still running after {DEADLINE:?}");
+        }
+    }
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap()
 }
 
 #[test]
@@ -77,11 +106,17 @@ fn an_unsafe_or_incomplete_setup_does_not_start() {
         if let Some(url) = db {
             c.env("TEST_DB", url);
         }
-        let out = c.output().unwrap();
-        let err = String::from_utf8(out.stderr).unwrap();
+        let out = output(c);
+        let err = text(out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
         assert!(err.contains(want), "{args:?}: {err}");
     }
+    let mut c = runner(dir.path(), &["--local"]);
+    c.env("OTEL_EXPORTER_OTLP_ENDPOINT", "::");
+    let out = output(c);
+    let err = text(out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("telemetry: "), "{err}");
 }
 
 /// Accepts OTLP posts and sends each request's path and body.
@@ -124,28 +159,9 @@ fn read_request(mut s: &TcpStream) -> Option<(String, Vec<u8>)> {
     Some((head.split(' ').nth(1).unwrap().to_owned(), body))
 }
 
-/// An address that was free a moment ago.
-fn free_addr() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
-}
-
 async fn ready(addr: &str) -> u16 {
     let r = reqwest::get(format!("http://{addr}/readyz")).await;
     r.map(|r| r.status().as_u16()).unwrap_or(0)
-}
-
-/// Waits until the runner serves, then creates session `s` of user `u`.
-async fn open_session(addr: &str) {
-    let started = Instant::now();
-    while ready(addr).await != 200 {
-        assert!(started.elapsed() < Duration::from_secs(20), "not ready");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let create = reqwest::Client::new()
-        .post(format!("http://{addr}/apps/bot/users/u/sessions/s"))
-        .json(&json!({}));
-    assert_eq!(create.send().await.unwrap().status(), 200);
 }
 
 fn message(text: &str) -> Value {
@@ -155,45 +171,110 @@ fn message(text: &str) -> Value {
     })
 }
 
-/// Sends SIGTERM.
-fn terminate(child: &Running) {
-    let killed = Command::new("kill")
-        .args(["-TERM", &child.0.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
+fn signal(pid: u32, name: &str) {
+    let sent = Command::new("kill").args([name, &pid.to_string()]).status();
+    assert!(sent.unwrap().success());
 }
 
-/// The log until the runner exits.
-fn logs(child: &mut Running) -> String {
-    let mut logs = String::new();
-    let mut out = child.0.stdout.take().unwrap();
-    out.read_to_string(&mut logs).unwrap();
-    assert_eq!(child.0.wait().unwrap().code(), Some(0), "{logs}");
-    logs
+/// A runner that serves until it gets a signal.
+struct Running {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    log: String,
 }
 
-struct Running(Child);
+impl Running {
+    fn new(c: &mut Command) -> Self {
+        let mut child = c.stderr(Stdio::inherit()).spawn().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines() {
+                let _ = tx.send(line.unwrap());
+            }
+        });
+        Self {
+            child,
+            lines,
+            log: String::new(),
+        }
+    }
+
+    /// Starts in local mode on a free port, and creates session `s` of user `u`. Returns the
+    /// address too.
+    async fn serve(dir: &Path, env: &[(&str, &str)]) -> (Self, String) {
+        let mut c = runner(dir, &["--local", "--listen", "127.0.0.1:0"]);
+        let mut running = Self::new(c.envs(env.iter().copied()));
+        let line = running.line_with(r#""message":"serving""#);
+        let line: Value = serde_json::from_str(&line).unwrap();
+        let addr = line["addr"].as_str().unwrap().to_owned();
+        let create = reqwest::Client::new()
+            .post(format!("http://{addr}/apps/bot/users/u/sessions/s"))
+            .json(&json!({}));
+        assert_eq!(create.send().await.unwrap().status(), 200);
+        (running, addr)
+    }
+
+    /// The next line, or `None` at the end of the log.
+    fn next_line(&mut self) -> Option<String> {
+        match self.lines.recv_timeout(DEADLINE) {
+            Ok(line) => {
+                self.log.push_str(&line);
+                self.log.push('\n');
+                Some(line)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("no line in time: {}", self.log),
+        }
+    }
+
+    /// Waits for a line that contains `text`.
+    fn line_with(&mut self, text: &str) -> String {
+        while let Some(line) = self.next_line() {
+            if line.contains(text) {
+                return line;
+            }
+        }
+        panic!("no {text}: {}", self.log)
+    }
+
+    fn terminate(&self) {
+        signal(self.child.id(), "-TERM");
+    }
+
+    /// The whole log, once the runner has exited with 0.
+    fn logs(mut self) -> String {
+        while self.next_line().is_some() {}
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(started.elapsed() < DEADLINE, "did not exit: {}", self.log);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.code(), Some(0), "{}", self.log);
+        std::mem::take(&mut self.log)
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 #[tokio::test]
 async fn sigterm_drains_flushes_and_exits_cleanly() {
     let dir = team("{text: a slow answer, delay_ms: 1500}");
-    let addr = free_addr();
     let (otlp, posts) = collector();
-    let child = runner(dir.path(), &["--local", "--listen", &addr])
-        .env("OTEL_EXPORTER_OTLP_ENDPOINT", otlp)
-        .env("GIT_SHA", "abc123")
-        .env("BUILD_ID", "build-7")
-        .spawn()
-        .unwrap();
-    let mut child = Running(child);
-    open_session(&addr).await;
+    let env = [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", otlp.as_str()),
+        ("GIT_SHA", "abc123"),
+        ("BUILD_ID", "build-7"),
+    ];
+    let (running, addr) = Running::serve(dir.path(), &env).await;
     let run = reqwest::Client::new()
         .post(format!("http://{addr}/run_sse"))
         .bearer_auth("secret-token")
@@ -201,12 +282,15 @@ async fn sigterm_drains_flushes_and_exits_cleanly() {
         .send()
         .await
         .unwrap();
-    terminate(&child);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(ready(&addr).await, 503);
+    running.terminate();
+    let started = Instant::now();
+    while ready(&addr).await != 503 {
+        assert!(started.elapsed() < DEADLINE, "still ready");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(run.text().await.unwrap().contains("a slow answer"));
 
-    let logs = logs(&mut child);
+    let logs = running.logs();
     let lines: Vec<Value> = logs
         .lines()
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
@@ -253,8 +337,7 @@ async fn a_failed_tool_call_is_logged_without_its_arguments() {
     write(
         "tools.yaml",
         &format!(
-            "tools:\n  orders: {{type: openapi, spec: spec.yaml, endpoints: {{live: 'http://{}'}}}}\n",
-            free_addr()
+            "tools:\n  orders: {{type: openapi, spec: spec.yaml, endpoints: {{live: 'http://{NOBODY}'}}}}\n"
         ),
     );
     write(
@@ -265,12 +348,7 @@ async fn a_failed_tool_call_is_logged_without_its_arguments() {
         "bot/agent.yaml",
         "name: bot\nmodel: main\ninstruction: Hi.\ntools: [{name: RemoteTool, args: {endpoint: orders}}]\n",
     );
-    let addr = free_addr();
-    let child = runner(dir.path(), &["--local", "--listen", &addr])
-        .spawn()
-        .unwrap();
-    let mut child = Running(child);
-    open_session(&addr).await;
+    let (running, addr) = Running::serve(dir.path(), &[]).await;
     let run = reqwest::Client::new()
         .post(format!("http://{addr}/run"))
         .json(&message("x"));
@@ -279,8 +357,8 @@ async fn a_failed_tool_call_is_logged_without_its_arguments() {
         body.contains("private-argument") && body.contains("sorry"),
         "{body}"
     );
-    terminate(&child);
-    let logs = logs(&mut child);
+    running.terminate();
+    let logs = running.logs();
     for level in ["WARN", "ERROR"] {
         assert!(logs.contains(&format!(r#""level":"{level}""#)), "{logs}");
     }
@@ -295,12 +373,7 @@ async fn the_text_of_a_live_session_error_is_not_logged() {
         "limits: {max_live_sessions: 1}\n",
     )
     .unwrap();
-    let addr = free_addr();
-    let child = runner(dir.path(), &["--local", "--listen", &addr])
-        .spawn()
-        .unwrap();
-    let mut child = Running(child);
-    open_session(&addr).await;
+    let (mut running, addr) = Running::serve(dir.path(), &[]).await;
     let mut live = TcpStream::connect(&addr).unwrap();
     live.write_all(
         format!("GET /run_live?app_name=bot&user_id=u&session_id=s HTTP/1.1\r\nhost: {addr}\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
@@ -311,13 +384,167 @@ async fn the_text_of_a_live_session_error_is_not_logged() {
     let mut head = [0; 12];
     live.read_exact(&mut head).unwrap();
     assert_eq!(&head, b"HTTP/1.1 101");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let warning = running.line_with("live session");
+    assert!(warning.contains(r#""level":"WARN""#), "{warning}");
     drop(live);
-    terminate(&child);
-    let logs = logs(&mut child);
+    running.terminate();
+    let logs = running.logs();
     assert!(!logs.contains("no live sessions"), "{logs}");
-    let warned = logs
-        .lines()
-        .any(|l| l.contains(r#""level":"WARN""#) && l.contains("live session"));
-    assert!(warned, "{logs}");
+}
+
+#[test]
+fn a_signal_stops_the_startup() {
+    let dir = team("");
+    std::fs::write(
+        dir.path().join("models.yaml"),
+        "models: {main: {provider: openai, model: m}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("platform.yaml"),
+        "auth: {type: google_oidc, audience: a, allowed_service_accounts: [x@example.com]}\nsessions: {url_env: TEST_DB}\n",
+    )
+    .unwrap();
+    // A database that takes the connection and never answers.
+    let db = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("postgres://u@{}/x", db.local_addr().unwrap());
+    let mut c = runner(dir.path(), &["--platform", "platform.yaml"]);
+    let running = Running::new(c.env("TEST_DB", url));
+    let (tx, connected) = mpsc::channel();
+    std::thread::spawn(move || tx.send(db.accept()));
+    let _connection = connected.recv_timeout(DEADLINE).unwrap().unwrap();
+    running.terminate();
+    let logs = running.logs();
+    assert!(logs.contains("stopped before serving"), "{logs}");
+}
+
+/// A team with an experiment `x` of two variants, with one run each.
+fn experiment(replies: &str, max_cost_usd: &str) -> tempfile::TempDir {
+    let dir = team("");
+    for (name, text) in [
+        (
+            "models.yaml",
+            format!(
+                "models:\n  main: {{provider: fake, model: f, price: {{input: 1, output: 1}}, replies: [{replies}]}}\n"
+            ),
+        ),
+        (
+            "bot/evals/s.yaml",
+            "name: s\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n".to_owned(),
+        ),
+        (
+            "bot/experiments/x.yaml",
+            format!(
+                "set: ../evals/s.yaml\nmax_cost_usd: {max_cost_usd}\nvariants: [{{name: a}}, {{name: b}}]\n"
+            ),
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+fn run_experiment(dir: &Path, name: &str) -> Command {
+    command(dir, "experiment", &["--name", name, "--out", "out"])
+}
+
+#[test]
+fn an_experiment_prints_results_on_stdout_and_logs_on_stderr() {
+    let dir = experiment("{text: hi}", "1");
+    let (otlp, posts) = collector();
+    let mut c = run_experiment(dir.path(), "x");
+    c.env("OTEL_EXPORTER_OTLP_ENDPOINT", otlp);
+    let out = output(c);
+    let (stdout, stderr) = (text(out.stdout), text(out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let first = stdout.lines().next().unwrap();
+    assert!(
+        first.starts_with("2 runs, at most $1 in model calls") && first.contains("can go past"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\ncost: $0.0000\n") && stdout.contains("\nreport: out/experiments/x-"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(r#""level""#), "{stdout}");
+    for line in stderr.lines() {
+        let line: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        assert_eq!(line["agent"], "bot");
+    }
+    let paths: Vec<_> = posts.try_iter().map(|(path, _)| path).collect();
+    for path in ["/v1/traces", "/v1/metrics"] {
+        assert!(paths.iter().any(|p| p == path), "{path}: {paths:?}");
+    }
+}
+
+#[test]
+fn an_experiment_that_cannot_run_or_score_says_why() {
+    // Replies without token counts fail their runs, and their cost is an estimate.
+    let failing = experiment("{no_tokens: true}", "1");
+    let capped = experiment("{text: hi}", "0.000001");
+    let good = experiment("", "1");
+    for (dir, name, code, out, err) in [
+        (
+            &failing,
+            "x",
+            2,
+            "estimate for 2 calls",
+            "every run failed, so nothing was compared; the first: ",
+        ),
+        (&capped, "x", 3, "report: ", "stopped: the cost reached"),
+        (&good, "../experiments/x", 1, "", "experiment \"../exp"),
+        (&good, "gone", 1, "", "gone.yaml"),
+    ] {
+        let ran = output(run_experiment(dir.path(), name));
+        let (stdout, stderr) = (text(ran.stdout), text(ran.stderr));
+        assert_eq!(ran.status.code(), Some(code), "{name}: {stdout}{stderr}");
+        assert!(stdout.contains(out), "{out}: {stdout}");
+        assert!(stderr.contains(err), "{err}: {stderr}");
+    }
+    let ran = output(run_experiment(failing.path(), "x"));
+    assert!(text(ran.stderr).contains("without token counts"));
+}
+
+#[test]
+fn a_reader_that_has_left_does_not_stop_an_experiment() {
+    let dir = experiment("{text: hi, delay_ms: 100}", "1");
+    let mut child = run_experiment(dir.path(), "x").spawn().unwrap();
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    let running = Running {
+        child,
+        lines: mpsc::channel().1,
+        log: String::new(),
+    };
+    running.logs();
+    let records = std::fs::read_dir(dir.path().join("out/runs")).unwrap();
+    assert_eq!(records.count(), 1);
+}
+
+#[test]
+fn a_warning_of_an_experiment_is_printed() {
+    let dir = experiment("", "1");
+    let mut c = run_experiment(dir.path(), "x");
+    c.env("PATH", "");
+    let out = output(c);
+    let err = text(out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("warning: the Git state"), "{err}");
+}
+
+#[test]
+fn validate_names_a_missing_folder() {
+    let dir = team("");
+    let out = output(command(dir.path(), "validate", &[]));
+    assert_eq!(
+        (out.status.code(), text(out.stdout)),
+        (Some(0), "bot: ok\n".into())
+    );
+    std::fs::remove_dir_all(dir.path().join("bot")).unwrap();
+    let out = output(command(dir.path(), "validate", &[]));
+    let err = text(out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("/bot: no such folder"), "{err}");
 }

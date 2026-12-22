@@ -73,8 +73,13 @@ fn drain_timeout<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     checked(d, &expected, |s| *s <= MAX_SECONDS)
 }
 
+/// Whether `url` is an http or https URL with a host. The parser alone would also take `http:x` and
+/// `http:///x`, and read the `x` as the host.
 fn is_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    rest.is_some_and(|r| !r.starts_with('/')) && url::Url::parse(url).is_ok()
 }
 
 /// `models.yaml`.
@@ -211,12 +216,15 @@ impl ModelsFile {
                 }
             }
             if m.base_url.as_ref().is_some_and(|u| !is_http_url(u)) {
-                bad("base_url", "must be an http or https URL");
+                bad("base_url", "must be an http or https URL with a host");
             }
             for (i, reply) in m.replies.iter().enumerate() {
                 if reply.call.as_ref().is_some_and(|c| is_blank(&c.name)) {
                     bad(&format!("replies[{i}].call.name"), "must not be empty");
                 }
+            }
+            if m.provider == Provider::AnthropicVertex && m.location.is_none() {
+                bad("location", "is required for anthropic_vertex");
             }
             if !m.provider.is_vertex() {
                 if m.location.is_some() {
@@ -330,7 +338,9 @@ impl ToolsFile {
                 if url.is_some_and(|u| !is_http_url(u)) {
                     problems.push(
                         path,
-                        format!("tools.{name}.endpoints.{key}: must be an http or https URL"),
+                        format!(
+                            "tools.{name}.endpoints.{key}: must be an http or https URL with a host"
+                        ),
                     );
                 }
             }
