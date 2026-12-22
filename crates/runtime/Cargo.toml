@@ -10,10 +10,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+gadk-anthropic.workspace = true
+gadk-configurable.workspace = true
+gadk-gemini.workspace = true
+gadk-genai.workspace = true
+gadk-guard.workspace = true
+gadk-model.workspace = true
+gadk-openai.workspace = true
+gadk-platform.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 serde-saphyr.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

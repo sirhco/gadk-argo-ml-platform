@@ -18,11 +18,45 @@ expect_used = "deny"
 panic = "deny"
 
 [workspace.dependencies]
+gadk-agent = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-anthropic = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-auth = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-configurable = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-engine = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-gemini = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-eval = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-eval-monitor = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-server = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-session = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-telemetry = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-session-database = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff", default-features = false, features = ["postgres"] }
+gadk-genai = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-guard = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-mcp = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-model = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-openai = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-openapi = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-platform = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+gadk-prompts = { git = "https://github.com/sirhco/gadk-rust", rev = "b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff" }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+async-trait = "0.1.92"
+clap = { version = "4.6.7", features = ["derive"] }
+futures = "0.3.34"
+jiff = "1.1.1"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics", "trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics", "trace"] }
+percent-encoding = "2.3.2"
+parking_lot = "0.13.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde-saphyr = { version = "2.1.1", default-features = false, features = ["deserialize"] }
+sha2 = "0.11.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util", "io-std"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 
 [profile.release]
 strip = true
