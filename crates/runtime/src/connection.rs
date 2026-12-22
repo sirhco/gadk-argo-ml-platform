@@ -35,6 +35,10 @@ const NEXT_REQUEST: Duration = Duration::from_secs(620);
 /// Time to send the last frames once runs are ended, and to close once sockets are cut.
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
+/// Closes the connection a request came on.
+#[derive(Clone, Default)]
+pub(crate) struct HangUp(pub CancellationToken);
+
 /// Everything the server started, and the signals that end it.
 #[derive(Clone, Default)]
 pub(crate) struct Active {
@@ -112,8 +116,9 @@ impl Active {
 }
 
 /// Serves one connection until it closes, a request takes longer than `limit` with the wait for
-/// the next one, or `stop` is cancelled and the active request has been answered.
-async fn connection<I>(
+/// the next one, a request's `HangUp` is cancelled, or `stop` is cancelled and the active request
+/// has been answered.
+pub(crate) async fn connection<I>(
     io: I,
     app: Router,
     local: SocketAddr,
@@ -124,12 +129,17 @@ async fn connection<I>(
 {
     let (request, mut requests) = watch::channel(false);
     let app = TowerToHyperService::new(app);
+    let hang_up = HangUp::default();
+    let hung_up = hang_up.0.clone();
     let service = service_fn(move |mut req: hyper::Request<Incoming>| {
         request.send_replace(true);
         req.extensions_mut().insert(ConnectInfo(LocalAddr(local)));
+        req.extensions_mut().insert(hang_up.clone());
         app.call(req)
     });
     let served = http1::Builder::new()
+        // Send answers without copying them: `run::hold` must see when one has been written.
+        .writev(true)
         .serve_connection(TokioIo::new(io), service)
         .with_upgrades();
     let mut served = pin!(served);
@@ -149,6 +159,7 @@ async fn connection<I>(
                 stopping = true;
                 served.as_mut().graceful_shutdown();
             }
+            () = hung_up.cancelled() => return,
             () = tokio::time::sleep_until(close_at) => return,
         }
     }

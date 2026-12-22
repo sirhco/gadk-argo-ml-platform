@@ -285,7 +285,12 @@ async fn run_without_reading(s: &TestServer, path: &str, session: &str) -> TcpSt
     client
 }
 
-/// Repeats a run until it gets a slot, for up to five seconds.
+/// A reply longer than the socket buffers of both sides hold.
+fn big_reply() -> String {
+    format!("{{text: {}}}", "x".repeat(20_000_000))
+}
+
+/// Repeats a run until it gets a slot, for up to ten seconds.
 async fn run_when_free(s: &TestServer, session: &str) -> String {
     let started = Instant::now();
     loop {
@@ -293,27 +298,20 @@ async fn run_when_free(s: &TestServer, session: &str) -> String {
         if r.status() != 503 {
             return r.text().await.unwrap();
         }
-        assert!(started.elapsed() < Duration::from_secs(5), "no free slot");
+        assert!(started.elapsed() < Duration::from_secs(10), "no free slot");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_never_reads_does_not_keep_its_slot() {
-    // More than the socket buffers of both sides hold.
-    let big = "x".repeat(20_000_000);
-    for path in ["/run_sse", "/run"] {
-        let t = TeamDir::new(&main_model(&format!("{{text: {big}}}, {{text: done}}")));
+    futures::future::join_all(["/run_sse", "/run"].map(async |path| {
+        let t = TeamDir::new(&main_model(&format!("{}, {{text: done}}", big_reply())));
         t.write(
             "agents/bot/deploy.yaml",
             "limits: {max_concurrent_runs: 1, run_timeout_seconds: 1}\n",
         );
-        let cfg = ServeConfig {
-            drain_delay: Duration::ZERO,
-            drain_timeout: Duration::from_millis(200),
-            ..ServeConfig::local()
-        };
-        let mut s = t.start_with(cfg, Duration::ZERO).await;
+        let s = t.start().await;
         s.session("a").await;
         s.session("b").await;
         let _client = run_without_reading(&s, path, "a").await;
@@ -321,7 +319,24 @@ async fn a_client_that_never_reads_does_not_keep_its_slot() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(run_when_free(&s, "b").await.contains("done"), "{path}");
-        // Nor does it hold up the end of the server.
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unread_answer_does_not_hold_the_drain() {
+    for path in ["/run_sse", "/run"] {
+        let t = TeamDir::new(&main_model(&big_reply()));
+        let cfg = ServeConfig {
+            drain_delay: Duration::ZERO,
+            drain_timeout: Duration::from_millis(200),
+            ..ServeConfig::local()
+        };
+        let mut s = t.start_with(cfg, Duration::ZERO).await;
+        s.session("a").await;
+        let mut client = run_without_reading(&s, path, "a").await;
+        // The answer has begun.
+        client.read_exact(&mut [0; 12]).await.unwrap();
         s.stop.take().unwrap().send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(4), s.task)
             .await

@@ -30,6 +30,8 @@ data: {"error":"limit reached: max_model_calls (20)"}
 
 A stream that stops without a last frame, or whose connection closes early, was cut off. A run ends at its limits whether or not the client reads, and a client that is too slow may then miss events but not that last frame, if it goes on reading.
 
+**Read the answer promptly.** On both routes a run keeps its slot until its answer has been sent or the client leaves. The answer must be read before `run_timeout_seconds` have passed since the run started, or within 5 seconds of the end of the run, whichever is later. Then the server closes the connection, drops the rest of the answer and frees the slot. An answer to `/run` that is shorter than its `Content-Length` was cut off this way, although the run itself was complete.
+
 **Connections** are HTTP/1.1. The server closes a connection that does not send its first request head within 30 seconds, and one whose next request does not start within `run_timeout_seconds` plus 620 seconds of the start of the last one. A load balancer that reuses idle connections must drop them before 620 seconds.
 
 `/healthz` answers 200 while the process runs. `/readyz` answers 200 when it accepts traffic, else 503.
@@ -95,11 +97,11 @@ In agent files:
 
 | Key under `limits` | Default | Bounds |
 |---|---|---|
-| `max_concurrent_runs` | 16 | Active runs in one process. At most 10000. |
+| `max_concurrent_runs` | 16 | Active runs in one process, and answers not yet sent. At most 10000. |
 | `max_model_calls` | 20 | Model calls in one run, sub-agents included. At most 500, where gadk stops every run. Leave `ADK_MAX_LLM_CALLS`, which changes that, unset. |
 | `max_output_tokens_per_call` | 4096 | Output tokens requested from the model. A reply cut short is not an error. |
 | `max_total_tokens` | 200000 | Tokens in one run. Checked before each model call. A reply counts as the total its model reports or the sum of its input, output, thinking and tool-use tokens, whichever is larger. A complete reply without token counts ends the run with an error that names the model. |
-| `run_timeout_seconds` | 300 | Time of one run. At most 86400. In an experiment, times the number of turns in the longest conversation. |
+| `run_timeout_seconds` | 300 | Time of one run, and of reading its answer, for which there are always at least 5 seconds. At most 86400. In an experiment, times the number of turns in the longest conversation. |
 | `max_live_sessions` | 0 | WebSocket sessions on `/run_live`. 0 turns them off. Other limits do not bound them; only a drain ends them. |
 
 ### Experiment

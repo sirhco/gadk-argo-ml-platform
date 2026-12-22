@@ -58,6 +58,7 @@ Every run slot is in use, so new runs get 503 with `Retry-After`. This protects 
 - *More traffic.* Add replicas. Raise `max_concurrent_runs` in `deploy.yaml` only if memory allows.
 - *Slower runs.* Fix the latency; more slots only hide it.
 - *One client.* Ask it to slow down or limit it at the gateway.
+- *Clients that do not read their answers.* An answer keeps its slot until it has been sent, at most until `run_timeout_seconds` after the run started or 5 seconds after it ended, whichever is later. The logs then show `the client did not read its answer in time; closing the connection`. Such a run still counts with its own outcome and duration, so latency looks normal. Fix the client.
 
 **Done when** no requests have been refused for 10 minutes.
 

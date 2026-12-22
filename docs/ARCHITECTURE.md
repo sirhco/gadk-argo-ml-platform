@@ -27,7 +27,7 @@ flowchart LR
 | `limits` | Bounds the calls, tokens and time of each run |
 | `cost` | Adds up what an experiment spends |
 | `serve` | The HTTP server and its run slots |
-| `run` | The task that drives one run to its end, whether or not the client reads |
+| `run` | The task that drives one run to its end, whether or not the client reads, and holds its slot until the answer is sent |
 | `connection` | Connections, their time limits and the drain |
 | `chat` | A conversation without a server |
 | `experiment` | Compares variants and records what was compared |
@@ -38,7 +38,7 @@ flowchart LR
 
 1. `/healthz` and `/readyz` answer without authentication.
 2. Every other request is authenticated before its body is read.
-3. `/run` and `/run_sse` take a run slot, or get 503 with `Retry-After`. The slot is held until the response ends or the client leaves.
+3. `/run` and `/run_sse` take a run slot, or get 503 with `Retry-After`. The slot is held until the whole answer has been sent or the client leaves. A client that is still reading at the deadline, or five seconds after the run ended if that is later, loses the connection, which frees the slot.
 4. gadk runs the agent. A plugin counts model calls and tokens; the server ends the run at its deadline.
 5. A model that fails before it answers is replaced once by its fallback.
 

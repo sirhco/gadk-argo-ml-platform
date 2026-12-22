@@ -1,7 +1,9 @@
-//! One accepted run. A task of its own drives it, so that the run ends, and frees its slot, at its
-//! deadline or when the server shuts down, whether or not the client reads.
+//! One accepted run. A task of its own drives it, so that the run ends at its deadline or when the
+//! server shuts down, whether or not the client reads. The slot stays with the answer until it has
+//! been sent, or until the time for that is over and the connection is closed.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, BodyDataStream, Bytes};
@@ -12,13 +14,41 @@ use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt as _, stream};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
+use crate::connection::HangUp;
 use crate::limits::limit_message;
 use crate::metrics::Metrics;
 
 /// Events waiting for the client, and one place kept for the last frame.
 const BUFFER: usize = 3;
+
+/// The least time a client has to read the rest of an answer once the run has ended. An answer
+/// that is ready earlier has until the run's deadline.
+const TIME_TO_READ: Duration = Duration::from_secs(5);
+
+/// A run slot, free once the run and every part of its answer have been dropped.
+struct Slot {
+    _permit: OwnedSemaphorePermit,
+    _freed: DropGuard,
+}
+
+/// Part of an answer, which keeps the slot for as long as it is in memory.
+struct Held {
+    bytes: Bytes,
+    _slot: Arc<Slot>,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn hold(bytes: Bytes, slot: &Arc<Slot>) -> Bytes {
+    let _slot = slot.clone();
+    Bytes::from_owner(Held { bytes, _slot })
+}
 
 /// Holds a run slot, and reports the run when dropped.
 pub(crate) struct ActiveRun {
@@ -26,18 +56,25 @@ pub(crate) struct ActiveRun {
     started: Instant,
     timeout: Duration,
     metrics: Metrics,
-    _permit: OwnedSemaphorePermit,
+    slot: Arc<Slot>,
+    freed: CancellationToken,
 }
 
 impl ActiveRun {
     pub fn new(permit: OwnedSemaphorePermit, timeout: Duration, metrics: Metrics) -> Self {
+        let freed = CancellationToken::new();
+        let slot = Slot {
+            _permit: permit,
+            _freed: freed.clone().drop_guard(),
+        };
         Self {
             // What a panic leaves behind.
             outcome: "error",
             started: Instant::now(),
             timeout,
             metrics,
-            _permit: permit,
+            slot: Arc::new(slot),
+            freed,
         }
     }
 
@@ -79,16 +116,19 @@ enum End {
 }
 
 /// Runs `next` and answers through `client`, which is closed when the client leaves. `streams`
-/// says whether the run goes on after the response has started. `shutdown` ends the run.
+/// says whether the run goes on after the response has started. `shutdown` ends the run, and
+/// `hang_up` is used on a client that takes too long to read the answer.
 pub(crate) async fn drive(
     mut run: ActiveRun,
     streams: bool,
     shutdown: CancellationToken,
+    hang_up: HangUp,
     req: Request,
     next: Next,
     mut client: oneshot::Sender<Response>,
 ) {
     let deadline = run.started + run.timeout;
+    let freed = run.freed.clone();
     let ended = async {
         tokio::select! {
             () = tokio::time::sleep_until(deadline) => Why::Deadline,
@@ -97,14 +137,23 @@ pub(crate) async fn drive(
     };
     tokio::pin!(ended);
 
+    let answer = async {
+        let response = next.run(req).await;
+        if streams && response.status().is_success() {
+            response
+        } else {
+            whole(response, &run.slot).await
+        }
+    };
     let response = tokio::select! {
         biased;
-        response = next.run(req) => response,
+        response = answer => response,
         () = client.closed() => {
             run.outcome = "cancelled";
             return;
         }
         why = &mut ended => {
+            // Too short to be worth a slot.
             let message = run.ended(why);
             drop(run);
             let _ = client.send(refusal(why, streams, message));
@@ -113,7 +162,6 @@ pub(crate) async fn drive(
     };
     let status = response.status();
     if !streams || !status.is_success() {
-        // The run is over and its body complete, so the slot need not wait for the client.
         run.outcome = if status.is_success() {
             "ok"
         } else if status.is_client_error() {
@@ -123,6 +171,7 @@ pub(crate) async fn drive(
         };
         drop(run);
         let _ = client.send(response);
+        sent(&freed, deadline, &hang_up).await;
         return;
     }
 
@@ -139,13 +188,13 @@ pub(crate) async fn drive(
     let mut failed = false;
     let end = tokio::select! {
         biased;
-        end = forward(body.into_data_stream(), &events, &mut failed) => end,
+        end = forward(body.into_data_stream(), &run.slot, &events, &mut failed) => end,
         () = events.closed() => End::ClientLeft,
         why = &mut ended => End::Ended(why),
     };
     // gadk's stream has been dropped, which stops the agent.
     let frame = match end {
-        End::Ended(why) => Some(error_frame(&run.ended(why)).into()),
+        End::Ended(why) => Some(hold(error_frame(&run.ended(why)).into(), &run.slot)),
         End::Complete => {
             run.outcome = if failed { "error" } else { "ok" };
             Some(Bytes::new())
@@ -157,9 +206,40 @@ pub(crate) async fn drive(
         }
     };
     drop(run);
-    if let Some(frame) = frame {
-        last.send(Event::Last(frame));
+    match frame {
+        Some(frame) => drop(last.send(Event::Last(frame))),
+        None => drop(last),
     }
+    drop(events);
+    sent(&freed, deadline, &hang_up).await;
+}
+
+/// Waits until the answer has been sent or dropped, and closes the connection when that takes too
+/// long.
+async fn sent(freed: &CancellationToken, deadline: Instant, hang_up: &HangUp) {
+    let until = deadline.max(Instant::now() + TIME_TO_READ);
+    if tokio::time::timeout_at(until, freed.cancelled())
+        .await
+        .is_err()
+    {
+        tracing::warn!("the client did not read its answer in time; closing the connection");
+        hang_up.0.cancel();
+    }
+}
+
+/// `response` with its complete body, which keeps the slot.
+async fn whole(response: Response, slot: &Arc<Slot>) -> Response {
+    let (head, body) = response.into_parts();
+    match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => Response::from_parts(head, hold(bytes, slot).into()),
+        Err(_) => broke_off(),
+    }
+}
+
+/// The answer when a run ends without one.
+pub(crate) fn broke_off() -> Response {
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    (status, "the run broke off\n").into_response()
 }
 
 /// The answer to a run that ended before its response started.
@@ -180,14 +260,19 @@ enum Event {
 }
 
 /// Passes on `body`, waiting for the client. Sets `failed` when an event is an error.
-async fn forward(mut body: BodyDataStream, client: &mpsc::Sender<Event>, failed: &mut bool) -> End {
+async fn forward(
+    mut body: BodyDataStream,
+    slot: &Arc<Slot>,
+    client: &mpsc::Sender<Event>,
+    failed: &mut bool,
+) -> End {
     while let Some(chunk) = body.next().await {
         let Ok(chunk) = chunk else {
             return End::Broken;
         };
         // gadk sends one event per chunk.
         *failed |= chunk.starts_with(b"event: error\n");
-        if client.send(Event::Frame(chunk)).await.is_err() {
+        if client.send(Event::Frame(hold(chunk, slot))).await.is_err() {
             return End::ClientLeft;
         }
     }
@@ -249,7 +334,8 @@ mod tests {
                 let run = ActiveRun::new(permit, Duration::from_secs(5), metrics.clone());
                 let (client, response) = oneshot::channel();
                 let shutdown = CancellationToken::new();
-                tokio::spawn(drive(run, true, shutdown, req, next, client));
+                let hang_up = HangUp::default();
+                tokio::spawn(drive(run, true, shutdown, hang_up, req, next, client));
                 async { response.await.unwrap() }
             })
         };
@@ -264,6 +350,7 @@ mod tests {
         let request = Request::new(Body::empty());
         let response = TowerToHyperService::new(app).call(request).await.unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let text = body.ok().map(|b| String::from_utf8(b.to_vec()).unwrap());
         let _free = slots.acquire().await.unwrap();
         provider.force_flush().unwrap();
         let exported = exporter.get_finished_metrics().unwrap();
@@ -281,7 +368,6 @@ mod tests {
             .flat_map(|p| p.attributes())
             .find(|kv| kv.key.as_str() == "outcome")
             .unwrap();
-        let text = body.ok().map(|b| String::from_utf8(b.to_vec()).unwrap());
         (text, counted.value.to_string())
     }
 
