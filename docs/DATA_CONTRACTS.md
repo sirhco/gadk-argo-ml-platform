@@ -50,9 +50,9 @@ Every file rejects unknown keys. No file holds a secret: keys ending in `_env` n
 | `model` | The provider's model ID |
 | `location`, `project` | Vertex providers only. `location` is required for `anthropic_vertex`, whatever the environment has. `project` defaults to `GOOGLE_CLOUD_PROJECT`. They use Application Default Credentials. |
 | `base_url` | `openai` only: the http or https URL, with a host, of a compatible server, called through its Chat Completions API. It must report token counts (`usage`), also in streams, or runs fail; see `max_total_tokens`. Without it, OpenAI's Responses API is used. |
-| `api_key_env` | `openai` only. Default `OPENAI_API_KEY`; required with `base_url`. |
+| `api_key_env` | `openai` only. Default `OPENAI_API_KEY`; required with `base_url`. No other `OPENAI_*` variable is read. |
 | `price` | `{ input, output }` in USD per million tokens. Required for a model an experiment uses. |
-| `fallback` | Another model of the same provider, used when this one fails before it answers. One level only. |
+| `fallback` | Another model of the same provider, used when this one fails before it answers: status 408, 429, 500, 502, 503, 504 or Anthropic's 529, a failed connection, a timeout or an empty answer. Other errors, such as 400 or 401, end the call. One level only. |
 | `replies` | `fake` only: what it answers, in order. The last reply repeats. |
 
 A `fake` model answers from its script and is refused outside local mode. A reply can set `text`, `echo_instruction`, `delay_ms`, `hang`, `tokens: { input, output }`, `no_tokens`, `error: { code, message }` or `call: { name, args }`.

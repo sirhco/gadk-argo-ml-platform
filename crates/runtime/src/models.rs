@@ -15,7 +15,7 @@ use gadk_genai::{
 };
 use gadk_guard::TokenUsage;
 use gadk_model::{Backend, FallbackLlm, LiveConnection, Llm, LlmRequest, LlmResponse, ModelError};
-use gadk_platform::env::EnvProvider;
+use gadk_platform::env::{EnvProvider, MapEnv};
 use parking_lot::Mutex;
 
 use crate::config::{FakeReply, ModelEntry, ModelsFile, Provider};
@@ -96,7 +96,9 @@ impl ModelCatalog {
                 chain = chain.with_fallback(metered(backup, self.client(backup, e).await?));
             }
         }
-        let chain = chain.with_labels(self.with_fallback(name));
+        let chain = chain
+            .with_labels(self.with_fallback(name))
+            .with_should_fail_over(should_fail_over);
         Ok(Arc::new(Capped {
             inner: Arc::new(chain),
             max: options.max_output_tokens,
@@ -104,22 +106,18 @@ impl ModelCatalog {
     }
 
     async fn client(&self, name: &str, e: &ModelEntry) -> Result<Arc<dyn Llm>, String> {
-        let project = e
-            .project
-            .clone()
-            .or_else(|| self.env.var("GOOGLE_CLOUD_PROJECT"));
         match e.provider {
             Provider::Fake => self
                 .fake(name)
                 .map(|m| m as Arc<dyn Llm>)
                 .ok_or_else(|| format!("unknown model {name:?}")),
             Provider::GeminiVertex => {
-                gadk_gemini::GeminiModel::new(&e.model, self.gemini_config(e, project))
+                gadk_gemini::GeminiModel::new(&e.model, self.gemini_config(e))
                     .await
                     .map_err(|err| format!("model {name:?}: {err}"))
             }
             Provider::AnthropicVertex => {
-                gadk_anthropic::AnthropicModel::new(&e.model, self.anthropic_config(e, project))
+                gadk_anthropic::AnthropicModel::new(&e.model, self.anthropic_config(e))
                     .await
                     .map_err(|err| format!("model {name:?}: {err}"))
             }
@@ -130,24 +128,25 @@ impl ModelCatalog {
         }
     }
 
-    fn gemini_config(&self, e: &ModelEntry, project: Option<String>) -> gadk_gemini::ClientConfig {
+    fn project(&self, e: &ModelEntry) -> Option<String> {
+        let from_env = || self.env.var("GOOGLE_CLOUD_PROJECT");
+        e.project.clone().or_else(from_env)
+    }
+
+    fn gemini_config(&self, e: &ModelEntry) -> gadk_gemini::ClientConfig {
         gadk_gemini::ClientConfig {
             backend: Some(Backend::VertexAi),
-            project,
+            project: self.project(e),
             location: e.location.clone(),
             env: self.env.clone(),
             ..Default::default()
         }
     }
 
-    fn anthropic_config(
-        &self,
-        e: &ModelEntry,
-        project: Option<String>,
-    ) -> gadk_anthropic::ClientConfig {
+    fn anthropic_config(&self, e: &ModelEntry) -> gadk_anthropic::ClientConfig {
         gadk_anthropic::ClientConfig {
             backend: gadk_anthropic::Backend::Vertex,
-            project,
+            project: self.project(e),
             location: e.location.clone(),
             env: self.env.clone(),
             ..Default::default()
@@ -170,10 +169,17 @@ impl ModelCatalog {
             } else {
                 gadk_openai::Api::Responses
             },
-            env: self.env.clone(),
+            // gadk would read the base URL and extra headers from `OPENAI_*` variables.
+            env: Arc::new(MapEnv::default()),
             ..Default::default()
         })
     }
+}
+
+/// Whether the next model of a chain is tried after this error. gadk's default check does not know
+/// the errors of these two clients; theirs include it.
+fn should_fail_over(e: &ModelError) -> bool {
+    gadk_openai::should_fail_over(e) || gadk_anthropic::should_fail_over(e)
 }
 
 /// Resolves the `model` text of agent files, with an optional other model for the root agent.
@@ -479,7 +485,6 @@ impl FakeReply {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use gadk_guard::ModelPrice;
-    use gadk_platform::env::MapEnv;
 
     use super::*;
     use crate::config::parse_yaml;
@@ -495,20 +500,13 @@ mod tests {
             "models:\n  g: {provider: gemini_vertex, model: gm, location: us}\n  a: {provider: anthropic_vertex, model: am, location: global, project: mine}\n",
             &[("GOOGLE_CLOUD_PROJECT", "from-env")],
         );
-        let project = |e: &ModelEntry| {
-            e.project
-                .clone()
-                .or_else(|| c.env.var("GOOGLE_CLOUD_PROJECT"))
-        };
-        let e = c.entry("g").unwrap();
-        let g = c.gemini_config(e, project(e));
+        let g = c.gemini_config(c.entry("g").unwrap());
         assert_eq!(g.backend, Some(Backend::VertexAi));
         assert_eq!(
             (g.project.as_deref(), g.location.as_deref()),
             (Some("from-env"), Some("us"))
         );
-        let e = c.entry("a").unwrap();
-        let a = c.anthropic_config(e, project(e));
+        let a = c.anthropic_config(c.entry("a").unwrap());
         assert_eq!(a.backend, gadk_anthropic::Backend::Vertex);
         assert_eq!(
             (a.project.as_deref(), a.location.as_deref()),
@@ -614,6 +612,260 @@ mod tests {
                 "models:\n  m: {{provider: openai, model: m, base_url: 'http://{addr}', api_key_env: KEY}}\n"
             );
             assert_eq!(charged(&yaml, 1).await.1, estimated, "{answer:?}");
+        }
+    }
+
+    /// The headers and bodies of the requests a stub server got.
+    type Requests = Arc<Mutex<Vec<(axum::http::HeaderMap, serde_json::Value)>>>;
+
+    /// A server that answers every request with what `answer` returns for its body: a status, a
+    /// content type and a body.
+    async fn stub(
+        answer: impl Fn(&serde_json::Value) -> (u16, &'static str, String)
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    ) -> (String, Requests) {
+        let requests = Requests::default();
+        let seen = requests.clone();
+        let app = axum::Router::new().fallback(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<_>| async move {
+                let (status, content_type, text) = answer(&body);
+                seen.lock().push((headers, body));
+                // Clients retry at once.
+                let headers = [("content-type", content_type), ("retry-after-ms", "1")];
+                let status = axum::http::StatusCode::from_u16(status).unwrap();
+                (status, headers, text)
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, requests)
+    }
+
+    /// A Chat Completions answer with this usage, streamed if the request asks for that.
+    fn completion(
+        request: &serde_json::Value,
+        usage: serde_json::Value,
+    ) -> (u16, &'static str, String) {
+        let stream = request["stream"] == true;
+        let part = if stream { "delta" } else { "message" };
+        let body = serde_json::json!({
+            "id": "c", "created": 1, "model": "m",
+            "object": if stream { "chat.completion.chunk" } else { "chat.completion" },
+            "choices": [{
+                "index": 0, "finish_reason": "stop",
+                part: {"role": "assistant", "content": "hi"},
+            }],
+            "usage": usage,
+        });
+        if stream {
+            let text = format!("data: {body}\n\ndata: [DONE]\n\n");
+            (200, "text/event-stream", text)
+        } else {
+            (200, "application/json", body.to_string())
+        }
+    }
+
+    fn tokens() -> serde_json::Value {
+        serde_json::json!({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
+    }
+
+    fn openai(url: &str) -> String {
+        format!("{{provider: openai, model: m, base_url: '{url}', api_key_env: KEY}}")
+    }
+
+    fn with_spare(url: &str, spare: &str) -> String {
+        let m = openai(url).replace('}', ", fallback: spare}");
+        format!("models:\n  m: {m}\n  spare: {}\n", openai(spare))
+    }
+
+    /// The last item of a call of the model `m`.
+    async fn last(
+        catalog: &ModelCatalog,
+        meter: Option<Arc<CostMeter>>,
+        stream: bool,
+    ) -> Result<LlmResponse, ModelError> {
+        let options = ModelOptions {
+            max_output_tokens: 1000,
+            meter,
+            stand_ins: false,
+        };
+        let model = catalog.build("m", &options).await.unwrap();
+        let replies = model
+            .generate_content(request(), stream)
+            .collect::<Vec<_>>();
+        let replies = tokio::time::timeout(Duration::from_secs(20), replies).await;
+        replies.unwrap().pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_openai_model_falls_back_when_its_server_is_unavailable() {
+        let (good, _) = stub(|r| completion(r, tokens())).await;
+        let mut cases = Vec::new();
+        for (status, want) in [(429, true), (503, true), (400, false), (401, false)] {
+            let (bad, requests) = stub(move |_| (status, "application/json", "{}".into())).await;
+            cases.push((status.to_string(), bad, Some(requests), want));
+        }
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        cases.push(("refused".into(), format!("http://{addr}"), None, true));
+
+        let calls = cases.iter().flat_map(|case| [(case, false), (case, true)]);
+        let calls = calls.map(|((name, bad, requests, want), stream)| {
+            let catalog = catalog(&with_spare(bad, &good), &[("KEY", "k")]);
+            async move {
+                let got = last(&catalog, None, stream).await;
+                assert_eq!(got.is_ok(), *want, "{name} stream={stream}: {got:?}");
+                if let Ok(reply) = got {
+                    let label = &reply.custom_metadata[gadk_model::MODEL_LABEL_KEY];
+                    assert_eq!(label, "spare", "{name} stream={stream}");
+                }
+                if let Some(requests) = requests {
+                    assert!(!requests.lock().is_empty(), "{name}");
+                }
+            }
+        });
+        futures::future::join_all(calls).await;
+    }
+
+    #[tokio::test]
+    async fn a_reached_cost_cap_is_not_a_reason_to_fall_back() {
+        let (url, requests) = stub(|r| completion(r, tokens())).await;
+        let catalog = catalog(&with_spare(&url, &url), &[("KEY", "k")]);
+        let prices = ["m", "spare"].map(|m| (m.to_owned(), ModelPrice::new(1.0, 1.0)));
+        let meter = Arc::new(CostMeter::new(0.0, prices.into()));
+        let e = last(&catalog, Some(meter), false).await.unwrap_err();
+        assert!(!should_fail_over(&e));
+        assert_eq!(e.to_string(), crate::cost::COST_CAP_REACHED);
+        assert!(requests.lock().is_empty());
+    }
+
+    /// Claude on Vertex needs credentials; the same client on Anthropic's own API has the same
+    /// errors.
+    #[tokio::test]
+    async fn anthropic_errors_fall_back_when_they_are_temporary() {
+        for (status, want) in [
+            (429, true),
+            (503, true),
+            (529, true),
+            (400, false),
+            (401, false),
+        ] {
+            let (url, _) = stub(move |_| (status, "application/json", "{}".into())).await;
+            let config = gadk_anthropic::ClientConfig {
+                api_key: Some("k".into()),
+                base_url: Some(url),
+                env: Arc::new(MapEnv::default()),
+                ..Default::default()
+            };
+            let model = gadk_anthropic::AnthropicModel::new("claude", config);
+            let mut replies = model.await.unwrap().generate_content(request(), false);
+            let e = replies.next().await.unwrap().unwrap_err();
+            assert_eq!(should_fail_over(&e), want, "{status}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_reasoning_tokens_are_charged_once() {
+        let (url, _) = stub(|r| {
+            completion(
+                r,
+                serde_json::json!({
+                    "prompt_tokens": 0, "completion_tokens": 1_000_000,
+                    "total_tokens": 1_000_000,
+                    "completion_tokens_details": {"reasoning_tokens": 900_000},
+                }),
+            )
+        })
+        .await;
+        let catalog = catalog(
+            &format!("models:\n  m: {}\n", openai(&url)),
+            &[("KEY", "k")],
+        );
+        for stream in [false, true] {
+            let prices = BTreeMap::from([("m".to_owned(), ModelPrice::new(1.0, 10.0))]);
+            let meter = Arc::new(CostMeter::new(100.0, prices));
+            last(&catalog, Some(meter.clone()), stream).await.unwrap();
+            let cost = meter.total_usd();
+            assert!((cost - 10.0).abs() < 1e-9, "stream={stream}: {cost}");
+            assert_eq!(meter.estimated_calls(), 0);
+        }
+    }
+
+    /// `models.yaml` uses the Responses API only at OpenAI's own address, so this test makes the
+    /// client itself.
+    #[tokio::test]
+    async fn a_responses_reply_without_usage_has_an_unknown_cost() {
+        let (url, _) = stub(|_| {
+            let body = serde_json::json!({
+                "id": "r", "object": "response", "status": "completed", "model": "m",
+                "output": [{
+                    "type": "message", "id": "o", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+                }],
+            });
+            (200, "application/json", body.to_string())
+        })
+        .await;
+        let config = gadk_openai::ClientConfig {
+            api_key: "k".into(),
+            base_url: url,
+            env: Arc::new(MapEnv::default()),
+            ..Default::default()
+        };
+        let inner = gadk_openai::new_model("m", config).unwrap();
+        let reply = inner.generate_content(request(), false).next().await;
+        assert!(reply.unwrap().unwrap().usage_metadata.is_none());
+
+        let prices = BTreeMap::from([("m".to_owned(), ModelPrice::new(1.0, 1.0))]);
+        let meter = Arc::new(CostMeter::new(1.0, prices));
+        let metered = Metered {
+            inner,
+            label: "m".into(),
+            meter: meter.clone(),
+        };
+        let reply = metered.generate_content(request(), false).next().await;
+        let e = reply.unwrap().unwrap_err().to_string();
+        assert!(e.contains("its cost is unknown"), "{e}");
+        assert_eq!(meter.estimated_calls(), 1);
+        assert!(meter.total_usd() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn openai_clients_have_no_input_but_the_key_and_the_url() {
+        let (url, requests) = stub(|r| completion(r, tokens())).await;
+        let c = catalog(
+            &format!(
+                "models:\n  m: {}\n  o: {{provider: openai, model: m}}\n",
+                openai(&url)
+            ),
+            &[
+                ("KEY", "k"),
+                ("OPENAI_API_KEY", "openai-key"),
+                ("OPENAI_BASE_URL", "http://127.0.0.1:9"),
+                ("OPENAI_ORG_ID", "hidden-org"),
+                ("OPENAI_PROJECT_ID", "hidden-project"),
+                ("OPENAI_CUSTOM_HEADERS", "X-Team: hidden-header"),
+            ],
+        );
+        last(&c, None, false).await.unwrap();
+        let requests = requests.lock();
+        let headers = &requests[0].0;
+        assert_eq!(headers["authorization"], "Bearer k");
+        let all = format!("{headers:?}");
+        assert!(
+            !all.contains("hidden") && !all.contains("openai-key"),
+            "{all}"
+        );
+
+        let o = c.openai_config(c.entry("o").unwrap()).unwrap();
+        assert_eq!(o.api_key, "openai-key");
+        for name in ["BASE_URL", "ORG_ID", "PROJECT_ID", "CUSTOM_HEADERS"] {
+            assert_eq!(o.env.var(&format!("OPENAI_{name}")), None, "{name}");
         }
     }
 }
