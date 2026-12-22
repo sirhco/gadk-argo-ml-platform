@@ -19,26 +19,26 @@ panic = "deny"
 
 [workspace.dependencies]
 runtime = { path = "crates/runtime" }
-gadk-agent = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-anthropic = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-auth = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-configurable = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-engine = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-gemini = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-eval = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-eval-monitor = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-server = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-session = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-telemetry = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-session-database = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42", default-features = false, features = ["postgres"] }
-gadk-genai = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-guard = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-mcp = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-model = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42", features = ["gcp-auth"] }
-gadk-openai = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-openapi = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-platform = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-prompts = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
+gadk-agent = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-anthropic = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-auth = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-configurable = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-engine = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-gemini = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-eval = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-eval-monitor = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-server = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-session = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-telemetry = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-session-database = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970", default-features = false, features = ["postgres"] }
+gadk-genai = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-guard = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-mcp = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-model = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970", features = ["gcp-auth"] }
+gadk-openai = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-openapi = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-platform = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
+gadk-prompts = { git = "https://github.com/sirhco/gadk-rust", rev = "ef0f22d732d431052ec01ed3101a43c7f4d30970" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 async-trait = "0.1.92"
 clap = { version = "4.6.7", features = ["derive"] }
