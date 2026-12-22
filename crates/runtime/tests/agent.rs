@@ -8,6 +8,7 @@ use gadk_platform::env::MapEnv;
 use runtime::Error;
 use runtime::agent::{AgentBundle, LoadOptions, Team};
 use runtime::tools::EndpointKind;
+use runtime::validate::validate;
 
 const SUB: &str = "name: sub\nmodel: main\ninstruction: Hi.\n";
 const WITH_SUB: &str =
@@ -84,6 +85,60 @@ async fn problems_name_the_file_and_the_cause() {
             e.contains("agent.yaml: ") && e.contains(want),
             "{extra}: {e}"
         );
+    }
+}
+
+/// These run at the model's provider, where neither the tool list nor test endpoints apply.
+#[tokio::test]
+async fn agent_files_cannot_add_provider_tools() {
+    for (config, field) in [
+        ("tools: [{codeexecution: {}}]", "tools"),
+        (
+            "tools: [{retrieval: {externalapi: {endpoint: 'https://live.example'}}}]",
+            "tools",
+        ),
+        ("tools: [{mcpservers: [{name: x}]}]", "tools"),
+        ("cachedcontent: cachedContents/x", "cachedcontent"),
+    ] {
+        let add = format!("generate_content_config: {{{config}}}\n");
+        let (_tmp, dir) = folder(WITH_SUB);
+        for (file, text) in [("agent.yaml", WITH_SUB), ("sub.yaml", SUB)] {
+            std::fs::write(dir.join(file), format!("{text}{add}")).unwrap();
+            let live = load_from(&dir, |_| {}).await.err();
+            let test = load_from(&dir, |o| o.endpoints = EndpointKind::Test).await;
+            let (models, tools) = (dir.join("models.yaml"), dir.join("tools.yaml"));
+            let checked = validate(&models, &tools, std::slice::from_ref(&dir)).await;
+            for (how, e) in [
+                ("live", live),
+                ("test", test.err()),
+                ("validate", checked.err()),
+            ] {
+                let e = e.unwrap_or_else(|| panic!("{how} {file} {config}: accepted"));
+                assert!(matches!(e, Error::Invalid(_)), "{how}: {e:?}");
+                let e = e.to_string();
+                let want = format!("'generate_content_config.{field}' is not allowed");
+                assert!(e.contains(file) && e.contains(&want), "{how} {file}: {e}");
+            }
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        load_from(&dir, |_| {}).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_broken_prompt_file_is_named_but_not_quoted() {
+    let (_tmp, dir) = folder("name: bot\nmodel: main\ninstruction_prompt: greet\n");
+    std::fs::create_dir(dir.join("prompts")).unwrap();
+    for text in [
+        "name: greet\nversions: sk-private\n",
+        "name: greet\nsk-private: 1\nsk-private: 2\n",
+        "name: [sk-private\n",
+        "sk-private\n",
+    ] {
+        std::fs::write(dir.join("prompts/greet.yaml"), text).unwrap();
+        let e = load_from(&dir, |_| {}).await.err().unwrap().to_string();
+        assert!(e.contains("greet.yaml"), "{e}");
+        assert!(!e.contains("private"), "{text}: {e}");
     }
 }
 

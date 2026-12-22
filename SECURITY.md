@@ -30,6 +30,7 @@ Do not open a public issue. Use **Security > Report a vulnerability** on this re
 
 ## What stays with each team
 
+- Review agent files like code. Their tools are limited to the list above, but `generate_content_config` can still name a place for the provider to write output (`generationoutputconfig.outputuriprefix`) or files for it to read (file URIs in `systeminstruction`).
 - Model output is untrusted. Validate it before another system acts on it.
 - Remove personal data before it reaches a model, and check each provider's retention terms.
 - A tool with a `live` endpoint acts with the runner's credentials. Give those the least access that works.

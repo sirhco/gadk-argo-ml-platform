@@ -52,7 +52,8 @@ async fn a_new_prompt_is_used_and_a_bad_one_is_not() {
     save_prompt(&prompts.join("..v1"), "greet", "Say one.", true).await;
     save_prompt(&prompts.join("..v2"), "greet", "Say two.", true).await;
     std::fs::create_dir_all(prompts.join("..v3")).unwrap();
-    std::fs::write(prompts.join("..v3/greet.yaml"), "name: [").unwrap();
+    let broken = "name: greet\nversions: sk-private\n";
+    std::fs::write(prompts.join("..v3/greet.yaml"), broken).unwrap();
     save_prompt(&prompts.join("..v4"), "greet", "Say four.", false).await;
     publish(&prompts, "..v1");
     symlink("..data/greet.yaml", prompts.join("greet.yaml")).unwrap();
@@ -76,6 +77,10 @@ async fn a_new_prompt_is_used_and_a_bad_one_is_not() {
         let log = warnings.0.lock().unwrap().clone();
         let warned = log.contains("prompt registry refresh failed");
         assert_eq!(warned, warns, "{version}: {log}");
+        if version == "..v3" {
+            assert!(log.contains("greet.yaml"), "{log}");
+        }
+        assert!(!log.contains("private"), "{log}");
     }
 }
 

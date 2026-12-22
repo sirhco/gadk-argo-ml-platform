@@ -97,7 +97,7 @@ In agent files:
 - `instruction_prompt` names a prompt and uses its `production` version. It replaces `instruction`.
 - A remote tool is `- { name: RemoteTool, args: { endpoint: <name in tools.yaml>, tools: [<optional filter>] } }`.
 - The built-in tools are `exit_loop`, `google_search`, `url_context`, `google_maps_grounding` and `ExampleTool`. `McpToolset`, `AgentTool` and `LongRunningFunctionTool` are refused; use `RemoteTool` and `sub_agents`.
-- Keys inside `generate_content_config` are lowercase without separators, such as `maxoutputtokens`.
+- Keys inside `generate_content_config` are lowercase without separators, such as `maxoutputtokens`. `tools` and `cachedcontent` are refused there, because they could add tools that are not in the lists above.
 
 ### `deploy.yaml`
 
