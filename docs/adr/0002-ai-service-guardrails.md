@@ -1,43 +1,30 @@
-# ADR-0002: Production Guardrails for AI & LLM-Backed Services
+# ADR-0002: Guardrails for agents that call models
 
-- **Status:** Accepted (Conditional — applies whenever a derived service invokes LLMs or AI agents)
+- **Status:** Accepted; amended 2026-12-21 for the agent platform
 - **Date:** 2026-12-13
-- **Owners:** Platform Engineering, Production Operations & AppSec
-- **Supersedes:** None
 
 ## Context
 
-The core `production-blueprint` reference engine is deliberately deterministic and zero-LLM-dependency so non-AI backend services remain lightweight, offline-testable, and free of external vendor lock-in. However, many services instantiated from this template will incorporate generative AI models (classification, extraction, summarization, RAG, or agentic tool calls).
-
-Without explicit engineering-to-operations standards, LLM-backed services fail silently in production through prompt regressions, runaway token spend, prompt-injection data exfiltration, opaque latency spikes, and missing vendor fallback paths.
+A service built on language models fails in ways other services do not: a prompt change makes answers worse without an error, a loop spends money, an instruction hidden in a document misleads the agent, or a provider slows down. The platform should prevent these by default, so that each team does not have to.
 
 ## Decision
 
-Any derived service that invokes an LLM or AI agent **must** implement six operational guardrails in addition to the baseline `production-blueprint` invariants:
+| Guardrail | How the platform meets it | Status |
+|---|---|---|
+| Versioned prompts and evals | Prompt versions and eval sets are files in the agent folder. `lab experiment` compares versions on them. | Met |
+| Evals block a merge | An experiment below its pass rate fails the pull request. | Stage 4 |
+| Token, time and cost limits | Every run has limits on model calls, tokens and time. Every experiment has a cost cap. | Met |
+| Provider failures | The model client retries, then a `fallback` model answers. This replaces the circuit breaker first planned: it needs no shared state, and gadk already provides both. | Changed |
+| Telemetry | Traces and metrics follow the OpenTelemetry `gen_ai.*` names, over OTLP. Alerts cover errors, latency, refused requests and token use. | Met |
+| Validated output | Each team validates structured output before another system acts on it. | Team |
+| Personal data | Each team removes it before it reaches a model. The platform does not log message content. | Team |
 
-1. **Versioned Prompts & Golden Eval Suites (`evals/`):**
-   - Prompts and system instructions are versioned in source control (never hand-edited in cloud consoles without Git review).
-   - Golden evaluation datasets live under `evals/` (analogous to `testdata/fuzz/`) and run in CI with deterministic quality/accuracy floor thresholds; regressions block merge.
+Tools are limited too: an agent reaches only the tools in `tools.yaml`, experiments use test endpoints, and no configuration can start a program.
 
-2. **Structured Output Validation & Trust Boundaries:**
-   - Treat all LLM outputs as **untrusted input** (identical to inbound webhooks). Validate against a strict JSON Schema / typed struct before passing to downstream state transitions, database writes, or external tool calls.
-   - Separate system instructions from untrusted user/webhook content to mitigate prompt injection; never grant an LLM autonomous access to mutating administrative endpoints without explicit policy checks or human approval.
-
-3. **Token, Latency & Cost Budgets:**
-   - Enforce per-request `max_tokens`, hard request timeouts, bounded retry counts (with backoff + jitter), and per-tenant/global spend rate limits so retry storms cannot cause unbounded provider bills.
-   - Implement a circuit breaker and degraded fallback behavior (deterministic fallback, cached response, or DLQ deferral) when the upstream model provider returns `429`/`5xx`.
-
-4. **OpenTelemetry GenAI Semantic Conventions:**
-   - Emit OTLP spans and metrics following OpenTelemetry `gen_ai.*` semantic conventions (`gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons`) correlated with `trace_id`, `event_id`, and `idempotency_key`.
-   - Export via the same `OTEL_EXPORTER_OTLP_ENDPOINT` collector pipeline (`ops/otel-collector-config.yaml`) with zero backend lock-in.
-
-5. **PII & Secret Redaction Before Model Egress:**
-   - Redact secrets, credentials, and unnecessary PII prior to sending payloads to external model endpoints, and document model provider data-retention/zero-data-retention (ZDR) posture in `docs/HANDOFF_ACCEPTANCE.md`.
-
-6. **Runbook & Alert Coverage:**
-   - Add alerts to `ops/alerts.yaml` (and matching playbooks in `docs/RUNBOOK.md`) for provider error/429 spikes, token spend anomalies, and eval-drift/schema-validation failure spikes.
+The handoff checklist asks each team to confirm the last two rows.
 
 ## Consequences
 
-- **Positive:** Non-AI services stay zero-dependency and fast, while AI-powered services built from this blueprint inherit clear, auditable production readiness criteria from day one.
-- **Negative:** Teams adding LLM calls must budget upfront effort for `evals/` golden fixtures, schema validation, and cost/fallback alerts before production handoff.
+- Teams get limits and telemetry without writing code, and can tighten the limits in `deploy.yaml`.
+- A run that reaches a limit fails visibly. Teams with long tasks must raise their limits.
+- The last two guardrails depend on each team until the platform can enforce them.

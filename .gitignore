@@ -1,43 +1,11 @@
-# Build artifacts & reports
-bin/
-dist/
-build/
-out/
-reports/
-coverage.out
-coverage.xml
-junit.xml
-sbom.cdx.json
-
-# Go
-*.test
-*.prof
-
-# Rust
-stacks/rust/target/
+# Build output
 target/
-stacks/rust/fuzz/target/
-stacks/rust/fuzz/artifacts/
+dist/
 
-# .NET
-**/bin/
-**/obj/
-*.user
-*.suo
+# Experiment reports
+.lab/
 
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-
-# Node / TypeScript
-node_modules/
-*.tsbuildinfo
-
-# OS / Editor / Local Agent State
+# OS, editor and local agent state
 .DS_Store
 .idea/
 .vscode/

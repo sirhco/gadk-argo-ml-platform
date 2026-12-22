@@ -4,27 +4,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
-  - package-ecosystem: gomod
-    directory: /stacks/go
-    schedule:
-      interval: weekly
   - package-ecosystem: cargo
-    directory: /stacks/rust
+    directory: /
     schedule:
       interval: weekly
     groups:
-      rust-crypto:
-        patterns:
-          - "hmac"
-          - "sha2"
-          - "digest"
-          - "crypto-common"
-          - "block-buffer"
-  - package-ecosystem: docker
-    directory: /stacks/go
-    schedule:
-      interval: weekly
-  - package-ecosystem: docker
-    directory: /stacks/rust
-    schedule:
-      interval: weekly
+      gadk:
+        patterns: ["gadk*"]

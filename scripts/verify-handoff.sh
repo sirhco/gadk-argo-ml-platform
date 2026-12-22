@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Vendor-grade engineering-to-operations handoff readiness gate.
-# Validates required files, active CI/CD forge(s) (Azure DevOps and/or GitHub Actions),
-# ADRs, fuzz regression seeds, zero unresolved placeholders,
-# ops/alerts.yaml -> docs/RUNBOOK.md#<anchor> resolution, Taskfile.yml / Taskfile.stack.yml
-# uniform target contracts, and (in --strict mode) that all HANDOFF_ACCEPTANCE.md checkboxes are checked.
+# Checks that the repository can be handed to another team: required files, GitHub governance,
+# parser seeds, no unresolved placeholders, runbook anchors, tasks and agent skills. With
+# --strict, every checkbox in docs/HANDOFF_ACCEPTANCE.md must also be checked.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -38,12 +36,14 @@ fail() {
 
 cd "${REPO_ROOT}"
 
-# 1. Verify required core forge-agnostic files and ADRs exist
+# 1. Verify required files exist
 REQUIRED_FILES=(
   "README.md"
   "AGENTS.md"
   "SECURITY.md"
   "LICENSE"
+  "Cargo.toml"
+  "Cargo.lock"
   "Taskfile.yml"
   "mise.toml"
   ".devcontainer/devcontainer.json"
@@ -52,13 +52,21 @@ REQUIRED_FILES=(
   "docs/DATA_CONTRACTS.md"
   "docs/RUNBOOK.md"
   "docs/HANDOFF_ACCEPTANCE.md"
-  "docs/adr/0001-idempotency-model.md"
   "docs/adr/0002-ai-service-guardrails.md"
+  "docs/adr/0003-config-first-agents.md"
+  "docs/adr/0004-four-stages.md"
   "ops/alerts.yaml"
   "ops/dashboard.json"
   "ops/docker-compose.yml"
   "ops/otel-collector-config.yaml"
-  "scripts/init-stack.sh"
+  ".github/workflows/ci.yml"
+  ".github/workflows/release.yml"
+  ".github/copilot-instructions.md"
+  ".github/pull_request_template.md"
+  ".github/CODEOWNERS"
+  ".github/dependabot.yml"
+  ".github/ruleset.json"
+  "scripts/apply-gh-rulesets.sh"
   "scripts/smoke-test.sh"
   "scripts/verify-handoff.sh"
 )
@@ -71,61 +79,10 @@ for f in "${REQUIRED_FILES[@]}"; do
   fi
 done
 if [[ "${MISSING_FILES}" -eq 0 ]]; then
-  pass "All ${#REQUIRED_FILES[@]} required core repository, ADR, and ops files exist"
+  pass "All ${#REQUIRED_FILES[@]} required files exist"
 fi
 
-# 1b. Forge-aware CI/CD & governance verification (requires Azure DevOps, GitHub Actions, or both)
-HAS_AZDO=false
-HAS_GITHUB=false
-JSON_FILES=("ops/dashboard.json" ".devcontainer/devcontainer.json")
-
-if [[ -f "azure-pipelines.yml" ]]; then
-  HAS_AZDO=true
-  AZDO_FILES=(
-    ".azuredevops/pull_request_template.md"
-    ".azuredevops/branch-policies.json"
-    "scripts/apply-azdo-policies.sh"
-  )
-  AZDO_MISSING=0
-  for f in "${AZDO_FILES[@]}"; do
-    if [[ ! -f "${f}" ]]; then
-      fail "Missing Azure DevOps governance file: ${f}"
-      AZDO_MISSING=$((AZDO_MISSING + 1))
-    fi
-  done
-  if [[ "${AZDO_MISSING}" -eq 0 ]]; then
-    pass "Azure DevOps CI/CD and branch governance files verified"
-  fi
-  JSON_FILES+=(".azuredevops/branch-policies.json")
-fi
-
-if [[ -f ".github/workflows/ci.yml" ]]; then
-  HAS_GITHUB=true
-  GH_FILES=(
-    ".github/workflows/release.yml"
-    ".github/copilot-instructions.md"
-    ".github/pull_request_template.md"
-    ".github/CODEOWNERS"
-    ".github/dependabot.yml"
-    ".github/ruleset.json"
-    "scripts/apply-gh-rulesets.sh"
-  )
-  GH_MISSING=0
-  for f in "${GH_FILES[@]}"; do
-    if [[ ! -f "${f}" ]]; then
-      fail "Missing GitHub governance file: ${f}"
-      GH_MISSING=$((GH_MISSING + 1))
-    fi
-  done
-  if [[ "${GH_MISSING}" -eq 0 ]]; then
-    pass "GitHub Actions CI/CD and branch ruleset governance files verified"
-  fi
-  JSON_FILES+=(".github/ruleset.json")
-fi
-
-if [[ "${HAS_AZDO}" == "false" && "${HAS_GITHUB}" == "false" ]]; then
-  fail "No CI/CD pipeline found (expected azure-pipelines.yml and/or .github/workflows/ci.yml)"
-fi
+JSON_FILES=("ops/dashboard.json" ".devcontainer/devcontainer.json" ".github/ruleset.json")
 
 # 2. Verify all scripts under scripts/*.sh are executable
 NON_EXEC=0
@@ -221,63 +178,26 @@ else
   fail "One or more ops/alerts.yaml runbook_url anchors failed validation"
 fi
 
-# 6. Verify uniform Taskfile.yml and Taskfile.stack.yml contracts
+# 6. Verify Taskfile.yml has every task that CI, the docs and the skills use
 if python3 - <<'PY'
 import pathlib, re, sys
 
-required_stack_targets = [
+required = [
     "setup", "fmt", "lint", "test:unit", "test:integration",
-    "test:race", "fuzz", "sec", "build", "ci",
+    "test:race", "fuzz", "sec", "build", "ci", "verify-handoff", "smoke",
 ]
-required_root_targets = required_stack_targets + ["verify-handoff", "init-stack"]
-
-def extract_targets(path: pathlib.Path) -> set[str]:
-    targets = set()
-    in_tasks = False
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if re.match(r"^tasks:\s*$", line):
-            in_tasks = True
-            continue
-        if in_tasks:
-            if line and not line.startswith(" ") and not line.startswith("#"):
-                break
-            m = re.match(r"^  ([a-zA-Z0-9:_-]+):\s*$", line)
-            if m:
-                targets.add(m.group(1))
-    return targets
-
-root_targets = extract_targets(pathlib.Path("Taskfile.yml"))
-missing_root = [t for t in required_root_targets if t not in root_targets]
-if missing_root:
-    print(f"Taskfile.yml missing required targets: {missing_root}", file=sys.stderr)
+text = pathlib.Path("Taskfile.yml").read_text(encoding="utf-8")
+tasks = text.split("\ntasks:\n", 1)[-1]
+found = set(re.findall(r"^  ([a-zA-Z0-9:_-]+):\s*$", tasks, flags=re.MULTILINE))
+missing = [t for t in required if t not in found]
+if missing:
+    print(f"Taskfile.yml is missing: {missing}", file=sys.stderr)
     sys.exit(1)
-
-stack_files = []
-if pathlib.Path("Taskfile.stack.yml").is_file():
-    stack_files.append(pathlib.Path("Taskfile.stack.yml"))
-else:
-    if pathlib.Path("stacks").is_dir():
-        stack_files.extend(sorted(pathlib.Path("stacks").glob("*/Taskfile.stack.yml")))
-    if pathlib.Path("templates/minimal").is_dir():
-        stack_files.extend(sorted(pathlib.Path("templates/minimal").glob("*/Taskfile.stack.yml")))
-
-if not stack_files:
-    print("No Taskfile.stack.yml found at root or under stacks/*/", file=sys.stderr)
-    sys.exit(1)
-
-for sf in stack_files:
-    st = extract_targets(sf)
-    missing = [t for t in required_stack_targets if t not in st]
-    if missing:
-        print(f"{sf} missing required stack targets: {missing}", file=sys.stderr)
-        sys.exit(1)
-
-print(f"Verified Taskfile.yml and {len(stack_files)} Taskfile.stack.yml file(s)")
 PY
 then
-  pass "Taskfile.yml and all Taskfile.stack.yml contracts satisfied"
+  pass "Taskfile.yml has every required task"
 else
-  fail "Taskfile target contract check failed"
+  fail "Taskfile.yml check failed"
 fi
 
 # 6b. Verify shared agent skills under .agents/skills/*/SKILL.md have valid frontmatter

@@ -1,5 +1,5 @@
 {
-  "name": "production-blueprint",
+  "name": "agent-platform",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
   "remoteUser": "vscode",
   "features": {
@@ -9,10 +9,7 @@
   "customizations": {
     "vscode": {
       "extensions": [
-        "golang.go",
         "rust-lang.rust-analyzer",
-        "ms-python.python",
-        "ms-dotnettools.csdevkit",
         "redhat.vscode-yaml",
         "timonwong.shellcheck"
       ]

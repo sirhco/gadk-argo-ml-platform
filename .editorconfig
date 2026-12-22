@@ -8,12 +8,7 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 2
 
-[*.go]
-indent_style = tab
-indent_size = 4
-
-[*.{rs,py,cs}]
-indent_style = space
+[*.rs]
 indent_size = 4
 
 [*.md]

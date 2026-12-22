@@ -1,3 +1,3 @@
-# GitHub Copilot Repository Instructions
+# GitHub Copilot instructions
 
-Read and follow [AGENTS.md](../AGENTS.md) as the single source of truth for repository architecture invariants, `Taskfile.yml` verification commands, mandatory co-change rules, security/PII boundaries, and shared skills under `.agents/skills/`.
+Read and follow [AGENTS.md](../AGENTS.md). It is the single source for this repository's rules, commands and skills.

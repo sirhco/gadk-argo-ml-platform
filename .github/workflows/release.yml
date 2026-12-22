@@ -10,65 +10,26 @@ permissions:
   id-token: write
   attestations: write
 
-env:
-  STACK: go
-  TASK_VERSION: "3.41.0"
-
 jobs:
   ReleaseAndAttest:
     name: Verify, Build, SBOM & SLSA Attest Release
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Go
-        uses: actions/setup-go@v7
+      - uses: actions/checkout@v7
         with:
-          go-version: "1.27.x"
-          check-latest: true
-          cache: true
-          cache-dependency-path: |
-            stacks/go/go.mod
-            go.mod
-
-      - name: Install Taskfile, govulncheck, gitleaks, and Syft
+          fetch-depth: 0
+      - uses: jdx/mise-action@v5
+      - run: task verify-handoff
+      - run: task ci
+      - name: Write the SBOM and checksums
         run: |
-          sh -c "$(curl -fsSL https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin "v${TASK_VERSION}"
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz -C /usr/local/bin gitleaks
-          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
-
-      - name: Run full verification and CI gates before releasing
-        env:
-          GIT_SHA: ${{ github.sha }}
-          BUILD_ID: ${{ github.run_id }}
-        run: |
-          task verify-handoff
-          task ci
-          gitleaks detect --no-git --source . --redact
-
-      - name: Package release artifacts, CycloneDX SBOM, and SHA-256 checksums
-        run: |
-          mkdir -p dist/release
-          if [ -d "stacks/${STACK}/bin" ]; then
-            cp -R "stacks/${STACK}/bin/." dist/release/
-          elif [ -d "bin" ]; then
-            cp -R bin/. dist/release/
-          fi
-          syft dir:. -o cyclonedx-json=dist/release/sbom.cdx.json
-          (cd dist/release && sha256sum * > SHA256SUMS.txt)
-
-      - name: Generate SLSA build provenance attestation
-        uses: actions/attest-build-provenance@v4
+          mkdir -p dist
+          syft dir:. --exclude ./target --exclude ./dist -o cyclonedx-json=dist/sbom.cdx.json
+          (cd dist && sha256sum -- * > SHA256SUMS.txt)
+      - uses: actions/attest-build-provenance@v4
         with:
-          subject-path: "dist/release/*"
-
-      - name: Create GitHub Release
+          subject-path: "dist/*"
+      - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${GITHUB_REF_NAME}" dist/release/* \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --title "${GITHUB_REF_NAME}" --generate-notes

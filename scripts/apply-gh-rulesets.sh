@@ -5,7 +5,7 @@ set -euo pipefail
 # to refs/heads/main using the GitHub CLI (`gh api`).
 #
 # Usage:
-#   ./scripts/apply-gh-rulesets.sh --repo owner/production-blueprint [--dry-run]
+#   ./scripts/apply-gh-rulesets.sh --repo owner/repo [--dry-run]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"

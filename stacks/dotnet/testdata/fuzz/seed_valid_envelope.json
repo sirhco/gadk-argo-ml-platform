@@ -1,1 +1,0 @@
-{"event_id":"evt-dotnet-seed-1","event_type":"order.created","source":"billing","payload":{"order_id":"ord-1"}}
