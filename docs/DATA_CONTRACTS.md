@@ -40,7 +40,11 @@ A stream that stops without a last frame, or whose connection closes early, was 
 
 Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables. A name or URL that is set must not be empty. A parse error gives the file, line and column. Except in agent files, it names an unknown key only if that looks like one of ours (lowercase letters and `_`), and never shows a value. Errors in agent files come from gadk and can quote part of a value, so agent files must hold no secrets.
 
-`validate` reports every file with a problem in one run. It needs no environment variables and contacts nothing. It checks each file on its own, so a problem in one file hides none in another, and reports each problem once, at the file to fix. Checks that need several files wait until those files are good: two agents with one name, and what an experiment needs from its agent, such as `test` endpoints and the prices of the agent's own models. So a second run can find more. It does not report names that a broken `models.yaml` or `tools.yaml` should hold. It skips entries whose name starts with `..`, which is where a Kubernetes ConfigMap volume keeps copies.
+`validate` reports every file with a problem in one run. It needs no environment variables and contacts nothing. It checks each file on its own, so a problem in one file hides none in another, and reports each problem once, at the file to fix. Checks that need several files wait until those files are good: two agents with one name, an error in the graph of a workflow, and what an experiment needs from its agent, such as `test` endpoints and the prices of the agent's own models. So a second run can find more. It does not report names that a broken `models.yaml` or `tools.yaml` should hold. Files and folders whose name starts with `.` are skipped, as `runner serve` does. A Kubernetes ConfigMap volume keeps copies in such folders.
+
+A folder that `runner serve` accepts passes `validate`, and the reverse, but `validate` also checks what the server does not read: agent files that no other file refers to, `evals/`, `experiments/`, and the total size of the prompts.
+
+Agent and prompt files may be links to files inside the agent folder, but not to files outside it.
 
 ### `models.yaml`
 
@@ -86,9 +90,11 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | `experiments/<name>.yaml` | Variants to compare |
 | `deploy.yaml` | Optional limits |
 
-**Names.** The folder of an agent that `lab` works with is in `agents/`. Its name has lowercase letters, digits and `-`, starts with a letter, does not end with `-`, has at most 40 characters and is not `user`, which gadk reserves. `lab new my-bot` writes `name: my_bot` in `agent.yaml`, because agent names have no `-`; clients of the HTTP API use `my_bot`. A prompt's name has at most 128 lowercase letters, digits, `.`, `_` and `-`, and starts with a letter or digit. `/` is not allowed. It is the file's name without `.yaml`.
+**Names.** The folder of an agent that `lab` works with is in `agents/`. Its name has lowercase letters, digits and `-`, starts with a letter, does not end with `-`, has at most 40 characters and is not `user`, which gadk reserves. `lab new my-bot` writes `name: my_bot` in `agent.yaml`, because agent names have no `-`; clients of the HTTP API use `my_bot`. A prompt's name has at most 128 lowercase letters, digits, `.`, `_` and `-`, and starts with a letter or digit. It is the file's name without `.yaml`. A prompt in a folder under `prompts/` is named `<folder>/<name>`, and each part follows the same rule; `lab prompt save` does not write to such folders.
 
-**Saving prompts.** `lab prompt save` rewrites the whole file. It refuses one with YAML comments, which would be lost, one with unknown keys, and one whose versions are not in ascending order. Notes belong in a version's `message`.
+The `versions` in a prompt file are in ascending order.
+
+**Saving prompts.** `lab prompt save` rewrites the whole file. It refuses one with YAML comments, which would be lost. Notes belong in a version's `message`.
 
 In agent files:
 

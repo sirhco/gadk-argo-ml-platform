@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use gadk_prompts::validate_name;
 use serde::de::{DeserializeOwned, Error as _, Unexpected};
 use serde::{Deserialize, Deserializer};
 
@@ -17,6 +18,43 @@ use crate::yaml_error;
 pub fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T, Problem> {
     let text = std::fs::read_to_string(path).map_err(|e| Problem::new(path, e))?;
     parse_yaml(&text).map_err(|e| Problem::new(path, e))
+}
+
+/// The YAML files in `dir` and in the folders under it that `enter` accepts, sorted; none when there
+/// is no such folder. Names starting with `.` are left out, as gadk does: hidden files, and
+/// `..data` and `..<timestamp>`, where a Kubernetes ConfigMap volume holds its files again.
+pub(crate) fn yaml_files(
+    dir: &Path,
+    enter: &impl Fn(&Path) -> bool,
+    problems: &mut Problems,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !dir.is_dir() {
+        return out;
+    }
+    let read = std::fs::read_dir(dir).and_then(|entries| {
+        entries
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()
+    });
+    let mut found = problems
+        .check(read.map_err(|e| Problem::new(dir, e)))
+        .unwrap_or_default();
+    found.sort();
+    for path in found {
+        let name = path.file_name().unwrap_or_default();
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        if path.is_dir() {
+            if enter(&path) {
+                out.extend(yaml_files(&path, enter, problems));
+            }
+        } else if path.extension().is_some_and(|e| e == "yaml") {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// Parses one YAML document.
@@ -539,10 +577,11 @@ pub struct PromptDoc {
 }
 
 impl PromptDoc {
-    /// Reads and checks the file.
-    pub fn load(path: &Path) -> Result<Self, Problem> {
+    /// Reads and checks the file of the prompt `name`.
+    pub fn load(path: &Path, name: &str) -> Result<Self, Problem> {
+        validate_name(name).map_err(|e| Problem::new(path, e))?;
         let doc: Self = read_yaml(path)?;
-        if path.file_stem().is_none_or(|s| *s != *doc.name) {
+        if doc.name != name {
             return Err(Problem::new(path, "name: must match the file name"));
         }
         // gadk numbers a new version after the last one in the file.

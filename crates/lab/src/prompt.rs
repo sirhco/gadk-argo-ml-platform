@@ -33,7 +33,7 @@ pub async fn save(
     let path = prompts.join(format!("{prompt}.yaml"));
     let is_new = !path.exists();
     if !is_new {
-        PromptDoc::load(&path)?;
+        PromptDoc::load(&path, prompt)?;
         refuse_comments(&path)?;
     }
 
@@ -70,7 +70,7 @@ pub async fn save(
         print_result(format_args!("{label} is now version {version}"))?;
     }
     if label != Some(Label::production()) {
-        let labels = PromptDoc::load(&path)?.labels;
+        let labels = PromptDoc::load(&path, prompt)?.labels;
         let live = match labels.get("production") {
             Some(v) if *v == version => {
                 print_result(format_args!("production is version {v}"))?;
@@ -81,10 +81,20 @@ pub async fn save(
         };
         print_result(format_args!(
             "{live}; to use version {version}: lab prompt save {agent} {prompt} --file {} --label production",
-            file.display()
+            shell_word(&file.display().to_string())
         ))?;
     }
     Ok(())
+}
+
+/// `s` as one word of a shell command.
+fn shell_word(s: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./".contains(&b);
+    if s.bytes().all(plain) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
 }
 
 /// gadk writes the whole file anew when it saves a version, without its comments.

@@ -17,7 +17,9 @@ use gadk_prompts::{
 use parking_lot::Mutex;
 use serde::Deserialize;
 
-use crate::config::{DeployFile, Limits, ModelsFile, ToolsFile, dir_of, read_yaml};
+use crate::config::{
+    DeployFile, Limits, ModelsFile, PromptDoc, ToolsFile, dir_of, read_yaml, yaml_files,
+};
 use crate::cost::CostMeter;
 use crate::error::{Error, Problem, Problems};
 use crate::models::{CatalogResolver, ModelCatalog, ModelOptions};
@@ -107,6 +109,34 @@ pub fn agent_file(dir: &Path, file: &Path) -> Result<PathBuf, Problem> {
     Ok(dir.join(file))
 }
 
+/// Reads the prompt files of the agent folder `dir`, by prompt name, with `None` for each that has a
+/// problem. Links may not lead out of the folder, as in [`agent_file`].
+pub(crate) fn read_prompts(
+    dir: &Path,
+    problems: &mut Problems,
+) -> BTreeMap<String, Option<PromptDoc>> {
+    let folder = dir.join("prompts");
+    let mut out = BTreeMap::new();
+    for path in yaml_files(&folder, &|_| true, problems) {
+        let name = path.with_extension("");
+        let name = name.strip_prefix(&folder).ok().and_then(Path::to_str);
+        let Some(name) = name else {
+            problems.push(&path, "the file name must be UTF-8");
+            continue;
+        };
+        let doc = dir
+            .canonicalize()
+            .map_err(|e| Problem::new(dir, e))
+            .and_then(|base| {
+                safe_subpath(&base, &format!("prompts/{name}.yaml"))
+                    .map_err(|e| Problem::new(&path, e))
+            })
+            .and_then(|_| PromptDoc::load(&path, name));
+        out.insert(name.to_owned(), problems.check(doc));
+    }
+    out
+}
+
 /// What the runtime reads from the root agent's file before gadk loads it.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -144,8 +174,12 @@ impl AgentBundle {
             );
         }
 
+        let mut problems = Problems::default();
+        read_prompts(dir, &mut problems);
+        problems.into_result()?;
         let used_prompts = UsedPrompts::default();
         let store = CheckedStore {
+            dir: dir.to_path_buf(),
             files: FileStore::new(dir.join("prompts")),
             used: used_prompts.clone(),
         };
@@ -247,9 +281,11 @@ impl InstructionResolver for PromptResolver {
     }
 }
 
-/// A `FileStore` that fails to load when a prompt in use is missing, so that the registry keeps
-/// its last good snapshot.
+/// A `FileStore` that fails to load when a file has a problem that gadk accepts, or when a prompt in
+/// use is missing, so that the registry keeps its last good snapshot.
 struct CheckedStore {
+    /// The agent folder.
+    dir: PathBuf,
     files: FileStore,
     used: UsedPrompts,
 }
@@ -263,6 +299,11 @@ impl PromptStore for CheckedStore {
     async fn load_all_with_rollouts(
         &self,
     ) -> Result<(PromptSnapshot, RolloutSnapshot), StoreError> {
+        let mut problems = Problems::default();
+        read_prompts(&self.dir, &mut problems);
+        if !problems.0.is_empty() {
+            return Err(StoreError::Invalid(problems.to_string()));
+        }
         let loaded = self.files.load_all_with_rollouts().await?;
         for (name, sel) in self.used.lock().iter() {
             loaded.0.resolve(name, sel)?;

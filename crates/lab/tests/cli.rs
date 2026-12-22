@@ -193,6 +193,22 @@ fn prompt_save_adds_a_version_and_moves_the_label() {
 }
 
 #[test]
+fn prompt_save_suggests_a_command_that_a_shell_can_run() {
+    let team = new_team();
+    let p = team.path();
+    let file = "it's $HOME; a prompt.txt";
+    std::fs::write(p.join(file), "New text.").unwrap();
+    let out = ok(p, &["prompt", "save", "my-bot", "main", "--file", file]);
+    let command = out.split("lab prompt save").nth(1).unwrap();
+    let args = Command::new("sh")
+        .args(["-c", &format!("printf '%s\\n' {command}")])
+        .output()
+        .unwrap();
+    let args = String::from_utf8(args.stdout).unwrap();
+    assert!(args.contains(&format!("--file\n{file}\n--label")), "{args}");
+}
+
+#[test]
 fn validate_names_every_bad_file_and_contacts_nothing() {
     let dir = new_team();
     let p = dir.path();

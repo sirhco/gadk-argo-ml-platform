@@ -4,6 +4,8 @@
 mod common;
 
 use common::{TeamDir, main_model};
+use runtime::agent::{AgentBundle, LoadOptions};
+use runtime::tools::EndpointKind;
 use runtime::validate::validate;
 
 const SET: &str = "name: s\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n";
@@ -522,4 +524,111 @@ async fn a_link_out_of_the_folder_is_the_agents_problem_alone() {
         "set: ../evals/s.yaml\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
     );
     expect(&t, &[("agents/bot", "agent.yaml")]).await;
+}
+
+/// Whether `runner serve` would load the agent.
+async fn serves(t: &TeamDir) -> bool {
+    let options = LoadOptions::new(EndpointKind::Live);
+    AgentBundle::load(&t.agent_dir(), &t.team(), &options)
+        .await
+        .is_ok()
+}
+
+const GREET: &str = "name: greet\nlabels: {production: 1}\nversions:\n- {name: greet, version: 1, template: Hi., meta: {created_at: '2026-12-21T09:30:00Z', hash: h}}\n";
+
+#[tokio::test]
+async fn a_prompt_file_that_only_gadk_refuses_is_reported_beside_a_bad_file() {
+    let t = TeamDir::new(&main_model(""));
+    let label = GREET.replace("labels: {", "labels: {'not a label': 1, ");
+    t.write("agents/bot/prompts/greet.yaml", &label)
+        .write("agents/bot/agent.yaml", "name: bot\nmodel: nope\n");
+    assert!(!serves(&t).await);
+    expect(
+        &t,
+        &[
+            ("agents/bot/agent.yaml", "unknown model"),
+            ("agents/bot/prompts", "greet.yaml"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn validate_and_serve_accept_the_same_prompt_files() {
+    let t = TeamDir::new(&main_model(""));
+    let write = |name: &str, text: &str| t.write(&format!("agents/bot/prompts/{name}"), text);
+    write("greet.yaml", GREET);
+    expect(&t, &[]).await;
+    assert!(serves(&t).await);
+
+    let entry = GREET.lines().last().unwrap();
+    let second = entry.replace("version: 1", "version: 2");
+    let descending = GREET.replace(entry, &format!("{second}\n{entry}"));
+    for (name, text, want) in [
+        ("greet.yaml", descending.as_str(), "ascending"),
+        ("greet.yaml", "nope: 1\n", "nope"),
+        ("other.yaml", GREET, "must match the file name"),
+        (
+            "Upper.yaml",
+            &GREET.replace("name: greet", "name: Upper"),
+            "Upper",
+        ),
+    ] {
+        write(name, text);
+        expect(&t, &[(&format!("agents/bot/prompts/{name}"), want)]).await;
+        assert!(!serves(&t).await, "{want}");
+        std::fs::remove_file(t.agent_dir().join("prompts").join(name)).unwrap();
+        write("greet.yaml", GREET);
+    }
+}
+
+#[tokio::test]
+async fn hidden_files_are_skipped() {
+    let t = TeamDir::new(&main_model(""));
+    for path in [
+        "._agent.yaml",
+        ".old/agent.yaml",
+        "prompts/._greet.yaml",
+        "prompts/.old/greet.yaml",
+        "evals/._s.yaml",
+        "experiments/._x.yaml",
+    ] {
+        t.write(&format!("agents/bot/{path}"), "nope: 1\n");
+    }
+    assert!(serves(&t).await);
+    expect(&t, &[]).await;
+}
+
+#[tokio::test]
+async fn an_agents_wrong_prompt_is_not_repeated_at_an_experiment() {
+    let t = TeamDir::new(&main_model(""));
+    t.write("agents/bot/evals/s.yaml", SET).write(
+        "agents/bot/experiments/x.yaml",
+        "set: ../evals/s.yaml\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b, prompt: {version: 1}}]\n",
+    );
+    t.write(
+        "agents/bot/agent.yaml",
+        &agent("bot", "instruction_prompt: gone"),
+    );
+    expect(&t, &[("agents/bot/agent.yaml", "\"gone\" not found")]).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_prompt_file_may_not_be_a_link_out_of_the_folder() {
+    use std::os::unix::fs::symlink;
+
+    let t = TeamDir::new(&main_model(""));
+    t.write("agents/bot/prompts/..data/greet.yaml", GREET);
+    let link = t.agent_dir().join("prompts/greet.yaml");
+    symlink("..data/greet.yaml", &link).unwrap();
+    assert!(serves(&t).await);
+    expect(&t, &[]).await;
+
+    std::fs::remove_file(&link).unwrap();
+    t.write("greet.yaml", GREET);
+    symlink("../../../greet.yaml", &link).unwrap();
+    assert!(!serves(&t).await);
+    let got = problems(&t, &["bot"]).await;
+    assert_eq!(got.len(), 1, "{got:#?}");
 }

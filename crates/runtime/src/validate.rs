@@ -3,7 +3,7 @@
 //! Each file is checked on its own first. What takes several files, such as two agents with one
 //! name, is checked only when all of them are good, so that no problem is reported twice.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,11 +21,11 @@ use gadk_eval::EvalSet;
 use gadk_model::Llm;
 use gadk_platform::env::MapEnv;
 use gadk_platform::safe_subpath;
-use gadk_prompts::validate_name;
+use gadk_prompts::{FileStore, PromptStore as _};
 
-use crate::agent::{AgentBundle, LoadOptions, Team, agent_file, config_problem};
+use crate::agent::{AgentBundle, LoadOptions, Team, agent_file, config_problem, read_prompts};
 use crate::config::{
-    DeployFile, ExperimentFile, ModelsFile, PromptDoc, ToolsFile, dir_of, parse_yaml, read_yaml,
+    DeployFile, ExperimentFile, ModelsFile, PromptDoc, ToolsFile, dir_of, parse_yaml, yaml_files,
 };
 use crate::error::{Error, Problem, Problems};
 use crate::experiment::{ExperimentPlan, experiment_name, missing_price};
@@ -107,6 +107,8 @@ struct Folder<'a> {
     team: &'a TeamNames,
     /// Knows the tools, and accepts every model and prompt: those are checked file by file.
     registry: Registry,
+    /// See [`read_prompts`].
+    prompts: BTreeMap<String, Option<PromptDoc>>,
     /// The agent files checked so far, by real path.
     checked: HashMap<PathBuf, AgentFile>,
     /// The files being checked, each referred to by the one before it.
@@ -145,6 +147,7 @@ impl<'a> Folder<'a> {
             dir,
             team,
             registry,
+            prompts: BTreeMap::new(),
             checked: HashMap::new(),
             open: Vec::new(),
             problems,
@@ -154,7 +157,7 @@ impl<'a> Folder<'a> {
     async fn check(mut self) -> Result<(), Error> {
         let before = self.problems.0.len();
         self.problems.check(DeployFile::load(self.dir));
-        self.check_prompts();
+        self.check_prompts().await;
         // Every load reads these files.
         let mut team = self.team.team.as_ref();
         team = team.filter(|_| self.problems.0.len() == before);
@@ -210,33 +213,35 @@ impl<'a> Folder<'a> {
         }
     }
 
-    fn check_prompts(&mut self) {
+    async fn check_prompts(&mut self) {
+        let before = self.problems.0.len();
+        self.prompts = read_prompts(self.dir, self.problems);
         let folder = self.dir.join("prompts");
-        let mut total = 0;
-        for path in yaml_files(&folder, &|_| true, self.problems) {
-            total += std::fs::metadata(&path).map_or(0, |m| m.len());
-            let doc = self.problems.check(read_yaml::<PromptDoc>(&path));
-            let name = path.with_extension("");
-            if doc.is_some_and(|doc| name.strip_prefix(&folder) != Ok(Path::new(&doc.name))) {
-                self.problems.push(&path, "name: must match the file name");
-            }
+        if self.problems.0.len() == before {
+            // gadk's own rules, such as those for label names.
+            let loaded = FileStore::new(&folder).load_all().await;
+            self.problems
+                .check(loaded.map_err(|e| Problem::new(&folder, e)));
         }
+        let size = |name| std::fs::metadata(folder.join(format!("{name}.yaml")));
+        let total: u64 = self
+            .prompts
+            .keys()
+            .map(|name| size(name).map_or(0, |m| m.len()))
+            .sum();
         if total >= MAX_PROMPT_BYTES {
             self.problems
                 .push(folder, "the files must total less than 900 KiB");
         }
     }
 
-    /// Checks that a prompt has this version, or by default one labeled `production`. A file that
-    /// cannot be read is a problem of its own.
+    /// Checks that a prompt has this version, or by default one labeled `production`. A file with a
+    /// problem is not looked into.
     fn check_prompt(&self, name: &str, version: Option<u32>) -> Result<(), String> {
-        validate_name(name).map_err(|e| e.to_string())?;
-        let path = self.dir.join(format!("prompts/{name}.yaml"));
-        if !path.is_file() {
-            return Err(format!("prompt {name:?} not found"));
-        }
-        let Ok(doc) = read_yaml::<PromptDoc>(&path) else {
-            return Ok(());
+        let doc = match self.prompts.get(name) {
+            None => return Err(format!("prompt {name:?} not found")),
+            Some(None) => return Ok(()),
+            Some(Some(doc)) => doc,
         };
         let wanted = version.or_else(|| doc.labels.get("production").copied());
         if doc.versions.iter().any(|v| Some(v.version) == wanted) {
@@ -452,6 +457,8 @@ impl<'a> Folder<'a> {
                 let of_root = agent.own.as_ref().map(|o| o.prompt.as_ref());
                 let problem = match (change.name.as_ref(), of_root) {
                     (None, None) => None,
+                    // The agent's own problem.
+                    (None, Some(Some(name))) if !self.prompts.contains_key(name) => None,
                     (None, Some(None)) => Some(
                         "prompt.name: is required, because the root agent has no instruction_prompt"
                             .to_owned(),
@@ -563,41 +570,4 @@ impl InstructionResolver for AnyName {
     fn resolve(&self, _prompt: &str) -> Result<InstructionProvider, ConfigError> {
         Ok(Arc::new(|_| Box::pin(async { Ok(String::new()) })))
     }
-}
-
-/// What is directly in `dir`, sorted. A Kubernetes ConfigMap volume holds its files again under
-/// `..data` and `..<timestamp>`, which are left out.
-fn entries(dir: &Path, problems: &mut Problems) -> Vec<PathBuf> {
-    let read = std::fs::read_dir(dir).and_then(|entries| {
-        entries
-            .map(|e| e.map(|e| e.path()))
-            .collect::<Result<Vec<_>, _>>()
-    });
-    let found = problems.check(read.map_err(|e| Problem::new(dir, e)));
-    let mut out = found.unwrap_or_default();
-    out.retain(|p| {
-        p.file_name()
-            .is_some_and(|n| !n.as_encoded_bytes().starts_with(b".."))
-    });
-    out.sort();
-    out
-}
-
-/// The YAML files in `dir` and in the folders under it that `enter` accepts; none when there is no
-/// such folder.
-fn yaml_files(dir: &Path, enter: &impl Fn(&Path) -> bool, problems: &mut Problems) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if !dir.is_dir() {
-        return out;
-    }
-    for path in entries(dir, problems) {
-        if path.is_dir() {
-            if enter(&path) {
-                out.extend(yaml_files(&path, enter, problems));
-            }
-        } else if path.extension().is_some_and(|e| e == "yaml") && path.is_file() {
-            out.push(path);
-        }
-    }
-    out
 }
