@@ -117,6 +117,22 @@ fn an_unsafe_or_incomplete_setup_does_not_start() {
     let err = text(out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("telemetry: "), "{err}");
+    // gadk accepts these and sends nothing.
+    for (name, value) in [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "private-host:4318"),
+        ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "private-host"),
+    ] {
+        let mut c = runner(dir.path(), &["--local", "--listen", NOBODY]);
+        c.env(name, value);
+        let out = output(c);
+        let err = text(out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains(&format!("telemetry: {name}: must be")),
+            "{err}"
+        );
+        assert!(!err.contains("private-host"), "{err}");
+    }
 }
 
 /// Accepts OTLP posts and sends each request's path and body.
@@ -140,7 +156,14 @@ fn collector() -> (String, mpsc::Receiver<(String, Vec<u8>)>) {
     (url, rx)
 }
 
-fn read_request(mut s: &TcpStream) -> Option<(String, Vec<u8>)> {
+/// The path and body of the next request.
+fn read_request(s: &TcpStream) -> Option<(String, Vec<u8>)> {
+    let (head, body) = read_head_and_body(s)?;
+    Some((head.split(' ').nth(1).unwrap().to_owned(), body))
+}
+
+/// The next request, its head in lowercase.
+fn read_head_and_body(mut s: &TcpStream) -> Option<(String, Vec<u8>)> {
     let mut head = Vec::new();
     let mut byte = [0];
     while !head.ends_with(b"\r\n\r\n") {
@@ -156,7 +179,42 @@ fn read_request(mut s: &TcpStream) -> Option<(String, Vec<u8>)> {
         .map_or(0, |n| n.parse().unwrap());
     let mut body = vec![0; length];
     s.read_exact(&mut body).ok()?;
-    Some((head.split(' ').nth(1).unwrap().to_owned(), body))
+    Some((head, body))
+}
+
+/// An MCP server that starts a session and then answers every request with 400 and a body that
+/// repeats the request's head, `Authorization` and session ID included.
+fn failing_mcp_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            std::thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                while let Some((head, body)) = read_head_and_body(&stream) {
+                    let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let (status, body) = if request["method"] == "initialize" {
+                        let result = json!({
+                            "protocolVersion": request["params"]["protocolVersion"],
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "stub", "version": "1"}
+                        });
+                        let reply =
+                            json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                        ("200 OK", reply.to_string())
+                    } else {
+                        ("400 Bad Request", json!({"error": head}).to_string())
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nmcp-session-id: private-mcp-session\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            });
+        }
+    });
+    url
 }
 
 async fn ready(addr: &str) -> u16 {
@@ -326,6 +384,28 @@ async fn sigterm_drains_flushes_and_exits_cleanly() {
 }
 
 #[tokio::test]
+async fn a_collector_that_never_answers_does_not_delay_the_exit() {
+    let dir = team("{text: hi}");
+    let collector = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", collector.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let _open: Vec<_> = collector.incoming().collect();
+    });
+    let env = [("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str())];
+    let (running, addr) = Running::serve(dir.path(), &env).await;
+    let run = reqwest::Client::new()
+        .post(format!("http://{addr}/run"))
+        .json(&message("x"));
+    assert_eq!(run.send().await.unwrap().status(), 200);
+    let started = Instant::now();
+    running.terminate();
+    let logs = running.logs();
+    // The margin that docs/RUNBOOK.md gives, less the two seconds to end what is still active.
+    assert!(started.elapsed() < Duration::from_secs(8), "{logs}");
+    assert!(logs.contains("some telemetry was not sent"), "{logs}");
+}
+
+#[tokio::test]
 async fn a_failed_tool_call_is_logged_without_its_arguments() {
     let dir = team("");
     let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
@@ -366,6 +446,43 @@ async fn a_failed_tool_call_is_logged_without_its_arguments() {
 }
 
 #[tokio::test]
+async fn an_mcp_servers_answer_and_session_are_not_logged() {
+    let dir = team("{text: hi}");
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    let url = failing_mcp_server();
+    write(
+        "tools.yaml",
+        &format!(
+            "tools:\n  orders: {{type: mcp, endpoints: {{live: '{url}'}}, auth: {{bearer_env: ORDERS_TOKEN}}}}\n"
+        ),
+    );
+    write(
+        "bot/agent.yaml",
+        "name: bot\nmodel: main\ninstruction: Hi.\ntools: [{name: RemoteTool, args: {endpoint: orders}}]\n",
+    );
+    let env = [("ORDERS_TOKEN", "private-token")];
+    let (running, addr) = Running::serve(dir.path(), &env).await;
+    let run = reqwest::Client::new()
+        .post(format!("http://{addr}/run"))
+        .json(&message("x"));
+    assert_eq!(run.send().await.unwrap().status(), 500);
+    running.terminate();
+    let logs = running.logs();
+    for secret in ["private-token", "private-mcp-session"] {
+        assert!(!logs.contains(secret), "{logs}");
+    }
+    // The level and the place are still there.
+    let from_rmcp = |line: &&str| line.contains(r#""target":"rmcp::"#);
+    let line: Value = serde_json::from_str(logs.lines().find(from_rmcp).unwrap()).unwrap();
+    let shown = line["message"].as_str().unwrap();
+    assert!(
+        shown.starts_with("text left out; written by rmcp::"),
+        "{line}"
+    );
+    assert!(line["level"].is_string(), "{line}");
+}
+
+#[tokio::test]
 async fn the_text_of_a_live_session_error_is_not_logged() {
     let dir = team("{text: hi}");
     std::fs::write(
@@ -384,7 +501,7 @@ async fn the_text_of_a_live_session_error_is_not_logged() {
     let mut head = [0; 12];
     live.read_exact(&mut head).unwrap();
     assert_eq!(&head, b"HTTP/1.1 101");
-    let warning = running.line_with("live session");
+    let warning = running.line_with("gadk_server::rest::controllers::live");
     assert!(warning.contains(r#""level":"WARN""#), "{warning}");
     drop(live);
     running.terminate();

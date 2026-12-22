@@ -113,7 +113,7 @@ fn drain_timeout<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
 
 /// Whether `url` is an http or https URL with a host. The parser alone would also take `http:x` and
 /// `http:///x`, and read the `x` as the host.
-fn is_http_url(url: &str) -> bool {
+pub(crate) fn is_http_url(url: &str) -> bool {
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"));

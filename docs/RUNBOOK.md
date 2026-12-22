@@ -2,7 +2,7 @@
 
 For whoever is on call for an agent. Each alert in `ops/alerts.yaml` links to a section here.
 
-Set `SERVICE_URL` first. Queries are PromQL; logs are JSON lines with `trace_id`, `agent`, `git_sha` and `build_id`. Message content is not logged, and should not be copied into tickets.
+Set `SERVICE_URL` first. Queries are PromQL; logs are JSON lines with `trace_id`, `agent`, `git_sha` and `build_id`. Message content is not logged, and should not be copied into tickets. A line that says `text left out; written by <module>, line <n>` comes from a library whose text could hold content or a token. Its level and place are all there is; look for the cause in the trace with the same `trace_id`.
 
 ```bash
 curl -fsS "$SERVICE_URL/healthz"                       # the process answers
@@ -127,7 +127,7 @@ Confirm the rollback:
 
 ## Shutdown Takes Too Long
 
-A pod that stops serves for `drain_delay_seconds`, then waits up to `drain_timeout_seconds` for active runs and live sessions, then ends them within two seconds. Set `terminationGracePeriodSeconds` to the sum plus at least 10 seconds, or Kubernetes stops the pod before it has sent its telemetry.
+A pod that stops serves for `drain_delay_seconds`, then waits up to `drain_timeout_seconds` for active runs and live sessions, then ends them within two seconds and sends its telemetry in at most five. Set `terminationGracePeriodSeconds` to the sum plus at least 10 seconds, or Kubernetes stops the pod before it has sent its telemetry.
 
 - `drain timed out; closing active requests` in the logs: some were still active. Clients of runs got an error that says `the server is shutting down`; live sessions were cut off.
 - `a live session did not close`: it was still connecting to its model. It ends with the process.

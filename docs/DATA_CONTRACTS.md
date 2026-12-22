@@ -151,7 +151,7 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 | 4 | A signal stopped it; the partial report is stored |
 | 130 | A second signal ended it at once; what was not stored yet is lost |
 
-**Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 10 seconds; the default in Kubernetes is 30.
+**Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 15 seconds, for these and for sending telemetry; the default in Kubernetes is 30.
 
 | Key in `runs/<report>.json` | Meaning |
 |---|---|
@@ -170,7 +170,7 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 
 ## 4. Telemetry
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event records over OTLP/HTTP, when serving and in experiments. Start it with `http://` or `https://`: a value that cannot be parsed stops the start, but one without a scheme, such as `localhost:4318`, is accepted and exports nothing.
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event records over OTLP/HTTP, when serving and in experiments. This variable, and those for a single signal such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, must be an http or https URL with a host, or the process ends with exit code 1. At exit, sending what is left takes at most 5 seconds; what the collector has not taken by then is lost, and a warning says so.
 
 | Metric | Type | Labels |
 |---|---|---|
@@ -184,4 +184,11 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event rec
 
 Logs are JSON lines, at level INFO and above. They go to stdout when serving, and to stderr in an experiment, whose results are on stdout. Each has `timestamp`, `level`, `target`, `message`, `agent`, `git_sha` and `build_id`; lines about a run also have `trace_id`. The last two come from the environment variables `GIT_SHA` and `BUILD_ID`, which the image sets.
 
-Message content, tool arguments and credentials are not logged. The error text of a failed model or tool call can quote them, so it is only in the trace. The text of a live session's warnings can too, so the log only gives the place in gadk that wrote it. gadk adds message content to exported records only when `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` is set.
+Message content, tool arguments and credentials are not logged. The error text of a failed model or tool call can quote them, so it is only in the trace. So can the lines of other libraries, and an MCP server's error can repeat the bearer token. For that reason only these lines have their text:
+
+- those of the platform, of the prompt registry, of the token check and of the signal handling: whole;
+- those of gadk about a failed model call, tool call or agent: the message and `model`, without the error.
+
+Every other line has the level and, as its message, `text left out; written by <module>, line <n>`.
+
+gadk adds message content to exported records only when `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` is set.
