@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # The digests are those of the multi-architecture indexes; Dependabot updates them. When the Rust
 # version changes, change mise.toml too.
-FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS build
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
 WORKDIR /src
 COPY . .
 # Only downloads are cached: they are stored by version or commit, so they are the same for every
