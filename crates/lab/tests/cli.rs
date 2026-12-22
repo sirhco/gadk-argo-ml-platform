@@ -275,7 +275,10 @@ fn unknown_names_and_forbidden_tools_are_refused() {
             "model: demo\ntools: [{name: McpToolset}]\n",
             "tool 'McpToolset' is not allowed",
         ),
-        ("model: demo\ninstruction_prompt: nope\n", "not found: nope"),
+        (
+            "model: demo\ninstruction_prompt: nope\n",
+            "agents/my-bot/agent.yaml: instruction_prompt: prompt \"nope\" not found",
+        ),
     ] {
         let dir = new_team();
         let path = dir.path().join("agents/my-bot/agent.yaml");
