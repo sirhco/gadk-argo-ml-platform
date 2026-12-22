@@ -1,13 +1,11 @@
-# Hermetic toolchain version pins for local laptops, AI agent sandboxes, and CI runners.
-# Install with: mise install (https://mise.jdx.dev)
+# The tools used on laptops, by agents and in CI. Install them with `mise install`
+# (https://mise.jdx.dev).
 
 [tools]
-go = "1.27"
-rust = "1.88"
-python = "3.13"
-node = "24"
+rust = { version = "1.99.1", components = "clippy,rustfmt" }
 task = "3.41.0"
 jq = "1.7.1"
 shellcheck = "0.10.0"
 gitleaks = "8.21.2"
+cargo-audit = "0.22.2"
 syft = "1.18.1"

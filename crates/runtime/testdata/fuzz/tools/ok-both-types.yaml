@@ -1,0 +1,3 @@
+tools:
+  orders: { type: mcp, endpoints: { live: "https://a.example/mcp", test: "https://b.example/mcp" }, auth: { bearer_env: ORDERS_TOKEN } }
+  tickets: { type: openapi, spec: specs/tickets.yaml, endpoints: { live: "https://c.example" } }

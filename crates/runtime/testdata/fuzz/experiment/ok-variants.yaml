@@ -1,0 +1,7 @@
+set: ../evals/smoke.yaml
+runs: 3
+max_cost_usd: 5
+variants:
+  - { name: current }
+  - { name: new-prompt, prompt: { version: 8 } }
+  - { name: other, model: m, agent: agent.other.yaml }

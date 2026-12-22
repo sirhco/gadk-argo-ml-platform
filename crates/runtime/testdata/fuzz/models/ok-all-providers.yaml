@@ -1,0 +1,6 @@
+models:
+  fast: { provider: gemini_vertex, model: g, location: us, project: p, price: { input: 0.1, output: 0.4 }, fallback: backup }
+  backup: { provider: gemini_vertex, model: h, location: us }
+  claude: { provider: anthropic_vertex, model: a, location: global }
+  local: { provider: openai, model: m, base_url: "http://models.internal/v1", api_key_env: LOCAL_LLM_KEY }
+  demo: { provider: fake, model: f, replies: [{ text: hi, delay_ms: 5 }, { error: { code: 429 } }, { call: { name: t, args: { a: 1 } } }] }

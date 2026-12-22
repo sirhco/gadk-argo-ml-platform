@@ -1,0 +1,5 @@
+listen: 0.0.0.0:8080
+auth: { type: google_oidc, audience: a, allowed_service_accounts: [x@example.com], act_as_users: true }
+sessions: { url_env: SESSION_DATABASE_URL }
+drain_delay_seconds: 5
+drain_timeout_seconds: 300

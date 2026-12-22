@@ -1,0 +1,6 @@
+name: main
+labels: { production: 1 }
+versions:
+  - { name: main, version: 1, template: Hi., config: null, meta: { created_at: "2026-12-21T00:00:00Z", author: "", message: "", hash: a } }
+  - { name: main, version: 2, template: Hello., meta: { created_at: "2026-12-21T00:00:00Z", hash: b } }
+rollouts: { production: { version: 2, percent: 10 } }

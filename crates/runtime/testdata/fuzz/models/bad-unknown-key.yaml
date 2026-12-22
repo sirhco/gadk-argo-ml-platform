@@ -1,0 +1,2 @@
+models:
+  fast: { provider: fake, model: g, pirce: { input: 1, output: 1 } }

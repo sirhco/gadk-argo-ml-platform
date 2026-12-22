@@ -1,0 +1,2 @@
+set: ../evals/smoke.yaml
+variants: [{ name: a }, { name: b }]

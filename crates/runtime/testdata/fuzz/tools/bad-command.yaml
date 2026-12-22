@@ -1,0 +1,2 @@
+tools:
+  shell: { type: mcp, command: [sh], endpoints: { live: "https://a.example" } }

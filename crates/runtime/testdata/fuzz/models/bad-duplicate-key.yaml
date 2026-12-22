@@ -1,0 +1,3 @@
+models:
+  fast: { provider: fake, model: g }
+  fast: { provider: fake, model: h }
