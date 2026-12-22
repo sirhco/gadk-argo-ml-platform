@@ -36,6 +36,14 @@ fail() {
 
 cd "${REPO_ROOT}"
 
+# Without these the checks below would fail with misleading messages.
+for tool in python3 jq; do
+  if ! command -v "${tool}" >/dev/null 2>&1; then
+    echo "${tool} is not on the PATH. Run 'mise install' and activate mise in this shell." >&2
+    exit 1
+  fi
+done
+
 # 1. Verify required files exist
 REQUIRED_FILES=(
   "README.md"

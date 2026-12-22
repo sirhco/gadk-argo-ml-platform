@@ -21,6 +21,8 @@ lab serve my-bot                  # http://127.0.0.1:8080
 
 To use a real model, add it to `models.yaml` and name it in the agent's `agent.yaml`. The generated files show how.
 
+Keep API keys in your shell's environment or in a file outside this checkout, never in a `.env` file here. Git ignores `.env`, but `task sec` still scans it and fails when it holds a real key: a key inside the checkout is easily copied into an image, an archive or a coding agent's context.
+
 ## What a team writes
 
 ```text

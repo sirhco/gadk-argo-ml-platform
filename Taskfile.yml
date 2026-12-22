@@ -47,8 +47,10 @@ tasks:
     desc: Check dependencies for known vulnerabilities, and the Git history and files for secrets
     cmds:
       - cargo audit
-      - gitleaks git --redact --no-banner .
-      # The history scan skips content that exists only in a merge commit.
+      # `-m` adds what a merge commit itself changed. The other two options are gitleaks' own
+      # defaults, which --log-opts replaces.
+      - gitleaks git --redact --no-banner --log-opts="--full-history --all -m" .
+      # Files that are not committed, those Git ignores included.
       - gitleaks dir --redact --no-banner --config .github/gitleaks-tree.toml .
 
   build:
