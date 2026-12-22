@@ -178,8 +178,12 @@ async fn guard_run(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::convert::Infallible;
+    use std::task::Poll;
+
     use axum::body::{Body, Bytes};
     use axum::routing::post;
+    use futures::stream;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
     use tokio::time::{Instant, sleep, sleep_until};
     use tokio_util::sync::CancellationToken;
@@ -208,6 +212,10 @@ mod tests {
 
     impl OneSlot {
         fn new(work: Duration) -> Self {
+            Self::answering(work, Body::from)
+        }
+
+        fn answering(work: Duration, body: fn(Bytes) -> Body) -> Self {
             let answers = Arc::new(());
             let guard = Guard {
                 slots: Arc::new(Semaphore::new(1)),
@@ -219,7 +227,7 @@ mod tests {
             let counted = answers.clone();
             let run = post(move || async move {
                 sleep(work).await;
-                Body::from(Bytes::from_owner(Answer(vec![b'x'; ANSWER], counted)))
+                body(Bytes::from_owner(Answer(vec![b'x'; ANSWER], counted)))
             });
             let app = Router::new()
                 .route("/run", run.clone())
@@ -278,6 +286,21 @@ mod tests {
             sleep_until(s.started + Duration::from_secs(65)).await;
             assert_eq!(Arc::strong_count(&s.answers) - 1 - HANDLERS, 0, "{path}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_answer_of_a_run_that_panics_keeps_its_slot_only_until_the_deadline() {
+        let s = OneSlot::answering(Duration::ZERO, |answer| {
+            let mut answer = Some(answer);
+            Body::from_stream(stream::poll_fn(move |_| {
+                let part = answer.take().expect("a bug after the first part");
+                Poll::Ready(Some(Ok::<_, Infallible>(part)))
+            }))
+        });
+        let _unread = s.ask("/run_sse").await;
+        assert_eq!(s.at(59).await, ("503".into(), 1));
+        // A run of `/run` fails in the same way, but it does get the slot.
+        assert_eq!(s.at(61).await, ("500".into(), 0));
     }
 
     /// Reads until the connection closes, `pause` after each 100 KB, and returns the number of

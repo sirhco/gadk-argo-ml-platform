@@ -3,6 +3,7 @@
 //! been sent, or until the time for that is over and the connection is closed.
 
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use futures::{Stream, StreamExt as _, stream};
+use futures::{FutureExt as _, Stream, StreamExt as _, stream};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -117,18 +118,34 @@ enum End {
 
 /// Runs `next` and answers through `client`, which is closed when the client leaves. `streams`
 /// says whether the run goes on after the response has started. `shutdown` ends the run, and
-/// `hang_up` is used on a client that takes too long to read the answer.
+/// `hang_up` is used on a client that takes too long to read the answer, also after a panic.
 pub(crate) async fn drive(
-    mut run: ActiveRun,
+    run: ActiveRun,
     streams: bool,
     shutdown: CancellationToken,
     hang_up: HangUp,
     req: Request,
     next: Next,
-    mut client: oneshot::Sender<Response>,
+    client: oneshot::Sender<Response>,
 ) {
     let deadline = run.started + run.timeout;
     let freed = run.freed.clone();
+    let answer = answer(run, deadline, streams, shutdown, req, next, client);
+    // A panic has been printed. What it leaves of the answer still holds the slot.
+    let _ = AssertUnwindSafe(answer).catch_unwind().await;
+    sent(&freed, deadline, &hang_up).await;
+}
+
+/// Runs `next` to its end and sends the answer on its way.
+async fn answer(
+    mut run: ActiveRun,
+    deadline: Instant,
+    streams: bool,
+    shutdown: CancellationToken,
+    req: Request,
+    next: Next,
+    mut client: oneshot::Sender<Response>,
+) {
     let ended = async {
         tokio::select! {
             () = tokio::time::sleep_until(deadline) => Why::Deadline,
@@ -171,7 +188,6 @@ pub(crate) async fn drive(
         };
         drop(run);
         let _ = client.send(response);
-        sent(&freed, deadline, &hang_up).await;
         return;
     }
 
@@ -210,8 +226,6 @@ pub(crate) async fn drive(
         Some(frame) => drop(last.send(Event::Last(frame))),
         None => drop(last),
     }
-    drop(events);
-    sent(&freed, deadline, &hang_up).await;
 }
 
 /// Waits until the answer has been sent or dropped, and closes the connection when that takes too
