@@ -382,13 +382,14 @@ caches agents. Experiments therefore load all variants first, then hand them to 
 `build` closure. A model variant is applied by the `ModelResolver`, which returns the replacement when
 the agent name is the root's.
 
-**Validation** first checks every file on its own, using `Registry::check_file` for agent files, and
-collects the errors. Only if there are none does it load each agent, with stand-ins for models and
-tools so that nothing is contacted.
+**Validation** checks every file on its own, using `Registry::check_file` for agent files, and collects
+the errors. It then loads each agent file whose own and referenced files are good, with stand-ins for
+models and tools so that nothing is contacted.
 
-**Model wrappers, outermost first:** cost meter (experiments only), output-token cap, `FallbackLlm`,
+**Model wrappers, outermost first:** output-token cap, `FallbackLlm`, cost meter (experiments only),
 provider client. Every model is wrapped in a `FallbackLlm`, even without a fallback, and labelled with
-its `models.yaml` name. The meter uses `MODEL_LABEL_KEY` to price a call by the model that answered.
+its `models.yaml` name. Each client in the chain has its own meter, which checks the cap before every
+call and prices it by that client's `models.yaml` entry, so a failed first model is charged too.
 The cap lowers the request's `max_output_tokens` when it is absent or larger. Token counts come only
 from non-partial responses, because streamed chunks can repeat them.
 
@@ -412,8 +413,9 @@ agent uses is present, and returns an error if not. It forwards `load_all_with_r
 are kept. `PromptRegistry` then keeps its last good snapshot.
 The refresh interval is gadk's default of 30 seconds.
 
-**Folder hash.** SHA-256 over the sorted relative paths and contents of the agent folder, `models.yaml`,
-`tools.yaml` and any OpenAPI specs they name.
+**Input hash.** SHA-256 over the sorted relative paths and contents of the agent folder, the experiment
+and its eval set, `models.yaml`, `tools.yaml` and any OpenAPI specs they name. Results stored in the
+output folder are left out.
 
 **Startup.** Any config, database or migration error exits 1 before listening. `/readyz` reports ready
 only once the listener is bound and prompts are loaded. It does not check Postgres afterwards, so a
@@ -440,17 +442,18 @@ rate, latency, shedding and token use, each with a runbook section.
 
 | Command | Result |
 |---|---|
-| `lab new <agent>` | Creates an agent folder, and `models.yaml` and `tools.yaml` if absent |
+| `lab new <agent>` | Creates an agent folder, and `models.yaml` and `tools.yaml` if absent. Refused in a subfolder of a team |
 | `lab validate [agent]` | Checks one agent or all |
 | `lab run <agent> [message]` | Chats in the terminal with in-memory sessions |
-| `lab serve <agent>` | Runs `serve` in local mode on `127.0.0.1:8080` |
+| `lab serve <agent> [--listen <addr>]` | Runs `serve` in local mode, by default on `127.0.0.1:8080` |
 | `lab experiment <agent> <name> [--out <dir>]` | Runs an experiment and prints the summary |
 | `lab prompt save …` | Adds a prompt version through `FileStore` |
 
 `runner serve` uses `live` tool endpoints unless given `--test-tools`. `lab run` and `lab serve` use
 `test` endpoints unless given `--live-tools`. Exit codes: 0
-success, 1 invalid input, 2 runtime failure, 3 stopped by the cost cap. Failing eval cases do not
-change the exit code; comparing variants is the purpose of the command.
+success, 1 invalid input, 2 runtime failure, 3 stopped by the cost cap, 4 an experiment interrupted by
+Ctrl-C or SIGTERM, whose partial report is stored, 130 ended at once by a second signal. Failing eval
+cases do not change the exit code; comparing variants is the purpose of the command.
 
 ### Testing
 
