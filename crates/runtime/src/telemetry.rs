@@ -140,7 +140,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for JsonLogs {
         }
         // What a line says is decided by the module that wrote it, which like `target` is fixed when
         // it is compiled. Any other crate can put a server's answer in a message or a field, and
-        // some do, with the credentials that the answer repeats.
+        // some do. gadk's live sessions, for example, log the whole error.
         let module = meta.module_path().unwrap_or_default();
         let mut line = Map::new();
         let without_error = is_in(module, &LOGGED_WITHOUT_ERROR);

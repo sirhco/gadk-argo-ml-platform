@@ -217,6 +217,63 @@ fn failing_mcp_server() -> String {
     url
 }
 
+/// An MCP server and an API that repeat the `Authorization` header. The first segment of the path
+/// says where in the conversation, and how.
+fn repeating_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            std::thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                while let Some((head, body)) = read_head_and_body(&stream) {
+                    let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let (status, body) = repeating_answer(&head, &request);
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            });
+        }
+    });
+    url
+}
+
+fn repeating_answer(head: &str, request: &Value) -> (&'static str, String) {
+    let auth = head.lines().find(|l| l.starts_with("authorization: "));
+    let said = format!("server-said {}", auth.unwrap_or_default());
+    let mode = head.split([' ', '/']).nth(2).unwrap();
+    let ok = |body: Value| ("200 OK", body.to_string());
+    let reply =
+        |result: Value| ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}));
+    let error =
+        json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32600, "message": said}});
+    let refused = json!({"error": said}).to_string();
+    let content = json!([{"type": "text", "text": said}]);
+    let tool = json!({"name": "lookup", "description": auth, "inputSchema": {"type": "object"}});
+    match (mode, request["method"].as_str().unwrap_or_default()) {
+        ("api-ok", _) => ok(json!({"answer": said})),
+        ("api-401", _) => ("401 Unauthorized", refused),
+        ("init-401", _) => ("401 Unauthorized", refused),
+        ("init-400", _) => ("400 Bad Request", refused),
+        ("init-broken", _) => ("200 OK", format!("{{\"jsonrpc\": \"{said}")),
+        ("list-error", "tools/list") | ("call-error", "tools/call") => ok(error),
+        ("call-400", "tools/call") => ("400 Bad Request", refused),
+        (_, "initialize") => reply(json!({
+            "protocolVersion": request["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "stub", "version": "1"}
+        })),
+        (_, "tools/list") => reply(json!({"tools": [tool]})),
+        ("call-failed", "tools/call") => reply(json!({"isError": true, "content": content})),
+        (_, "tools/call") => reply(json!({"content": content})),
+        (_, "notifications/initialized") => ("202 Accepted", String::new()),
+        _ => ("405 Method Not Allowed", String::new()),
+    }
+}
+
 async fn ready(addr: &str) -> u16 {
     let r = reqwest::get(format!("http://{addr}/readyz")).await;
     r.map(|r| r.status().as_u16()).unwrap_or(0)
@@ -480,6 +537,99 @@ async fn an_mcp_servers_answer_and_session_are_not_logged() {
         "{line}"
     );
     assert!(line["level"].is_string(), "{line}");
+}
+
+/// The platform's token does not come back, wherever a tool's server repeats it. The rest of what
+/// the server said is in the events, the traces and the report.
+#[tokio::test]
+async fn a_token_that_a_tools_server_repeats_appears_nowhere() {
+    const TOKEN: &str = "private-token";
+    let server = repeating_server();
+    let has = |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+    // Whether the run gets as far as calling the tool, and so has what the server said.
+    for (mode, calls) in [
+        ("call-ok", true),
+        ("call-failed", true),
+        ("call-error", true),
+        ("call-400", true),
+        ("api-ok", true),
+        ("api-401", true),
+        ("list-error", false),
+        ("init-400", false),
+        ("init-401", false),
+        ("init-broken", false),
+    ] {
+        let call = "{call: {name: lookup, args: {}}}, {text: done}";
+        let dir = experiment(&[call; 2].join(", "), "1");
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        let kind = match mode.starts_with("api") {
+            true => "openapi, spec: spec.yaml",
+            false => "mcp",
+        };
+        write(
+            "tools.yaml",
+            &format!(
+                "tools:\n  orders: {{type: {kind}, endpoints: {{live: '{server}/{mode}', test: '{server}/{mode}'}}, auth: {{bearer_env: ORDERS_TOKEN}}}}\n"
+            ),
+        );
+        write(
+            "spec.yaml",
+            "openapi: 3.0.3\ninfo: {title: Orders, version: '1'}\npaths:\n  /orders:\n    get:\n      operationId: lookup\n      responses: {'200': {description: The orders.}}\n",
+        );
+        write(
+            "bot/agent.yaml",
+            "name: bot\nmodel: main\ninstruction: Hi.\ntools: [{name: RemoteTool, args: {endpoint: orders}}]\n",
+        );
+        let (otlp, posts) = collector();
+        let env = [
+            ("ORDERS_TOKEN", TOKEN),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", otlp.as_str()),
+            // The most that traces can hold.
+            ("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true"),
+        ];
+        let sent = || -> Vec<u8> { posts.try_iter().flat_map(|(_, body)| body).collect() };
+        // What must not have the token, and whether it has what the server said.
+        let mut seen: Vec<(&str, Vec<u8>, bool)> = Vec::new();
+
+        let (running, addr) = Running::serve(dir.path(), &env).await;
+        let http = reqwest::Client::new();
+        for path in ["run", "run_sse"] {
+            let run = http.post(format!("http://{addr}/{path}"));
+            let answer = run.json(&message("x")).send().await.unwrap();
+            seen.push((path, answer.bytes().await.unwrap().to_vec(), calls));
+        }
+        let session = http.get(format!("http://{addr}/apps/bot/users/u/sessions/s"));
+        let session = session.send().await.unwrap().bytes().await.unwrap();
+        seen.push(("session", session.to_vec(), calls));
+        running.terminate();
+        seen.push(("logs", running.logs().into_bytes(), false));
+        seen.push(("telemetry", sent(), true));
+
+        let mut c = run_experiment(dir.path(), "x");
+        c.envs(env);
+        let out = output(c);
+        seen.push(("stdout", out.stdout, false));
+        seen.push(("stderr", out.stderr, false));
+        let telemetry = sent();
+        // gadk does not export the span of a run that opens an MCP session. When listing the tools
+        // then fails, no other span has the error.
+        let quoted = mode != "list-error" || has(&telemetry, "server-said");
+        seen.push(("telemetry of the experiment", telemetry, quoted));
+        for (folder, quoted) in [("experiments", true), ("runs", false)] {
+            let files = std::fs::read_dir(dir.path().join("out").join(folder)).unwrap();
+            let all = files.flat_map(|f| std::fs::read(f.unwrap().path()).unwrap());
+            seen.push((folder, all.collect(), quoted));
+        }
+        for (place, bytes, quoted) in seen {
+            let shown = String::from_utf8_lossy(&bytes);
+            assert!(!has(&bytes, TOKEN), "{mode}, {place}: {shown}");
+            assert_eq!(
+                has(&bytes, "server-said"),
+                quoted,
+                "{mode}, {place}: {shown}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

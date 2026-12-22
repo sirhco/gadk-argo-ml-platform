@@ -521,7 +521,7 @@ fn a_reader_that_has_left_is_not_an_error() {
 }
 
 /// An HTTP server that gives every request the same JSON answer, and its requests: the head and
-/// the body.
+/// the body. `AUTHORIZATION` in the answer stands for that header of the request.
 fn stub(answer: &'static str) -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -545,6 +545,10 @@ fn stub(answer: &'static str) -> (String, mpsc::Receiver<String>) {
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             request.push_str(&String::from_utf8(body).unwrap());
+            let auth = request
+                .lines()
+                .find_map(|l| l.strip_prefix("authorization: "));
+            let answer = answer.replace("AUTHORIZATION", auth.unwrap_or_default());
             let _ = tx.send(request);
             let _ = write!(
                 stream,
@@ -601,6 +605,26 @@ fn run_uses_live_tools_only_when_told() {
         let hits = (live.try_iter().count(), test.try_iter().count());
         assert_eq!(hits, want, "{flag:?}");
     }
+}
+
+#[test]
+fn run_shows_a_servers_error_without_the_token() {
+    let (dir, _, _) = tool_team();
+    let (url, _requests) = stub(
+        r#"{"jsonrpc": "2.0", "id": 0, "error": {"code": -32600, "message": "no entry for AUTHORIZATION"}}"#,
+    );
+    let tools = format!(
+        "tools:\n  orders: {{type: mcp, endpoints: {{live: '{url}', test: '{url}'}}, auth: {{bearer_env: ORDERS_TOKEN}}}}\n"
+    );
+    std::fs::write(dir.path().join("tools.yaml"), tools).unwrap();
+    let out = command(dir.path(), &["run", "my-bot", "hi"])
+        .env("ORDERS_TOKEN", "private-token")
+        .output()
+        .unwrap();
+    let shown = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{shown}");
+    assert!(shown.contains("no entry for <redacted>"), "{shown}");
+    assert!(!shown.contains("private-token"), "{shown}");
 }
 
 /// Kills the process when the test ends.
