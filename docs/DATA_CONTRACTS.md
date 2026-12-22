@@ -104,7 +104,7 @@ In agent files:
 | `set` | The eval set, relative to this file |
 | `runs` | Runs of each conversation, 1 to 20, default 1 |
 | `max_cost_usd` | Required. No model call starts once this is spent. |
-| `judge` | The model that grades. Default: the first variant's root model. |
+| `judge` | The model that grades. Default: the first variant's root model. Required when that variant's root agent has no model. |
 | `simulator` | The model that plays the user. Default: the judge. |
 | `variants` | 2 to 10; the first is the baseline |
 

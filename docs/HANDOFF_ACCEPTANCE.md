@@ -16,16 +16,17 @@ Complete this when the platform, or an agent on it, moves to another team. `task
 
 ## 3. Secrets
 
-Record names only, never values.
+Record names only, never values. Give the expiry as a UTC date, or write "does not expire".
 
-| Purpose | Environment variable | Where it is stored | Rotation |
-|---|---|---|---|
-| Session database | the `url_env` in `platform.yaml` | | |
-| Model API keys | each `api_key_env` in `models.yaml`; `OPENAI_API_KEY` for an `openai` model without one | | |
-| Tool tokens | each `bearer_env` in `tools.yaml` | | |
-| Telemetry collector credentials | `OTEL_EXPORTER_OTLP_HEADERS` | | |
+| Purpose | Environment variable | Where it is stored | Owner | Rotation | Expires (UTC) |
+|---|---|---|---|---|---|
+| Session database | the `url_env` in `platform.yaml` | | | | |
+| Model API keys | each `api_key_env` in `models.yaml`; `OPENAI_API_KEY` for an `openai` model without one | | | | |
+| Tool tokens | each `bearer_env` in `tools.yaml` | | | | |
+| Telemetry collector credentials | `OTEL_EXPORTER_OTLP_HEADERS` | | | | |
 
-- [ ] The table lists every secret, and the receiving team can rotate each one.
+- [ ] The table lists every secret with its owner and expiry, and the receiving team can rotate each one.
+- [ ] Alerts are set for 30 days and 7 days before each secret expires.
 - [ ] `task sec` passes on the full history and the working tree.
 
 ## 4. Each agent
@@ -34,6 +35,8 @@ Record names only, never values.
 - [ ] Its evals cover the conversations that matter, and the last experiment report has been read.
 - [ ] Structured output is validated before another system acts on it.
 - [ ] Personal data is removed before it reaches a model, or its use is approved, and the provider's retention terms are known.
+- [ ] System instructions are kept apart from content that users, documents or tools supply.
+- [ ] Every tool that changes administrative systems has a policy check or a person's approval before each call.
 - [ ] Every tool's credentials have the least access that works.
 - [ ] The rules for coding agents in `AGENTS.md` have been read.
 

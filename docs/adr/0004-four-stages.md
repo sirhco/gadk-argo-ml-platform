@@ -21,6 +21,8 @@ Two rollout mechanisms, because two kinds of change carry different risks:
 - **Code, model, tool and limit changes** roll out as a new pod revision through a canary that is stopped when errors or latency rise.
 - **Prompt changes** roll out inside running pods, through gadk's prompt labels. A share of sessions gets the new version, and a session never switches midway. When a check fails, a pull request that returns to the old version merges by itself.
 
+That automatic merge does not exist yet. Today `AGENTS.md` requires a person's approval for every rollback, and `.github/ruleset.json` requires two reviews. Stage 3 must change both, for exactly this case: a pull request that only returns a prompt label to its previous version. Until then a person approves it.
+
 Delivery uses GitHub Actions and Argo CD only. Sessions are in Postgres, so any pod can continue any conversation.
 
 Serving our own models is not in these stages. Such a server joins through `models.yaml` as an OpenAI-compatible endpoint.
