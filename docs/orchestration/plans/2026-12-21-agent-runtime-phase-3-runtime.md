@@ -8,6 +8,9 @@
 
 **Tech Stack:** Rust 2024, gadk 0.6.1, axum, tokio, clap, OpenTelemetry, Postgres, Docker.
 
+**Status:** carried out on 2026-12-21 and 22. Reviews changed much of the code shown here, so read the
+spec, `docs/DATA_CONTRACTS.md` and the code for what holds now.
+
 **Phases:** this is phase 3 of 3 for `docs/orchestration/specs/2026-12-21-agent-runtime-design.md`. It needs phase 2 on this branch, and phase 1 pushed to GitHub by the owner of gadk (Task 1, Step 1 checks).
 
 ## Global Constraints
