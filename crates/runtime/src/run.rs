@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::connection::HangUp;
-use crate::limits::limit_message;
+use crate::limits::{NO_TOKEN_COUNTS, limit_in, limit_message};
 use crate::metrics::Metrics;
 
 /// Events waiting for the client, and one place kept for the last frame.
@@ -241,13 +241,56 @@ async fn sent(freed: &CancellationToken, deadline: Instant, hang_up: &HangUp) {
     }
 }
 
-/// `response` with its complete body, which keeps the slot.
+/// `response` with its complete body, which keeps the slot. The error of a failed run is replaced
+/// by what a client may know.
 async fn whole(response: Response, slot: &Arc<Slot>) -> Response {
-    let (head, body) = response.into_parts();
-    match axum::body::to_bytes(body, usize::MAX).await {
-        Ok(bytes) => Response::from_parts(head, hold(bytes, slot).into()),
-        Err(_) => broke_off(),
+    let (mut head, body) = response.into_parts();
+    let Ok(mut bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return broke_off();
+    };
+    if head.status == StatusCode::INTERNAL_SERVER_ERROR
+        && let Some(error) = bytes.strip_prefix(RUN_FAILED.as_bytes())
+    {
+        let error = for_client(String::from_utf8_lossy(error).trim_end());
+        bytes = format!("{RUN_FAILED}{error}\n").into();
+        head.headers.remove(header::CONTENT_LENGTH);
     }
+    Response::from_parts(head, hold(bytes, slot).into())
+}
+
+/// How gadk starts the body of a 500 for a failed run.
+const RUN_FAILED: &str = "failed to run agent: ";
+
+/// How gadk starts an `event: error` frame. It sends one frame per chunk.
+const ERROR_FRAME: &[u8] = b"event: error\ndata: ";
+
+/// What a client may know of a run's error. The error can quote what a tool's server or a model
+/// provider answered, so only the platform's own texts and those of the session database pass.
+fn for_client(error: &str) -> String {
+    if let Some(limit) = limit_in(error) {
+        return limit;
+    }
+    let ours = [
+        "failed to add event to session: ",
+        "failed to append event to sessionService: ",
+    ]
+    .iter()
+    .any(|start| error.starts_with(start))
+        || error.starts_with("model \"") && error.ends_with(NO_TOKEN_COUNTS);
+    if ours {
+        error.to_owned()
+    } else {
+        "the run failed; its trace says why".to_owned()
+    }
+}
+
+/// `frame` with an error a client may know.
+fn frame_for_client(frame: &[u8]) -> String {
+    let error = frame
+        .strip_prefix(ERROR_FRAME)
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(data).ok())
+        .and_then(|data| Some(for_client(data.get("error")?.as_str()?)));
+    error_frame(&error.unwrap_or_else(|| for_client("")))
 }
 
 /// The answer when a run ends without one.
@@ -284,8 +327,12 @@ async fn forward(
         let Ok(chunk) = chunk else {
             return End::Broken;
         };
-        // gadk sends one event per chunk.
-        *failed |= chunk.starts_with(b"event: error\n");
+        let chunk = if chunk.starts_with(ERROR_FRAME) {
+            *failed = true;
+            frame_for_client(&chunk).into()
+        } else {
+            chunk
+        };
         if client.send(Event::Frame(hold(chunk, slot))).await.is_err() {
             return End::ClientLeft;
         }
@@ -383,6 +430,29 @@ mod tests {
             .find(|kv| kv.key.as_str() == "outcome")
             .unwrap();
         (text, counted.value.to_string())
+    }
+
+    #[test]
+    fn a_client_gets_only_our_own_texts() {
+        let hidden = "the run failed; its trace says why";
+        let stale = "failed to add event to session: stale session error: secret";
+        let uncounted = format!("model \"fast\" {NO_TOKEN_COUNTS}");
+        for (error, want) in [
+            ("limit reached: max_model_calls (20)", None),
+            (stale, None),
+            (&uncounted, None),
+            // Wrapped, or quoted by a server: only the limit itself passes.
+            (
+                "node x: limit reached: max_total_tokens (30), secret",
+                Some("limit reached: max_total_tokens (30)"),
+            ),
+            ("limit reached: secret (30)", Some(hidden)),
+            ("limit reached: max_total_tokens (secret)", Some(hidden)),
+            ("model API error 400: secret", Some(hidden)),
+            ("tool: failed to add event to session: secret", Some(hidden)),
+        ] {
+            assert_eq!(for_client(error), want.unwrap_or(error));
+        }
     }
 
     #[tokio::test]

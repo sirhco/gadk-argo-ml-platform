@@ -33,6 +33,20 @@ pub fn limit_message(name: &str, value: impl std::fmt::Display) -> String {
     format!("limit reached: {name} ({value})")
 }
 
+/// The first limit an error names, as [`limit_message`] writes it and without the text around it.
+pub(crate) fn limit_in(error: &str) -> Option<String> {
+    let (_, rest) = error.split_once("limit reached: ")?;
+    let (name, rest) = rest.split_once(" (")?;
+    let (value, _) = rest.split_once(')')?;
+    let known = ["max_model_calls", "max_total_tokens", "run_timeout_seconds"].contains(&name);
+    let value: u64 = value.parse().ok()?;
+    known.then(|| limit_message(name, value))
+}
+
+/// The end of the error about a model that does not say how many tokens it used.
+pub(crate) const NO_TOKEN_COUNTS: &str =
+    "replied without token counts, so max_total_tokens cannot be checked";
+
 impl RunLimits {
     /// Counts a model call about to start, or says which limit forbids it.
     fn start_call(&self, invocation: &str) -> Result<(), String> {
@@ -73,9 +87,7 @@ impl RunLimits {
         let Some((usage, tokens)) = usage.map(|u| (u, total(u))).filter(|(_, n)| *n > 0) else {
             let label = resp.custom_metadata.get(MODEL_LABEL_KEY);
             let label = label.and_then(|v| v.as_str()).unwrap_or_default();
-            return Err(format!(
-                "model {label:?} replied without token counts, so max_total_tokens cannot be checked"
-            ));
+            return Err(format!("model {label:?} {NO_TOKEN_COUNTS}"));
         };
         if let Some(run) = self.runs.lock().get_mut(invocation) {
             run.tokens = run.tokens.saturating_add(tokens);

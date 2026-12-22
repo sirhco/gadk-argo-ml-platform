@@ -109,3 +109,37 @@ async fn an_experiment_calls_only_the_test_server() {
     assert_token(&test);
     assert!(live.requests.lock().unwrap().is_empty());
 }
+
+/// A client of the server is not told what a remote server answered. `lab run` still shows it.
+#[tokio::test]
+async fn a_client_does_not_get_a_tool_servers_error() {
+    let refuse = |headers: axum::http::HeaderMap| async move {
+        let got = headers["authorization"].to_str().unwrap().to_owned();
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            format!("refused {got}"),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/mcp", axum::routing::post(refuse));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (t, _, _) = team("lookup", "").await;
+    t.write(
+        "tools.yaml",
+        &format!(
+            "tools:\n  orders: {{type: mcp, endpoints: {{live: '{url}', test: '{url}'}}, auth: {{bearer_env: ORDERS_TOKEN}}}}\n"
+        ),
+    );
+    let shown = chat(&t, EndpointKind::Test).await.unwrap_err().to_string();
+    assert!(shown.contains("refused"), "{shown}");
+
+    let s = t.start().await;
+    let failed = "failed to run agent: the run failed; its trace says why\n";
+    let (status, run) = s.run_text("/run", "a").await;
+    assert_eq!((status, run.as_str()), (500, failed));
+    let (status, sse) = s.run_text("/run_sse", "b").await;
+    let failed = "event: error\ndata: {\"error\":\"the run failed; its trace says why\"}\n\n";
+    assert_eq!((status, sse.as_str()), (200, failed));
+}

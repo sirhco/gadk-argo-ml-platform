@@ -18,7 +18,7 @@ What other systems and people rely on: the HTTP API, the files a team writes, an
 | 401 | No valid token; the body was not read |
 | 403 | The token is valid but its service account is not allowed, the caller may not act as this user, or the browser origin is not allowed |
 | 404 | No such session, or live sessions are off |
-| 500 | The run or the session database failed; the body says why |
+| 500 | The run or the session database failed; the body names a limit or the database's error, see below |
 | 503 | Every run slot is in use; retry after the seconds in `Retry-After`. Without that header: on `/run_live`, every live session is in use; on `/run` and `/run_sse`, the server shut down during the run, which may have done part of its work. |
 | 504 | The run reached `run_timeout_seconds` |
 
@@ -28,6 +28,8 @@ What other systems and people rely on: the HTTP API, the files a team writes, an
 event: error
 data: {"error":"limit reached: max_model_calls (20)"}
 ```
+
+The error text of a run, in a 500 or in that frame, names a limit, a model that reported no token counts, or an error of the session database. Every other failure, such as that of a model or of a tool's server, says only `the run failed; its trace says why`, because the error can quote what the other side answered. The events of a run are different: they hold the results of its tool calls, errors included, as the tool gave them. `/run_live` closes with gadk's own error text.
 
 A stream that stops without a last frame, or whose connection closes early, was cut off. A run ends at its limits whether or not the client reads, and a client that is too slow may then miss events but not that last frame, if it goes on reading.
 

@@ -19,7 +19,7 @@ curl -sS -w ' %{http_code}\n' "$SERVICE_URL/readyz"    # 200 ready, 503 starting
 
 1. Which limit, if any: `sum by (limit) (rate(agent_limit_hits_total[5m]))`.
 2. When it started, and what changed then. `git_sha` in the logs identifies the runner image. Prompts and the rest of the agent folder change without it, so look at their Git history too.
-3. A failing trace, for a model or tool call that failed. If none did, the response names the cause: the body of the 500, or the `event: error` frame of `/run_sse`.
+3. A failing trace, for a model or tool call that failed. If none did, the response names a limit or the session database's error: in the body of the 500, or in the `event: error` frame of `/run_sse`. For every other cause it only points to the trace.
 
 **Causes and fixes**
 

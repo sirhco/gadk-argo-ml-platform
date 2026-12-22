@@ -113,7 +113,7 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "500":
-          description: The run or the session database failed. A limit is named as `limit reached` with its name and value.
+          description: The run or the session database failed. A limit is named as `limit reached` with its name and value. The error of a model or a tool's server is not repeated.
           content: { text/plain: { schema: { type: string } } }
         "503": { $ref: "#/components/responses/Busy" }
         "504":
@@ -125,7 +125,7 @@ paths:
       summary: Send a message and get events as they happen
       description: >-
         Each event is a `data:` frame. A run that fails after it starts ends with an
-        `event: error` frame whose data is `{"error": "<text>"}`.
+        `event: error` frame whose data is `{"error": "<text>"}`. The text is as in the 500 of `/run`.
       requestBody: { $ref: "#/components/requestBodies/Run" }
       responses:
         "200":
