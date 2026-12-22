@@ -21,8 +21,9 @@ Record names only, never values.
 | Purpose | Environment variable | Where it is stored | Rotation |
 |---|---|---|---|
 | Session database | the `url_env` in `platform.yaml` | | |
-| Model API keys | each `api_key_env` in `models.yaml` | | |
+| Model API keys | each `api_key_env` in `models.yaml`; `OPENAI_API_KEY` for an `openai` model without one | | |
 | Tool tokens | each `bearer_env` in `tools.yaml` | | |
+| Telemetry collector credentials | `OTEL_EXPORTER_OTLP_HEADERS` | | |
 
 - [ ] The table lists every secret, and the receiving team can rotate each one.
 - [ ] `task sec` passes on the full history and the working tree.

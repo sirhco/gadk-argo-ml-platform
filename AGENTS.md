@@ -15,11 +15,11 @@ Never weaken a lint, skip a test, ignore a failed security check or bypass `scri
 
 ## 2. Rules the code must keep
 
-1. **Authenticate first.** A request without valid credentials gets 401 before its body is read and never takes a run slot. Only `runner serve --local` has no authentication, and it listens only on a loopback address.
-2. **Bound everything.** Concurrent runs, model calls, tokens and time per run, and the cost of an experiment all have limits. A run that reaches one ends with an error naming it. Never add an unbounded queue or a task nothing waits for.
-3. **Configuration, not code, defines an agent.** Files reject unknown keys. Agents name models and tools; only `models.yaml` and `tools.yaml` say what those are. Agents cannot start programs.
-4. **Experiments never touch live systems.** They use the `test` endpoint of every tool.
-5. **Telemetry over OTLP.** Logs are JSON with `trace_id`, `agent`, `git_sha` and `build_id`. Never log message content, tool arguments or credentials.
+1. **Authenticate first.** A request without valid credentials gets 401 before its body is read and never takes a run slot. Only `/healthz` and `/readyz` need no credentials. Local mode (`lab serve` and `runner serve --local`) has no authentication and listens only on a loopback address.
+2. **Bound everything.** Concurrent runs, model calls, tokens and time per run, and the cost of an experiment all have limits. A run that reaches its call, token or time limit ends with an error: `limit reached: …`, or `run timed out after …` for the time limit in an experiment. When every run slot is in use, a new run gets 503. Never add an unbounded queue or a task nothing waits for.
+3. **Configuration, not code, defines an agent.** Files reject unknown keys. Agents name models and remote tools; only `models.yaml` and `tools.yaml` say what those are. Agents cannot start programs.
+4. **Experiments never use live endpoints.** They call every remote tool in `tools.yaml` at its `test` endpoint.
+5. **Telemetry over OTLP.** Logs are JSON with `trace_id`, `agent`, `git_sha` and `build_id`. Never log message content, tool arguments or credentials. On SIGTERM or SIGINT the server drains, then sends its remaining telemetry before it exits.
 6. **No secrets in files.** Files name environment variables. Leave no unresolved placeholder markers, and keep the checkboxes in `docs/HANDOFF_ACCEPTANCE.md` unchecked until a real transfer.
 7. **gadk problems are fixed in gadk**, not worked around here. Only its owner publishes it.
 
@@ -32,6 +32,7 @@ Never weaken a lint, skip a test, ignore a failed security check or bypass `scri
 | A metric or its labels | `docs/DATA_CONTRACTS.md`, `ops/alerts.yaml`, `ops/dashboard.json` |
 | An alert | Its section in `docs/RUNBOOK.md` |
 | A limit | `docs/DATA_CONTRACTS.md`, and tests for `/run`, `/run_sse` and experiments |
+| A task in `Taskfile.yml` | Keep the standard names (`setup`, `fmt`, `lint`, `test:unit`, `test:integration`, `test:race`, `fuzz`, `sec`, `build`, `ci`). Update the list in `scripts/verify-handoff.sh`, `.github/workflows/ci.yml`, and the docs and skills that name the task |
 | A CI job's name | `.github/ruleset.json` |
 | How the platform is split or delivered | An ADR in `docs/adr/` |
 
@@ -45,6 +46,6 @@ Load the matching skill from `.agents/skills/` before you start:
 
 ## 5. What an agent may do alone
 
-- **Alone:** read code, run the tasks above, use `lab` with `fake` models or test endpoints, read `/healthz` and `/readyz`, draft pull requests.
-- **With a person's approval:** anything that changes production, including deployments, rollbacks, moving a deployed `production` prompt label, rotating secrets, applying `scripts/apply-gh-rulesets.sh` without `--dry-run`, and deleting resources. Also experiments that call paid models.
+- **Alone:** read code, run the tasks above, use `lab` with `fake` models only and without `--live-tools`, read `/healthz` and `/readyz`, draft pull requests.
+- **With a person's approval:** anything that changes production, including deployments, rollbacks, moving a deployed `production` prompt label, rotating secrets, applying `scripts/apply-gh-rulesets.sh` without `--dry-run`, and deleting resources. Also anything that calls a paid model or uses `--live-tools`.
 - **Never:** paste conversations, personal data, tokens or secrets into prompts, issues or logs. Share only `trace_id`, session ID, agent name, outcome and limit name.

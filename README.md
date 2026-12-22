@@ -9,8 +9,8 @@ The platform is built on [gadk](https://github.com/sirhco/gadk-rust), a communit
 ## Try it
 
 ```bash
-mise install                      # the pinned tools
-cargo install --path crates/lab   # the `lab` command
+mise install                               # the pinned tools
+cargo install --locked --path crates/lab   # the `lab` command
 
 mkdir my-team && cd my-team
 lab new my-bot                    # an agent that needs no cloud account

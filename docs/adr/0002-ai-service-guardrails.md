@@ -19,7 +19,7 @@ A service built on language models fails in ways other services do not: a prompt
 | Validated output | Each team validates structured output before another system acts on it. | Team |
 | Personal data | Each team removes it before it reaches a model. The platform does not log message content. | Team |
 
-Tools are limited too: an agent reaches only the tools in `tools.yaml`, experiments use test endpoints, and no configuration can start a program.
+Tools are limited too: an agent's only remote tools are those in `tools.yaml`, plus the model provider's built-in search, maps and URL tools. Experiments use the test endpoints of the tools in `tools.yaml`, and no configuration can start a program.
 
 The handoff checklist asks each team to confirm the last two rows.
 
