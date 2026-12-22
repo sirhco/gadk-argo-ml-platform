@@ -52,7 +52,7 @@ Agent and prompt files may be links to files inside the agent folder, but not to
 |---|---|
 | `provider` | `gemini_vertex`, `anthropic_vertex`, `openai` or `fake` |
 | `model` | The provider's model ID |
-| `location`, `project` | Vertex providers only. `location` is required for `anthropic_vertex`, whatever the environment has. `project` defaults to `GOOGLE_CLOUD_PROJECT`. They use Application Default Credentials. |
+| `location`, `project` | Vertex providers only. `location` is required for `anthropic_vertex`; for `gemini_vertex` it defaults to `global`. `project` defaults to `GOOGLE_CLOUD_PROJECT`. They use Application Default Credentials. No other variable decides where calls go: `GOOGLE_CLOUD_LOCATION` and `GOOGLE_VERTEX_BASE_URL`, for example, are not read. |
 | `base_url` | `openai` only: the http or https URL, with a host, of a compatible server, called through its Chat Completions API. It must report token counts (`usage`), also in streams, or runs fail; see `max_total_tokens`. Without it, OpenAI's Responses API is used. |
 | `api_key_env` | `openai` only. Default `OPENAI_API_KEY`; required with `base_url`. No other `OPENAI_*` variable is read. |
 | `price` | `{ input, output }` in USD per million tokens. Required for a model an experiment uses. |
@@ -160,7 +160,7 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 | `git_commit`, `git_dirty` | `null` when Git cannot say, for example outside a checkout |
 | `runner_version` | The version of the platform |
 | `total_cost_usd` | The cost of all model calls at the prices in `models.yaml` |
-| `estimated_calls` | How many calls ended without token counts, for example at a timeout. Each is in the total at an estimate of the most it can have cost: the bytes of its request as input tokens and its output limit as output tokens. Above 0, the total is partly an estimate. A call that the provider refused with an error response is free. |
+| `estimated_calls` | How many calls ended without token counts, for example at a timeout. Each is in the total at an estimate of the most it can have cost: the bytes of its request as input tokens and its output limit as output tokens. The estimate leaves out the contents of files given by URI, text that a search or a URL tool adds, further attempts that gadk makes of the same call, and all candidates after the first when `candidatecount` asks for more. Above 0, the total is partly an estimate. A call is free when every attempt got an error response or could not connect, so that nothing was sent. |
 | `cost_cap_reached` | Whether the total reached `max_cost_usd` |
 | `interrupted` | Whether a signal kept runs from starting or finishing |
 | `judge`, `simulator` | The models that grade and play the user: `provider` and `model` by `models.yaml` name, fallbacks included |

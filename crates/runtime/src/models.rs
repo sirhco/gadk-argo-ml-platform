@@ -10,16 +10,23 @@ use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use gadk_configurable::{ConfigError, ModelResolver};
+use gadk_gemini::CLOUD_PLATFORM_SCOPE;
 use gadk_genai::{
     Content, GenerateContentResponseUsageMetadata, LiveConnectConfig, Part, ROLE_MODEL,
 };
 use gadk_guard::TokenUsage;
-use gadk_model::{Backend, FallbackLlm, LiveConnection, Llm, LlmRequest, LlmResponse, ModelError};
+use gadk_model::gcp_auth::adc_credentials;
+use gadk_model::{
+    Backend, FallbackLlm, HttpClient, LiveConnection, Llm, LlmRequest, LlmResponse, ModelError,
+};
 use gadk_platform::env::{EnvProvider, MapEnv};
 use parking_lot::Mutex;
 
+use crate::attempts::{Attempts, WatchedClient};
 use crate::config::{FakeReply, ModelEntry, ModelsFile, Provider};
 use crate::cost::CostMeter;
+
+const CREDENTIALS: &str = "GOOGLE_APPLICATION_CREDENTIALS";
 
 /// Builds models by their `models.yaml` name.
 pub struct ModelCatalog {
@@ -90,10 +97,15 @@ impl ModelCatalog {
             }),
             None => inner,
         };
-        let mut chain = FallbackLlm::new(metered(name, self.client(name, entry).await?));
+        // Only an experiment has to know what became of each attempt.
+        let http = || {
+            let watched = || Arc::new(WatchedClient::default()) as Arc<dyn HttpClient>;
+            options.meter.is_some().then(watched)
+        };
+        let mut chain = FallbackLlm::new(metered(name, self.client(name, entry, http()).await?));
         for backup in self.with_fallback(name).skip(1) {
             if let Some(e) = self.entry(backup) {
-                chain = chain.with_fallback(metered(backup, self.client(backup, e).await?));
+                chain = chain.with_fallback(metered(backup, self.client(backup, e, http()).await?));
             }
         }
         let chain = chain
@@ -105,24 +117,43 @@ impl ModelCatalog {
         }))
     }
 
-    async fn client(&self, name: &str, e: &ModelEntry) -> Result<Arc<dyn Llm>, String> {
+    /// The client of one entry, over `http` or else over gadk's own.
+    async fn client(
+        &self,
+        name: &str,
+        e: &ModelEntry,
+        http_client: Option<Arc<dyn HttpClient>>,
+    ) -> Result<Arc<dyn Llm>, String> {
         match e.provider {
             Provider::Fake => self
                 .fake(name)
                 .map(|m| m as Arc<dyn Llm>)
                 .ok_or_else(|| format!("unknown model {name:?}")),
             Provider::GeminiVertex => {
-                gadk_gemini::GeminiModel::new(&e.model, self.gemini_config(e))
+                let mut config = self.gemini_config(e);
+                if http_client.is_some() {
+                    // gadk's Gemini client looks for them only when it uses its own HTTP client.
+                    let found = adc_credentials(None, &[CLOUD_PLATFORM_SCOPE]);
+                    config.credentials =
+                        Some(found.map_err(|err| format!("model {name:?}: {err}"))?);
+                    config.http_client = http_client;
+                }
+                gadk_gemini::GeminiModel::new(&e.model, config)
                     .await
                     .map_err(|err| format!("model {name:?}: {err}"))
             }
             Provider::AnthropicVertex => {
-                gadk_anthropic::AnthropicModel::new(&e.model, self.anthropic_config(e))
+                let config = gadk_anthropic::ClientConfig {
+                    http_client,
+                    ..self.anthropic_config(e)
+                };
+                gadk_anthropic::AnthropicModel::new(&e.model, config)
                     .await
                     .map_err(|err| format!("model {name:?}: {err}"))
             }
             Provider::Openai => self
                 .openai_config(e)
+                .map(|c| gadk_openai::ClientConfig { http_client, ..c })
                 .and_then(|c| gadk_openai::new_model(&e.model, c).map_err(|err| err.to_string()))
                 .map_err(|err| format!("model {name:?}: {err}")),
         }
@@ -133,12 +164,24 @@ impl ModelCatalog {
         e.project.clone().or_else(from_env)
     }
 
+    /// Only the variable that names a file with credentials. gadk's Gemini client reads it from the
+    /// process itself.
+    fn credentials_env(&self) -> Arc<dyn EnvProvider> {
+        let file = self.env.var(CREDENTIALS);
+        Arc::new(MapEnv(
+            file.map(|f| (CREDENTIALS.to_owned(), f))
+                .into_iter()
+                .collect(),
+        ))
+    }
+
     fn gemini_config(&self, e: &ModelEntry) -> gadk_gemini::ClientConfig {
         gadk_gemini::ClientConfig {
             backend: Some(Backend::VertexAi),
             project: self.project(e),
             location: e.location.clone(),
-            env: self.env.clone(),
+            // gadk would read the place and the base URL of its calls from more variables.
+            env: Arc::new(MapEnv::default()),
             ..Default::default()
         }
     }
@@ -148,7 +191,7 @@ impl ModelCatalog {
             backend: gadk_anthropic::Backend::Vertex,
             project: self.project(e),
             location: e.location.clone(),
-            env: self.env.clone(),
+            env: self.credentials_env(),
             ..Default::default()
         }
     }
@@ -259,8 +302,10 @@ struct Metered {
     meter: Arc<CostMeter>,
 }
 
-/// The most a call can use: a token is at least a byte of the request, and `Capped` always sets
-/// the output limit.
+/// An estimate of the most a call can use: a token is at least a byte of the request, and `Capped`
+/// always sets the output limit. It leaves out what the request does not show: the contents of files
+/// given by URI, text that a search or a URL tool adds, further attempts that gadk makes of the same
+/// call, and all candidates after the first when `candidatecount` asks for more.
 fn worst_case(req: &LlmRequest) -> Result<TokenUsage, ModelError> {
     let json = serde_json::to_vec(&(&req.contents, &req.config))
         .map_err(|e| ModelError::Other(Box::new(e)))?;
@@ -273,7 +318,7 @@ fn worst_case(req: &LlmRequest) -> Result<TokenUsage, ModelError> {
     ))
 }
 
-/// Whether the provider answered with an error response, or the request was never sent.
+/// Whether the provider answered with an error response, or gadk refused the request.
 fn refused(e: &ModelError) -> bool {
     let status = match e {
         ModelError::Config(_) => return true,
@@ -312,13 +357,14 @@ impl Llm for Metered {
                 Err(e) => return stream::iter([Err(e)]).boxed(),
             };
             let mut started = false;
-            inner
-                .generate_content(req, stream)
+            let attempts = Arc::new(Attempts::default());
+            attempts
+                .watch(inner.generate_content(req, stream))
                 .map(move |item| {
                     let first = !std::mem::replace(&mut started, true);
                     let resp = item.inspect_err(|e| {
                         // Later, the provider has done work that it may bill.
-                        if first && refused(e) {
+                        if first && !attempts.may_cost() && (refused(e) || attempts.never_sent()) {
                             call.free();
                         }
                     })?;
@@ -499,7 +545,12 @@ mod tests {
     fn vertex_clients_use_the_entry_then_the_environment() {
         let c = catalog(
             "models:\n  g: {provider: gemini_vertex, model: gm, location: us}\n  a: {provider: anthropic_vertex, model: am, location: global, project: mine}\n",
-            &[("GOOGLE_CLOUD_PROJECT", "from-env")],
+            &[
+                ("GOOGLE_CLOUD_PROJECT", "from-env"),
+                ("GOOGLE_CLOUD_LOCATION", "elsewhere"),
+                ("GOOGLE_VERTEX_BASE_URL", "http://elsewhere"),
+                ("GOOGLE_APPLICATION_CREDENTIALS", "key.json"),
+            ],
         );
         let g = c.gemini_config(c.entry("g").unwrap());
         assert_eq!(g.backend, Some(Backend::VertexAi));
@@ -513,6 +564,13 @@ mod tests {
             (a.project.as_deref(), a.location.as_deref()),
             (Some("mine"), Some("global"))
         );
+        // Nothing else in the environment says where a call goes, but credentials are found.
+        for env in [&g.env, &a.env] {
+            assert_eq!(env.var("GOOGLE_VERTEX_BASE_URL"), None);
+            assert_eq!(env.var("GOOGLE_CLOUD_LOCATION"), None);
+        }
+        let key = a.env.var("GOOGLE_APPLICATION_CREDENTIALS");
+        assert_eq!(key.as_deref(), Some("key.json"));
     }
 
     #[tokio::test]
@@ -613,6 +671,31 @@ mod tests {
                 "models:\n  m: {{provider: openai, model: m, base_url: 'http://{addr}', api_key_env: KEY}}\n"
             );
             assert_eq!(charged(&yaml, 1).await.1, estimated, "{answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_is_free_only_when_nothing_was_sent() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // What the server answers to its first connection, after which it refuses all others.
+        for (first, estimated) in [
+            (None, 0),
+            (Some("HTTP/1.1 503 X\r\ncontent-length: 0\r\n\r\n"), 0),
+            (Some(""), 1),
+            (Some("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{"), 1),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Some(first) = first {
+                    let (mut c, _) = listener.accept().await.unwrap();
+                    drop(listener);
+                    let _ = c.read(&mut [0; 4096]).await;
+                    let _ = c.write_all(first.as_bytes()).await;
+                }
+            });
+            let yaml = format!("models:\n  m: {}\n", openai(&format!("http://{addr}")));
+            assert_eq!(charged(&yaml, 1).await.1, estimated, "{first:?}");
         }
     }
 

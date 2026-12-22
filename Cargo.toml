@@ -34,7 +34,7 @@ gadk-session-database = { git = "https://github.com/sirhco/gadk-rust", rev = "9d
 gadk-genai = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
 gadk-guard = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
 gadk-mcp = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
-gadk-model = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
+gadk-model = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42", features = ["gcp-auth"] }
 gadk-openai = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
 gadk-openapi = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
 gadk-platform = { git = "https://github.com/sirhco/gadk-rust", rev = "9d0877107f9fefa897d52f004558e93f971d6d42" }
