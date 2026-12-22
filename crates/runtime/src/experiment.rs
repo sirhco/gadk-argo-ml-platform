@@ -100,15 +100,7 @@ impl ExperimentPlan {
             inputs.insert(name.into(), read_input(path)?);
         }
         let file = ExperimentFile::load(path)?;
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-        if !(1..=64).contains(&name.len()) || !name.bytes().all(ok) {
-            return Err(Problem::new(path, "the file name must match [A-Za-z0-9_-]{1,64}").into());
-        }
+        let name = experiment_name(path)?;
         let set_path = dir_of(path).join(&file.set);
         let set = EvalSet::load(&set_path)
             .map_err(|e| Problem::new(path, format!("set: {}: {e}", file.set.display())))?;
@@ -173,12 +165,7 @@ impl ExperimentPlan {
                 Some(Some(p)) => {
                     prices.insert(name.to_owned(), ModelPrice::new(p.input, p.output));
                 }
-                Some(None) => problems.push(
-                    &team.models_path,
-                    format!(
-                        "models.{name}.price: is required, because an experiment uses the model"
-                    ),
-                ),
+                Some(None) => problems.0.push(missing_price(&team.models_path, name)),
                 None => {}
             }
         }
@@ -360,6 +347,27 @@ fn open_output(out: &Path) -> Result<(ReportStore, Vec<PathBuf>), Error> {
     }
     let store = ReportStore::open(url).map_err(|e| setup(out, &e))?;
     Ok((store, written))
+}
+
+/// The experiment's name, which is its file's.
+pub(crate) fn experiment_name(path: &Path) -> Result<String, Problem> {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    if !(1..=64).contains(&name.len()) || !name.bytes().all(ok) {
+        return Err(Problem::new(
+            path,
+            "the file name must match [A-Za-z0-9_-]{1,64}",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+pub(crate) fn missing_price(models: &Path, name: &str) -> Problem {
+    let message = format!("models.{name}.price: is required, because an experiment uses the model");
+    Problem::new(models, message)
 }
 
 fn variant_options(agent_dir: &Path, v: &VariantEntry) -> Result<LoadOptions, Problem> {

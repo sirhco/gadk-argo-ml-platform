@@ -40,7 +40,7 @@ A stream that stops without a last frame, or whose connection closes early, was 
 
 Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables. A name or URL that is set must not be empty. A parse error gives the file, line and column. Except in agent files, it names an unknown key only if that looks like one of ours (lowercase letters and `_`), and never shows a value. Errors in agent files come from gadk and can quote part of a value, so agent files must hold no secrets.
 
-`validate` reports every file with a problem in one run. It needs no environment variables and contacts nothing. It leaves out a file that fails only because of another one it reports, and names that a broken `models.yaml` or `tools.yaml` should hold. It skips entries whose name starts with `..`, which is where a Kubernetes ConfigMap volume keeps copies.
+`validate` reports every file with a problem in one run. It needs no environment variables and contacts nothing. It checks each file on its own, so a problem in one file hides none in another, and reports each problem once, at the file to fix. Checks that need several files wait until those files are good: two agents with one name, and what an experiment needs from its agent, such as `test` endpoints and the prices of the agent's own models. So a second run can find more. It does not report names that a broken `models.yaml` or `tools.yaml` should hold. It skips entries whose name starts with `..`, which is where a Kubernetes ConfigMap volume keeps copies.
 
 ### `models.yaml`
 

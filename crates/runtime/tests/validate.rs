@@ -3,16 +3,17 @@
 
 mod common;
 
-use common::{AGENT, TeamDir, main_model};
+use common::{TeamDir, main_model};
 use runtime::validate::validate;
 
 const SET: &str = "name: s\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n";
 
 /// Each problem's file, relative to the team folder, and its message.
-async fn problems(t: &TeamDir) -> Vec<(String, String)> {
+async fn problems(t: &TeamDir, agents: &[&str]) -> Vec<(String, String)> {
     let p = t.dir.path();
     let (models, tools) = (p.join("models.yaml"), p.join("tools.yaml"));
-    match validate(&models, &tools, &[t.agent_dir()]).await {
+    let dirs: Vec<_> = agents.iter().map(|a| p.join("agents").join(a)).collect();
+    match validate(&models, &tools, &dirs).await {
         Ok(()) => Vec::new(),
         Err(e) => {
             assert_eq!(e.exit_code(), 1, "{e}");
@@ -35,9 +36,14 @@ async fn problems(t: &TeamDir) -> Vec<(String, String)> {
     }
 }
 
-/// Asserts that exactly these files have a problem, one each, with this text.
+/// Asserts that exactly these files of the agent `bot` and the team have a problem, one each, with
+/// this text.
 async fn expect(t: &TeamDir, want: &[(&str, &str)]) {
-    let got = problems(t).await;
+    expect_of(t, &["bot"], want).await;
+}
+
+async fn expect_of(t: &TeamDir, agents: &[&str], want: &[(&str, &str)]) {
+    let got = problems(t, agents).await;
     let files: Vec<_> = got.iter().map(|(f, _)| f.as_str()).collect();
     let mut want = want.to_vec();
     want.sort_unstable();
@@ -167,13 +173,13 @@ async fn a_problem_of_the_whole_tree_is_reported_once() {
         "agents/bot/b.yaml",
         &agent("b", "sub_agents: [{config_path: a.yaml}]"),
     );
-    let got = problems(&t).await;
+    let got = problems(&t, &["bot"]).await;
     assert_eq!(got.len(), 1, "{got:#?}");
     assert!(got[0].1.contains("cycle"), "{got:#?}");
 
     // Two agents with one name.
     t.write("agents/bot/b.yaml", &agent("a", ""));
-    let got = problems(&t).await;
+    let got = problems(&t, &["bot"]).await;
     assert_eq!(got.len(), 1, "{got:#?}");
 }
 
@@ -200,11 +206,25 @@ async fn the_copies_in_a_configmap_volume_are_skipped() {
     );
     symlink("..2026_12_21", dir.join("..data")).unwrap();
     symlink("..data/agent.yaml", dir.join("agent.yaml")).unwrap();
-    let got = problems(&t).await;
+    let got = problems(&t, &["bot"]).await;
     assert_eq!(got.len(), 1, "{got:#?}");
     assert!(got[0].1.contains("nope"), "{got:#?}");
-    t.write("agents/bot/..2026_12_21/agent.yaml", AGENT);
+    // Files in the volume refer to each other by the names in the folder.
+    for (name, text) in [
+        (
+            "agent.yaml",
+            agent("bot", "sub_agents: [{config_path: a.yaml}]"),
+        ),
+        ("a.yaml", agent("a", "sub_agents: [{config_path: b.yaml}]")),
+        ("b.yaml", agent("b", "")),
+    ] {
+        t.write(&format!("agents/bot/..2026_12_21/{name}"), &text);
+        let _ = symlink(format!("..data/{name}"), dir.join(name));
+    }
     expect(&t, &[]).await;
+    t.write("agents/bot/..2026_12_21/b.yaml", "name: b\nmodel: nope\n");
+    let got = problems(&t, &["bot"]).await;
+    assert_eq!(got.len(), 1, "{got:#?}");
 }
 
 #[tokio::test]
@@ -237,7 +257,269 @@ async fn a_problem_in_an_experiment_is_found_and_the_agents_is_not_repeated() {
         &[
             ("agents/bot/agent.yaml", "unknown model"),
             ("agents/bot/experiments/a.yaml", "gone.yaml"),
+            ("models.yaml", "models.free.price"),
         ],
     )
     .await;
+}
+
+const TOOL: &str = "tools: [{name: RemoteTool, args: {endpoint: nope}}]";
+
+#[tokio::test]
+async fn an_agents_own_problem_is_reported_beside_its_sub_agents() {
+    let t = TeamDir::new(&main_model(""));
+    let subs = "sub_agents: [{config_path: one.yaml}, {config_path: two.yaml}]";
+    t.write(
+        "agents/bot/agent.yaml",
+        &agent("bot", &format!("{subs}\n{TOOL}")),
+    )
+    .write("agents/bot/one.yaml", "name: one\nmodel: nope1\n");
+    // A sub-agent that is missing is this file's problem too.
+    let got = problems(&t, &["bot"]).await;
+    let files: Vec<_> = got.iter().map(|(f, _)| f.as_str()).collect();
+    let root = "agents/bot/agent.yaml";
+    assert_eq!(files, [root, root, "agents/bot/one.yaml"], "{got:#?}");
+
+    t.write(
+        "agents/bot/two.yaml",
+        &agent("two", "instruction_prompt: p"),
+    );
+    expect(
+        &t,
+        &[
+            ("agents/bot/agent.yaml", "unknown tool \"nope\""),
+            ("agents/bot/one.yaml", "unknown model \"nope1\""),
+            ("agents/bot/two.yaml", "\"p\""),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_problem_in_one_agent_hides_none_in_another() {
+    let t = TeamDir::new(&main_model(""));
+    std::fs::remove_dir_all(t.agent_dir()).unwrap();
+    t.write("agents/bot2/agent.yaml", "name: b\nmodel: nope\n")
+        .write("agents/bot2/deploy.yaml", "nope: 1\n")
+        .write("agents/bot2/a.yaml", "name: a\nmodel: nope\n")
+        .write("agents/bot2/a.yaml.yaml", "name: c\nmodel: nope\n");
+    let bot2 = [
+        ("agents/bot2/a.yaml", "unknown model"),
+        ("agents/bot2/a.yaml.yaml", "unknown model"),
+        ("agents/bot2/agent.yaml", "unknown model"),
+        ("agents/bot2/deploy.yaml", "nope"),
+    ];
+    let mut want = vec![("agents/bot", "no such folder")];
+    want.extend(bot2);
+    expect_of(&t, &["bot", "bot2"], &want).await;
+    expect_of(&t, &["bot2", "bot"], &want).await;
+    // The same agent twice is reported once.
+    expect_of(&t, &["bot2", "bot2"], &bot2).await;
+}
+
+#[tokio::test]
+async fn a_bad_file_that_two_agents_share_is_reported_once() {
+    let t = TeamDir::new(&main_model(""));
+    let both = "sub_agents: [{config_path: x.yaml}, {config_path: y.yaml}]";
+    let shared = "sub_agents: [{config_path: shared.yml}]";
+    t.write("agents/bot/agent.yaml", &agent("bot", both))
+        .write("agents/bot/x.yaml", &agent("x", shared))
+        .write("agents/bot/y.yaml", &agent("y", shared))
+        .write("agents/bot/shared.yml", "name: s\nmodel: nope\n");
+    expect(&t, &[("agents/bot/shared.yml", "unknown model")]).await;
+}
+
+#[tokio::test]
+async fn a_broken_team_file_hides_no_problem_of_an_agent() {
+    let t = TeamDir::new("models: 1\n");
+    t.write("agents/bot/agent.yaml", &agent("bot", TOOL))
+        .write(
+            "agents/bot2/agent.yaml",
+            &agent("a", "sub_agents: [{config_path: b.yaml}]"),
+        )
+        // Two agents with one name.
+        .write("agents/bot2/b.yaml", &agent("a", ""));
+    expect_of(
+        &t,
+        &["bot", "bot2"],
+        &[
+            ("models.yaml", "`models`"),
+            ("agents/bot/agent.yaml", "unknown tool"),
+            ("agents/bot2/agent.yaml", "\"a\""),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cycle_is_reported_beside_a_bad_file() {
+    let t = TeamDir::new(&main_model(""));
+    t.write(
+        "agents/bot/agent.yaml",
+        &agent("bot", "sub_agents: [{config_path: a.yaml}]"),
+    )
+    .write(
+        "agents/bot/a.yaml",
+        &agent(
+            "a",
+            "sub_agents: [{config_path: bad.yaml}, {config_path: agent.yaml}]",
+        ),
+    )
+    .write("agents/bot/bad.yaml", "name: b\nmodel: nope\n");
+    expect(
+        &t,
+        &[
+            ("agents/bot/a.yaml", "cycle"),
+            ("agents/bot/bad.yaml", "unknown model"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn each_node_of_a_workflow_is_checked() {
+    let t = TeamDir::new(&main_model(""));
+    let node = |rest: &str| format!("name: n\nagent_class: {rest}\n");
+    t.write(
+        "agents/bot/agent.yaml",
+        &node("Workflow\nedges: [[START, a.yaml], [a.yaml, {x: tool.yaml, default: join.yaml}]]"),
+    )
+    .write("agents/bot/a.yaml", &agent("a", ""))
+    .write("agents/bot/join.yaml", "name: j\nagent_class: JoinNode\n")
+    .write(
+        "agents/bot/tool.yaml",
+        "name: t\nagent_class: ToolNode\ntool_code: exit_loop\n",
+    );
+    expect(&t, &[]).await;
+
+    t.write(
+        "agents/bot/agent.yaml",
+        &node("Workflow\nedges: [[START, a.yaml], [a.yaml, {x: tool.yaml, default: func}]]"),
+    )
+    .write("agents/bot/a.yaml", "name: a\nmodel: nope\n")
+    .write(
+        "agents/bot/tool.yaml",
+        "name: t\nagent_class: ToolNode\ntool_code: RemoteTool\nargs: {endpoint: nope}\n",
+    )
+    .write("agents/bot/f.yaml", &node("FunctionNode\nfunc_code: func"));
+    expect(
+        &t,
+        &[
+            ("agents/bot/agent.yaml", "\"func\""),
+            ("agents/bot/a.yaml", "unknown model"),
+            ("agents/bot/f.yaml", "\"func\""),
+            ("agents/bot/tool.yaml", "unknown tool"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_bad_prompt_file_hides_no_other_prompt_problem() {
+    let t = TeamDir::new(&main_model(""));
+    t.prompt("draft", "Hello.", false).await;
+    t.prompt("nested/good", "Hello.", true).await;
+    t.write("agents/bot/prompts/bad.yaml", "nope: 1\n")
+        .write(
+            "agents/bot/agent.yaml",
+            &agent("bot", "instruction_prompt: draft\nsub_agents: [{config_path: a.yaml}, {config_path: b.yaml}]"),
+        )
+        .write("agents/bot/a.yaml", &agent("a", "instruction_prompt: bad"))
+        .write("agents/bot/b.yaml", &agent("b", "instruction_prompt: nested/good"));
+    expect(
+        &t,
+        &[
+            ("agents/bot/agent.yaml", "production"),
+            ("agents/bot/prompts/bad.yaml", "nope"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_experiments_own_problems_are_reported_beside_a_bad_agent() {
+    let t = TeamDir::new(&main_model(""));
+    t.prompt("used", "Hello.", true).await;
+    t.prompt("other", "Hello.", true).await;
+    t.write("agents/bot/evals/s.yaml", SET)
+        .write("agents/bot/evals/bad.yaml", "nope: 1\n")
+        .write(
+            "agents/bot/loop.yaml",
+            "name: l\nagent_class: LoopAgent\nsub_agents: [{config_path: sub.yaml}]\n",
+        )
+        .write(
+            "agents/bot/sub.yaml",
+            &agent("sub", "instruction_prompt: used"),
+        );
+    let experiment = |name: &str, set: &str, rest: &str, a: &str, b: &str| {
+        t.write(
+            &format!("agents/bot/experiments/{name}.yaml"),
+            &format!(
+                "set: ../evals/{set}.yaml\nmax_cost_usd: 1\n{rest}\nvariants: [{{name: a{a}}}, {{name: b{b}}}]\n"
+            ),
+        );
+    };
+    let looping = ", agent: loop.yaml";
+    experiment("good", "s", "", "", ", prompt: {version: 1}");
+    experiment("bad_set", "bad", "", "", "");
+    experiment("no_set", "gone", "", "", "");
+    experiment("unused", "s", "", "", ", prompt: {name: other, version: 1}");
+    experiment("version", "s", "", "", ", prompt: {name: used, version: 7}");
+    experiment("model", "s", "", "", ", model: nope");
+    experiment("no_model", "s", "", "", ", agent: loop.yaml, model: main");
+    experiment(
+        "no_name",
+        "s",
+        "",
+        "",
+        ", agent: loop.yaml, prompt: {version: 1}",
+    );
+    experiment("no_judge", "s", "", looping, "");
+    experiment("judge", "s", "judge: nope", looping, "");
+    experiment("a.b", "s", "", "", "");
+    let own = |name: &str| format!("agents/bot/experiments/{name}.yaml");
+    let files = [
+        "a.b", "judge", "model", "no_judge", "no_model", "no_name", "no_set", "unused", "version",
+    ]
+    .map(own);
+    let texts = [
+        "file name",
+        "judge: unknown model",
+        "(b): model: unknown model",
+        "judge: is required",
+        "(b): model: the root agent has no model",
+        "(b): prompt.name: is required",
+        "set: ",
+        "does not use prompt \"other\"",
+        "no version 7",
+    ];
+    let mut want: Vec<_> = files.iter().map(String::as_str).zip(texts).collect();
+    want.push(("agents/bot/evals/bad.yaml", "nope"));
+
+    // The same problems, whether or not the root agent is good.
+    t.write(
+        "agents/bot/agent.yaml",
+        &agent("bot", "instruction_prompt: used"),
+    );
+    expect(&t, &want).await;
+    t.write(
+        "agents/bot/agent.yaml",
+        "name: bot\nmodel: nope\ninstruction_prompt: used\n",
+    );
+    want.push(("agents/bot/agent.yaml", "unknown model"));
+    expect(&t, &want).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_out_of_the_folder_is_the_agents_problem_alone() {
+    let t = TeamDir::new(&main_model(""));
+    let root = t.agent_dir().join("agent.yaml");
+    std::fs::rename(&root, t.dir.path().join("agent.yaml")).unwrap();
+    std::os::unix::fs::symlink("../../agent.yaml", root).unwrap();
+    t.write("agents/bot/evals/s.yaml", SET).write(
+        "agents/bot/experiments/x.yaml",
+        "set: ../evals/s.yaml\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    expect(&t, &[("agents/bot", "agent.yaml")]).await;
 }
