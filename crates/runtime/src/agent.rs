@@ -1,14 +1,15 @@
 //! `AgentBundle`: one agent built from its folder.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gadk_agent::Agent;
+use gadk_agent::{Agent, ParentMap};
 use gadk_configurable::{ConfigError, InstructionResolver, Registry};
 use gadk_engine::llm::InstructionProvider;
 use gadk_platform::env::EnvProvider;
+use gadk_platform::safe_subpath;
 use gadk_prompts::{
     FileStore, Label, NewVersion, PromptRegistry, PromptSnapshot, PromptStore, PromptVersion,
     RolloutSnapshot, Selector, StoreError,
@@ -60,7 +61,7 @@ impl Team {
 /// How to build an agent.
 #[derive(Clone)]
 pub struct LoadOptions {
-    /// The agent file, relative to the agent folder.
+    /// The agent file, inside the agent folder and relative to it. See [`agent_file`].
     pub file: PathBuf,
     pub endpoints: EndpointKind,
     /// Check everything but contact nothing; the agent cannot run.
@@ -86,6 +87,20 @@ impl LoadOptions {
             prompt_refresh: Duration::ZERO,
         }
     }
+}
+
+/// The path of `file` in the agent folder `dir`. An absolute path, a `..` and a link that leads out
+/// of the folder are errors, by the rule gadk has for `sub_agents`. Links that stay inside work,
+/// because a Kubernetes ConfigMap volume is made of them.
+pub fn agent_file(dir: &Path, file: &Path) -> Result<PathBuf, Problem> {
+    let base = dir.canonicalize().map_err(|e| Problem::new(dir, e))?;
+    let bad = |e: &str| Problem::new(dir, format!("agent file {file:?}: {e}"));
+    if file.components().any(|c| c == Component::ParentDir) {
+        return Err(bad("must not contain '..'"));
+    }
+    let name = file.to_str().ok_or_else(|| bad("must be UTF-8"))?;
+    safe_subpath(&base, name).map_err(|e| bad(&e.to_string()))?;
+    Ok(dir.join(file))
 }
 
 /// What the runtime reads from the root agent's file before gadk loads it.
@@ -116,7 +131,7 @@ type UsedPrompts = Arc<Mutex<Vec<(String, Selector)>>>;
 
 impl AgentBundle {
     pub async fn load(dir: &Path, team: &Team, options: &LoadOptions) -> Result<Self, Error> {
-        let path = dir.join(&options.file);
+        let path = agent_file(dir, &options.file)?;
         let header = RootHeader::load(&path)?;
         let limits = DeployFile::load(dir)?.limits;
         if options.root_model.is_some() && header.model.is_none() {
@@ -166,6 +181,8 @@ impl AgentBundle {
             .from_config(&path)
             .await
             .map_err(|e| config_problem(&path, &e))?;
+        // gadk's `Runner` applies this rule too, but only once the agent is served.
+        ParentMap::new(&agent).map_err(|e| Problem::new(&path, e))?;
 
         let mut versions = BTreeMap::new();
         for (name, sel) in used_prompts.lock().iter() {

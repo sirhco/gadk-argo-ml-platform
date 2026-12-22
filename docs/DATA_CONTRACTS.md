@@ -32,7 +32,7 @@ data: {"error":"limit reached: max_model_calls (20)"}
 
 ## 2. Team files
 
-Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables. A name or URL that is set must not be empty. A parse error gives the file, line and column. It names an unknown key only if that looks like one of ours (lowercase letters and `_`), and never shows a value.
+Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables. A name or URL that is set must not be empty. A parse error gives the file, line and column. Except in agent files, it names an unknown key only if that looks like one of ours (lowercase letters and `_`), and never shows a value. Errors in agent files come from gadk and can quote part of a value, so agent files must hold no secrets.
 
 ### `models.yaml`
 
@@ -56,7 +56,7 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | `type` | `mcp` or `openapi` |
 | `endpoints` | `{ live, test }`, as http or https URLs. Experiments need `test`. |
 | `spec` | `openapi` only: the OpenAPI document, relative to `tools.yaml` |
-| `auth` | Optional: `{ bearer_env }` |
+| `auth` | Optional: `{ bearer_env }`. The `test` endpoint gets the same token as the live one, so the token must be acceptable there. |
 
 ### `platform.yaml`
 
@@ -80,6 +80,7 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 
 In agent files:
 
+- Every agent in the tree has its own name, and each agent has one parent.
 - `model` is a name in `models.yaml`.
 - `instruction_prompt` names a prompt and uses its `production` version. It replaces `instruction`.
 - A remote tool is `- { name: RemoteTool, args: { endpoint: <name in tools.yaml>, tools: [<optional filter>] } }`.
@@ -108,7 +109,7 @@ In agent files:
 | `simulator` | The model that plays the user. Default: the judge. |
 | `variants` | 2 to 10; the first is the baseline |
 
-A variant has a `name` and any of `model` (the root agent's), `prompt: { version, name }` (default: the root agent's prompt) and `agent` (another agent file).
+A variant has a `name` and any of `model` (the root agent's), `prompt: { version, name }` (default: the root agent's prompt) and `agent` (another agent file, relative to the agent folder and inside it: no absolute path, no `..`, no link that leads out).
 
 ## 3. Experiment output
 
