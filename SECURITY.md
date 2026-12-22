@@ -1,30 +1,35 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Supported versions
 
-Security fixes are applied to the `main` branch and the latest tagged release (`v*.*.*`).
+Fixes go to `main` and the latest release.
 
-## Reporting a Vulnerability
+## Report a vulnerability
 
-Do **not** open public GitHub Issues or Pull Requests for suspected security vulnerabilities.
+Do not open a public issue. Use **Security > Report a vulnerability** on this repository, and include:
 
-Instead, report vulnerabilities privately through **GitHub Security Advisories** (`Security` -> `Report a vulnerability` on this repository) or contact the owning Platform Security team directly with:
-- Affected file(s), stack (`go`, `rust`, `dotnet`, `python`, `typescript`), or workflow
-- Minimal reproduction steps or proof-of-concept payload (redacted of any production secrets or customer PII)
-- Assessed impact (authentication bypass, replay-window bypass, DoS/unbounded memory, supply-chain vulnerability)
+- the affected file, command or route
+- the smallest steps that reproduce it, without real secrets or personal data
+- the impact, for example bypassed authentication, a bypassed limit or a leaked secret
 
-### Response & Remediation Targets
-
-| Severity | Initial Acknowledgement | Target Remediation |
+| Severity | Acknowledged within | Fixed within |
 |---|---|---|
-| Critical | Within 24 hours | 48 hours (emergency patch + release) |
-| High | Within 48 hours | 7 days |
-| Medium | Within 5 business days | 30 days |
-| Low | Within 10 business days | Next scheduled release |
+| Critical | 24 hours | 48 hours |
+| High | 48 hours | 7 days |
+| Medium | 5 business days | 30 days |
+| Low | 10 business days | Next release |
 
-## Built-In Hardening & Supply-Chain Controls
+## Built-in protection
 
-- **Authenticate before parsing:** Constant-time HMAC-SHA256 verification (with dual-secret zero-downtime rotation) and replay-window validation execute before JSON unmarshalling or state writes.
-- **Zero committed secrets:** Enforced continuously via `gitleaks` in CI (`azure-pipelines.yml` and `.github/workflows/ci.yml`), `task sec`, and `scripts/verify-handoff.sh`.
-- **Vulnerability & fuzz gates:** CI fails closed on `govulncheck` CVEs, `cargo-audit` vulnerabilities, race-detector errors (`-race`), and fuzz smoke crashes.
-- **Signed release provenance:** Tagged releases generate SHA-256 checksums, CycloneDX SBOMs (`sbom.cdx.json`), and SLSA build provenance attestations via `.github/workflows/release.yml`.
+- **Authentication before parsing.** Outside local mode the runner needs an authenticator, and rejects a request before it reads the body.
+- **Limits.** Concurrent runs, and the model calls, tokens and time of each run, are bounded.
+- **No programs from configuration.** An agent folder cannot start a process. It reaches only the tools in `tools.yaml`.
+- **Secrets stay in the environment.** Files name environment variables. `task sec` scans the Git history.
+- **Small image.** The container runs as a non-root user and has no shell.
+- **Supply chain.** CI fails on known vulnerabilities in dependencies. Releases have checksums, an SBOM and build provenance.
+
+## What stays with each team
+
+- Model output is untrusted. Validate it before another system acts on it.
+- Remove personal data before it reaches a model, and check each provider's retention terms.
+- A tool with a `live` endpoint acts with the runner's credentials. Give those the least access that works.

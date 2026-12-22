@@ -1,49 +1,50 @@
-# AGENTS.md — AI Coding & Operations Agent Contract
+# AGENTS.md: rules for people and coding agents
 
-This repository (`production-blueprint`) is designed for both human engineers and AI coding/operations agents. Follow every rule below verbatim before editing code, opening pull requests, or assisting during incidents.
+Follow these rules when you change this repository or help with an incident.
 
-## 1. Canonical Commands (Never Drift from `Taskfile.yml`)
+## 1. Commands
 
-Always run build, format, lint, test, race, fuzz, security, and handoff checks through `Taskfile.yml` so local execution matches Azure Pipelines (`azure-pipelines.yml`) and GitHub Actions (`.github/workflows/ci.yml`):
+Run checks through `Taskfile.yml`, which CI uses too. `mise.toml` pins the tools.
 
 ```bash
-task verify-handoff      # Validate docs, forge governance, runbook anchors, fuzz seeds, Taskfile contracts, skills, zero placeholders
-task ci                  # Full CI gate on default stack (go)
-STACK=rust task ci       # Full CI gate on Rust 2024 stack
-STACK=python task ci     # Full CI gate on Python 3.13+ stack
-STACK=typescript task ci # Full CI gate on TypeScript / Node 24+ stack
+task ci               # lint, tests, seeds, security, build
+task verify-handoff   # docs, runbook anchors, seeds, tasks, skills, no placeholders
 ```
 
-Tool versions are pinned in `mise.toml`. Never weaken linters, skip `-race`, ignore security gate failures, or bypass `scripts/verify-handoff.sh`.
+Never weaken a lint, skip a test, ignore a failed security check or bypass `scripts/verify-handoff.sh`.
 
-## 2. Non-Negotiable Architecture & Security Invariants
+## 2. Rules the code must keep
 
-1. **Authenticate before parsing:** Verify `X-Webhook-Signature` (constant-time HMAC-SHA256 across primary and optional secondary secrets) and `X-Webhook-Timestamp` replay window before JSON unmarshalling or state writes.
-2. **Deterministic idempotency & 503 rollback:** Maintain strict transitions (`Received -> Processing -> Succeeded | DeadLettered`, and `DeadLettered -> Received` exclusively via DLQ replay). If bounded queue enqueue fails (`503`), roll back newly created `Received` records and revert failed DLQ replays cleanly so upstream retries are never dropped as duplicates.
-3. **Bounded memory & backpressure:** Keep worker queues and telemetry span buffers bounded (never introduce unbounded slices/vecs or fire-and-forget goroutines/tasks).
-4. **OTLP-first telemetry:** Push traces (`/v1/traces`) and metrics (`/v1/metrics`) via OTLP/HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT` periodically and on graceful `SIGTERM`/`SIGINT` drain; emit structured JSON logs carrying `trace_id`, `span_id`, `event_id`, `idempotency_key`. Keep `GET /metrics` for local triage.
-5. **Zero committed secrets or placeholders:** Never commit raw secrets, tokens, keys, or unresolved placeholder markers. Keep `docs/HANDOFF_ACCEPTANCE.md` sign-off checkboxes unchecked (`[ ]`) in template repos.
+1. **Authenticate first.** A request without valid credentials gets 401 before its body is read and never takes a run slot. Only `runner serve --local` has no authentication, and it listens only on a loopback address.
+2. **Bound everything.** Concurrent runs, model calls, tokens and time per run, and the cost of an experiment all have limits. A run that reaches one ends with an error naming it. Never add an unbounded queue or a task nothing waits for.
+3. **Configuration, not code, defines an agent.** Files reject unknown keys. Agents name models and tools; only `models.yaml` and `tools.yaml` say what those are. Agents cannot start programs.
+4. **Experiments never touch live systems.** They use the `test` endpoint of every tool.
+5. **Telemetry over OTLP.** Logs are JSON with `trace_id`, `agent`, `git_sha` and `build_id`. Never log message content, tool arguments or credentials.
+6. **No secrets in files.** Files name environment variables. Leave no unresolved placeholder markers, and keep the checkboxes in `docs/HANDOFF_ACCEPTANCE.md` unchecked until a real transfer.
+7. **gadk problems are fixed in gadk**, not worked around here. Only its owner publishes it.
 
-## 3. Mandatory Co-Change Rules
+## 3. Change these together
 
-| If you modify... | You must also update in the same PR... |
+| If you change | Also change, in the same pull request |
 |---|---|
-| Any HTTP route, header, status code, or payload schema | `api/openapi.yaml` and `docs/DATA_CONTRACTS.md` |
-| Any OTLP metric name or label | `docs/DATA_CONTRACTS.md`, `ops/alerts.yaml`, `ops/dashboard.json`, and both `stacks/go/` and `stacks/rust/` |
-| Any alert in `ops/alerts.yaml` | Matching heading anchor in `docs/RUNBOOK.md` (verified by `task verify-handoff`) |
-| Any parser, signature verifier, or wire decoder | Regression seed under `testdata/fuzz/` and fuzz/unit tests |
-| Any stack's `Taskfile.stack.yml` | Preserve all 10 uniform targets (`setup`, `fmt`, `lint`, `test:unit`, `test:integration`, `test:race`, `fuzz`, `sec`, `build`, `ci`) |
-| Any new LLM/GenAI capability added to a derived service | Follow `docs/adr/0002-ai-service-guardrails.md` (golden `evals/`, token/cost budgets, `gen_ai.*` telemetry) |
+| A route, status code or request format | `api/openapi.yaml`, `docs/DATA_CONTRACTS.md` |
+| A file format | `docs/DATA_CONTRACTS.md`, a seed in `crates/runtime/testdata/fuzz/`, `examples/team`, the templates in `crates/lab` |
+| A metric or its labels | `docs/DATA_CONTRACTS.md`, `ops/alerts.yaml`, `ops/dashboard.json` |
+| An alert | Its section in `docs/RUNBOOK.md` |
+| A limit | `docs/DATA_CONTRACTS.md`, and tests for `/run`, `/run_sse` and experiments |
+| A CI job's name | `.github/ruleset.json` |
+| How the platform is split or delivered | An ADR in `docs/adr/` |
 
-## 4. Shared Repo Skills (`.agents/skills/`)
+## 4. Skills
 
-Load the relevant skill before performing these recurring workflows:
-- `.agents/skills/incident-triage/SKILL.md` — Read-only Day-2 incident triage mapped to `docs/RUNBOOK.md`.
-- `.agents/skills/add-endpoint/SKILL.md` — Contract-first endpoint/feature delivery workflow.
-- `.agents/skills/handoff-audit/SKILL.md` — Pre-transfer vendor handoff acceptance audit.
+Load the matching skill from `.agents/skills/` before you start:
 
-## 5. Safe Automation & Data Handling Boundaries
+- `add-endpoint`: change a route, file format, metric or limit.
+- `incident-triage`: read-only investigation of a running agent.
+- `handoff-audit`: check readiness before a transfer.
 
-- **Autonomous (read-only / local):** Reading code, running `task verify-handoff`, running tests/fuzzers, drafting PRs, and querying read-only diagnostics (`/healthz`, `/readyz`, `/v1/dlq`, `/metrics`).
-- **Human-approval required (mutating / production):** Replaying DLQ items (`POST /v1/dlq/{key}/replay`), rotating Key Vault secrets, triggering Azure Pipelines / GitHub Actions rollbacks, applying branch policies (`apply-azdo-policies.sh` / `apply-gh-rulesets.sh` without `--dry-run`), or deleting resources.
-- **PII & Secret Redaction:** Never paste raw production webhook payloads, customer PII, bearer tokens, or Key Vault secret values into external LLM prompts or issue comments. Redact payloads to metadata (`event_id`, `idempotency_key`, `trace_id`, `state`, `attempts`, `last_error`) first.
+## 5. What an agent may do alone
+
+- **Alone:** read code, run the tasks above, use `lab` with `fake` models or test endpoints, read `/healthz` and `/readyz`, draft pull requests.
+- **With a person's approval:** anything that changes production, including deployments, rollbacks, moving a deployed `production` prompt label, rotating secrets, applying `scripts/apply-gh-rulesets.sh` without `--dry-run`, and deleting resources. Also experiments that call paid models.
+- **Never:** paste conversations, personal data, tokens or secrets into prompts, issues or logs. Share only `trace_id`, session ID, agent name, outcome and limit name.

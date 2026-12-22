@@ -1,54 +1,30 @@
 ---
 name: incident-triage
-description: Perform read-only Day-2 incident triage for webhook-ingestor using /healthz, /readyz, /v1/dlq, /metrics, and trace_id correlation, mapped directly to docs/RUNBOOK.md playbooks with explicit human-approval gates before mutating actions.
+description: Read-only investigation of a running agent from health checks, metrics, logs and traces, leading to the matching docs/RUNBOOK.md section, with human approval before any change.
 ---
 
-# Incident Triage Skill
+# Triage an incident
 
-Use this skill during alerts, latency spikes, DLQ accumulation, or authentication failures.
+Read-only. Never deploy, roll back, move a prompt label or rotate a secret without a person's approval. Never copy conversations, tokens or personal data; share only `trace_id`, session ID, agent, outcome and limit name.
 
-## Safety & Redaction Rules
+1. Ask for `SERVICE_URL`; do not guess it. Then:
 
-1. **Read-only by default:** Never run mutating endpoints (`POST /v1/dlq/{key}/replay`), rotate secrets, or trigger rollbacks without explicit confirmation from the human on-call engineer.
-2. **Redact payloads:** Never copy raw customer payloads, PII, or secret values into logs, tickets, or external AI tools. Restrict output to metadata (`idempotency_key`, `event_id`, `trace_id`, `state`, `attempts`, `last_error`).
+   ```bash
+   curl -fsS "$SERVICE_URL/healthz"
+   curl -sS -w ' %{http_code}\n' "$SERVICE_URL/readyz"
+   ```
 
-## Step 1: Gather Read-Only Telemetry
+2. Match the signal to a section of `docs/RUNBOOK.md`:
 
-Require `SERVICE_URL` to be set (do not guess production URLs), then run:
+   | Signal | Section |
+   |---|---|
+   | `agent.runs` with outcome `error` | `#high-error-rate` |
+   | `agent.run.duration` rising | `#high-latency` |
+   | 503 with `Retry-After`, `agent.requests.shed` | `#shedding-requests` |
+   | `gen_ai.client.token.usage` rising | `#high-token-use` |
+   | `limit reached: …`, `agent.limit.hits` | `#runs-reach-a-limit` |
+   | An old prompt still in use | `#prompt-does-not-change` |
+   | The process exits at startup | `#does-not-start` |
 
-```bash
-# Build provenance and liveness
-curl -fsS "${SERVICE_URL}/healthz" | jq '{status, service, git_sha, build_id, uptime_seconds}'
-
-# Readiness and bounded queue saturation
-curl -sS -w '\nHTTP %{http_code}\n' "${SERVICE_URL}/readyz"
-
-# Dead-letter queue summary (metadata only, no raw payload)
-curl -fsS "${SERVICE_URL}/v1/dlq" | jq '{count, sample: .items[:5] | map({idempotency_key, event_id, attempts, last_error, trace_id})}'
-
-# Key operational counters and gauges
-curl -fsS "${SERVICE_URL}/metrics" | grep -E '^(webhook_dlq_depth|webhook_worker_queue_|webhook_signature_failures_total|webhook_store_errors_total|webhook_events_received_total|webhook_events_processed_total)'
-```
-
-## Step 2: Map Symptom to Runbook Playbook
-
-Open `docs/RUNBOOK.md` and jump to the matching anchor (cross-referenced from `ops/alerts.yaml`):
-
-| Observed Signal | Runbook Anchor |
-|---|---|
-| `webhook_dlq_depth > 10` | `docs/RUNBOOK.md#high-dlq-depth` |
-| `webhook_signature_failures_total` spike | `docs/RUNBOOK.md#signature-verification-spikes` |
-| `webhook_signature_failures_total{reason="mismatch"}` during rotation | `docs/RUNBOOK.md#zero-downtime-secret-rotation` |
-| `webhook_store_errors_total` rising | `docs/RUNBOOK.md#upstream-db-degradation` |
-| `webhook_worker_queue_depth / capacity > 0.85` or `503` shedding | `docs/RUNBOOK.md#worker-pool-saturation` |
-| Post-deploy latency spike or regression | `docs/RUNBOOK.md#azure-devops-pipeline-rollbacks` |
-
-## Step 3: Propose Mitigation & Wait for Approval
-
-Summarize:
-1. Active `git_sha` and `build_id` from `/healthz`.
-2. Correlated `trace_id` values and dominant failure reason/metric.
-3. Exact mitigation commands from the matched `docs/RUNBOOK.md` playbook.
-4. Verification criteria to confirm recovery.
-
-Pause for explicit human on-call approval before executing any mutating command.
+3. Report the `git_sha` and `build_id` from the logs, one or two `trace_id` values, the likely cause with its evidence, the runbook's fix, and how to confirm it worked.
+4. Wait for approval before anything that changes the system.
