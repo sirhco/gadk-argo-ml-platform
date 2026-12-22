@@ -19,6 +19,9 @@ jobs:
         with:
           fetch-depth: 0
       - uses: jdx/mise-action@v5
+        with:
+          # A poisoned cache must not reach a published release.
+          cache: false
       - run: task verify-handoff
       - run: task ci
       - name: Write the SBOM and checksums

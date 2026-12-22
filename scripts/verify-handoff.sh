@@ -109,7 +109,7 @@ if python3 - <<'PY'
 import pathlib, re, sys
 
 pattern = re.compile(r"\b(" + "TO" + "DO|" + "TB" + "D|" + "FIX" + "ME" + r")\b|<YOUR_[A-Z0-9_]+>")
-excluded_dirs = {".git", ".orchestration", ".worktrees", "orchestration", "target", "bin", "reports", "node_modules", "__pycache__"}
+excluded_dirs = {".git", ".orchestration", ".worktrees", ".lab", "orchestration", "target"}
 excluded_files = {"verify-handoff.sh"}
 
 hits = []

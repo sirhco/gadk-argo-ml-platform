@@ -25,7 +25,7 @@ Record names only, never values.
 | Tool tokens | each `bearer_env` in `tools.yaml` | | |
 
 - [ ] The table lists every secret, and the receiving team can rotate each one.
-- [ ] `task sec` passes on the full history.
+- [ ] `task sec` passes on the full history and the working tree.
 
 ## 4. Each agent
 

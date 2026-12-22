@@ -1,0 +1,7 @@
+# Used only by the working-tree scan in `task sec`; the history scan covers every path.
+# Only build output at the repository root is skipped.
+[extend]
+useDefault = true
+
+[allowlist]
+paths = ['''^(\./)?(target|dist)/''']
