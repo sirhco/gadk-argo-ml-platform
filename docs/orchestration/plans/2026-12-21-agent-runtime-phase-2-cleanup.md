@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use orchestration:sdd (recommended), orchestration:sdd-slim (mechanical low-risk work), or orchestration:exec-plan (separate session) to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Status:** done on `feat/agent-platform`. The reviews changed parts of the code and text below, so the files in the repository are correct where they differ from this plan.
+
 **Goal:** Turn the webhook template into a small Cargo workspace whose checks, CI and docs describe the agent platform.
 
 **Architecture:** First a workspace with the parsers for team files, which needs no gadk release and gives every check something to run on. Then the template goes, and the contracts and docs are written for the product. Phase 3 implements what they describe.

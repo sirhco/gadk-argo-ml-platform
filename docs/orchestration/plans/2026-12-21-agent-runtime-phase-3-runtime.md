@@ -198,6 +198,7 @@ pub mod config;
 pub mod cost;
 pub mod error;
 pub mod models;
+mod yaml_error;
 
 pub use error::{Error, Problem, Problems};
 ````
@@ -814,7 +815,7 @@ The wrappers are, outermost first: cost meter, output cap, fallback, client. The
 - [ ] **Step 5: Run the tests**
 
 Run: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-Expected: PASS, 14 passed.
+Expected: PASS, 25 passed.
 
 - [ ] **Step 6: Commit**
 
@@ -987,6 +988,7 @@ pub mod cost;
 pub mod error;
 pub mod models;
 pub mod tools;
+mod yaml_error;
 
 pub use error::{Error, Problem, Problems};
 ````
@@ -1476,7 +1478,7 @@ impl PromptStore for CheckedStore {
 - [ ] **Step 4: Run the tests**
 
 Run: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-Expected: PASS, 17 passed.
+Expected: PASS, 28 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -2180,6 +2182,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest = { workspace = true, features = ["json", "stream"] }
 tempfile.workspace = true
 ````
@@ -2200,6 +2203,7 @@ pub mod serve;
 pub mod sessions;
 pub mod telemetry;
 pub mod tools;
+mod yaml_error;
 
 pub use error::{Error, Problem, Problems};
 ````
@@ -2217,7 +2221,13 @@ Create `crates/runtime/src/metrics.rs` with:
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Histogram};
+use opentelemetry::metrics::{Counter, Histogram, Meter};
+
+/// The default boundaries suit milliseconds. These suit runs that take from
+/// under a second to several minutes, and 60 is the alert's threshold.
+const RUN_SECONDS: [f64; 16] = [
+    0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 300.0, 600.0,
+];
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -2232,13 +2242,17 @@ pub struct Metrics {
 impl Metrics {
     /// Create after the telemetry providers are installed.
     pub fn new(agent: &str) -> Self {
-        let meter = opentelemetry::global::meter("agent-runtime");
+        Self::on(&opentelemetry::global::meter("agent-runtime"), agent)
+    }
+
+    fn on(meter: &Meter, agent: &str) -> Self {
         Self {
             agent: KeyValue::new("agent", agent.to_owned()),
             runs: meter.u64_counter("agent.runs").build(),
             duration: meter
                 .f64_histogram("agent.run.duration")
                 .with_unit("s")
+                .with_boundaries(RUN_SECONDS.to_vec())
                 .build(),
             shed: meter.u64_counter("agent.requests.shed").build(),
             limit_hits: meter.u64_counter("agent.limit.hits").build(),
@@ -2274,6 +2288,42 @@ impl Metrics {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use opentelemetry::metrics::MeterProvider;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+
+    use super::*;
+
+    #[test]
+    fn run_durations_use_buckets_in_seconds() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        Metrics::on(&provider.meter("test"), "bot").run("ok", Duration::from_secs(51));
+        provider.force_flush().unwrap();
+        let exported = exporter.get_finished_metrics().unwrap();
+        let duration = exported
+            .iter()
+            .flat_map(|r| r.scope_metrics())
+            .flat_map(|s| s.metrics())
+            .find(|m| m.name() == "agent.run.duration")
+            .unwrap();
+        let AggregatedMetrics::F64(MetricData::Histogram(h)) = duration.data() else {
+            panic!("not a histogram of f64");
+        };
+        let point = h.data_points().next().unwrap();
+        let bounds: Vec<f64> = point.bounds().collect();
+        assert_eq!(bounds, RUN_SECONDS);
+        // 51 s must count as under the alert's 60 s.
+        let bucket = point.bucket_counts().position(|n| n == 1).unwrap();
+        assert!((bounds[bucket] - 60.0).abs() < f64::EPSILON);
+    }
+}
 ````
 
 Create `crates/runtime/src/limits.rs` with:
@@ -2286,6 +2336,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gadk_agent::{AgentError, Plugin, PluginConfig};
+use gadk_genai::GenerateContentResponseUsageMetadata;
 use parking_lot::Mutex;
 
 use crate::config::Limits;
@@ -2384,7 +2435,7 @@ pub fn plugin(limits: &Limits, check_time: bool, metrics: Metrics) -> Plugin {
             {
                 after.add_tokens(ctx.invocation_id(), u.total_token_count);
                 after.metrics.tokens("input", u.prompt_token_count);
-                after.metrics.tokens("output", u.candidates_token_count);
+                after.metrics.tokens("output", output_tokens(u));
             }
             Box::pin(async move { (resp, Ok(None)) })
         })),
@@ -2396,10 +2447,26 @@ pub fn plugin(limits: &Limits, check_time: bool, metrics: Metrics) -> Plugin {
     })
 }
 
+/// Thinking tokens are billed as output, and count towards the token limit.
+fn output_tokens(u: &GenerateContentResponseUsageMetadata) -> i32 {
+    u.candidates_token_count
+        .saturating_add(u.thoughts_token_count)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_counts_as_output() {
+        let usage = GenerateContentResponseUsageMetadata {
+            candidates_token_count: 5,
+            thoughts_token_count: 7,
+            ..Default::default()
+        };
+        assert_eq!(output_tokens(&usage), 12);
+    }
 
     fn limits(max_calls: u32, max_tokens: u64, timeout: Option<Duration>) -> RunLimits {
         RunLimits {
@@ -2944,7 +3011,7 @@ mod tests {
 - [ ] **Step 5: Run the tests**
 
 Run: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-Expected: PASS, 32 passed. Without `TEST_DATABASE_URL`, the Postgres test passes without testing anything, and prints that it was skipped.
+Expected: PASS, 45 passed. Without `TEST_DATABASE_URL`, the Postgres test passes without testing anything, and prints that it was skipped.
 
 - [ ] **Step 6: Run the Postgres test**
 
@@ -3293,7 +3360,7 @@ Save as `step.patch` outside the repository, then run `git apply step.patch`:
 
 ````diff
 diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
-index 1a47cd7..7eb5626 100644
+index a68bbe6..16d206c 100644
 --- a/crates/runtime/Cargo.toml
 +++ b/crates/runtime/Cargo.toml
 @@ -15,6 +15,8 @@ gadk-anthropic.workspace = true
@@ -3332,6 +3399,7 @@ pub mod serve;
 pub mod sessions;
 pub mod telemetry;
 pub mod tools;
+mod yaml_error;
 
 pub use error::{Error, Problem, Problems};
 ````
@@ -3729,7 +3797,7 @@ fn collect_files(
 - [ ] **Step 3: Run the tests**
 
 Run: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-Expected: PASS, 39 passed.
+Expected: PASS, 52 passed.
 
 - [ ] **Step 4: Commit**
 
@@ -4113,6 +4181,7 @@ pub mod sessions;
 pub mod telemetry;
 pub mod tools;
 pub mod validate;
+mod yaml_error;
 
 pub use error::{Error, Problem, Problems};
 ````
@@ -4645,7 +4714,7 @@ async fn run(command: Command) -> Result<u8, Error> {
 - [ ] **Step 4: Run the tests**
 
 Run: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-Expected: PASS, 42 passed.
+Expected: PASS, 55 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -5480,7 +5549,7 @@ async fn save_prompt(
 - [ ] **Step 4: Run the tests**
 
 Run: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-Expected: PASS, 51 passed.
+Expected: PASS, 64 passed.
 
 - [ ] **Step 5: Smoke-test a served agent**
 
@@ -5641,10 +5710,10 @@ Save as `step.patch` outside the repository, then run `git apply step.patch`:
 
 ````diff
 diff --git a/scripts/verify-handoff.sh b/scripts/verify-handoff.sh
-index 03af46a..d8f63ce 100755
+index 682e0bb..c0f8e0e 100755
 --- a/scripts/verify-handoff.sh
 +++ b/scripts/verify-handoff.sh
-@@ -43,6 +43,8 @@ REQUIRED_FILES=(
+@@ -51,6 +51,8 @@ REQUIRED_FILES=(
    "SECURITY.md"
    "LICENSE"
    "Cargo.toml"
@@ -5653,7 +5722,7 @@ index 03af46a..d8f63ce 100755
    "Cargo.lock"
    "Taskfile.yml"
    "mise.toml"
-@@ -67,6 +69,7 @@ REQUIRED_FILES=(
+@@ -75,6 +77,7 @@ REQUIRED_FILES=(
    ".github/dependabot.yml"
    ".github/ruleset.json"
    "scripts/apply-gh-rulesets.sh"
@@ -5853,7 +5922,7 @@ Save as `step.patch` outside the repository, then run `git apply step.patch`:
 
 ````diff
 diff --git a/Taskfile.yml b/Taskfile.yml
-index 18996ba..b9e2979 100644
+index 556dae4..6b7a249 100644
 --- a/Taskfile.yml
 +++ b/Taskfile.yml
 @@ -29,9 +29,10 @@ tasks:
@@ -5966,6 +6035,9 @@ jobs:
         with:
           fetch-depth: 0
       - uses: jdx/mise-action@v5
+        with:
+          # A poisoned cache must not reach a published release.
+          cache: false
       - run: task verify-handoff
       - run: task ci
       - name: Collect the binaries, and write the SBOM and checksums

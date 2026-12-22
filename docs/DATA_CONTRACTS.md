@@ -32,7 +32,7 @@ data: {"error":"limit reached: max_model_calls (20)"}
 
 ## 2. Team files
 
-Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables. A name or URL that is set must not be empty. A parse error gives the file, line and column, but never a value.
+Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables. A name or URL that is set must not be empty. A parse error gives the file, line and column. It names an unknown key only if that looks like one of ours (lowercase letters and `_`), and never shows a value.
 
 ### `models.yaml`
 
