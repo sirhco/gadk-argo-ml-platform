@@ -1,0 +1,199 @@
+//! A team folder in a temporary directory, and a server for it.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gadk_platform::env::MapEnv;
+use gadk_prompts::{FileStore, Label, NewVersion, PromptStore as _};
+use gadk_server::authn::{Authenticator, AuthnError, Caller, custom};
+use runtime::agent::{AgentBundle, LoadOptions, Team};
+use runtime::serve::{ServeConfig, serve};
+use runtime::tools::EndpointKind;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+pub const AGENT: &str =
+    "name: bot\ndescription: A test agent.\nmodel: main\ninstruction: Be brief.\n";
+
+/// A `models.yaml` whose `main` model has these replies.
+pub fn main_model(replies: &str) -> String {
+    format!(
+        "models:\n  main: {{provider: fake, model: f, price: {{input: 1, output: 1}}, replies: [{replies}]}}\n"
+    )
+}
+
+pub struct TeamDir {
+    pub dir: tempfile::TempDir,
+}
+
+impl TeamDir {
+    pub fn new(models: &str) -> Self {
+        let t = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        t.write("models.yaml", models);
+        t.write("tools.yaml", "tools: {}\n");
+        t.write("agents/bot/agent.yaml", AGENT);
+        t
+    }
+
+    pub fn write(&self, path: &str, text: &str) -> &Self {
+        let path = self.dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        self
+    }
+
+    pub fn agent_dir(&self) -> PathBuf {
+        self.dir.path().join("agents/bot")
+    }
+
+    pub fn team(&self) -> Team {
+        let p = self.dir.path();
+        let env = Arc::new(MapEnv::default());
+        Team::load(&p.join("models.yaml"), &p.join("tools.yaml"), env).unwrap()
+    }
+
+    pub async fn prompt(&self, name: &str, text: &str, production: bool) -> u32 {
+        save_prompt(&self.agent_dir().join("prompts"), name, text, production).await
+    }
+
+    pub async fn start(&self) -> TestServer {
+        self.start_with(ServeConfig::local(), Duration::ZERO).await
+    }
+
+    pub async fn start_with(&self, cfg: ServeConfig, prompt_refresh: Duration) -> TestServer {
+        let team = self.team();
+        let options = LoadOptions {
+            prompt_refresh,
+            ..LoadOptions::new(EndpointKind::Test)
+        };
+        let bundle = AgentBundle::load(&self.agent_dir(), &team, &options)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            serve(listener, &bundle, cfg, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
+        let server = TestServer {
+            addr,
+            team,
+            stop: Some(stop),
+            task,
+            http: reqwest::Client::new(),
+        };
+        while server
+            .http
+            .get(server.url("/healthz"))
+            .send()
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server
+    }
+}
+
+pub async fn save_prompt(dir: &Path, name: &str, text: &str, production: bool) -> u32 {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = FileStore::new(dir);
+    let new = NewVersion {
+        name: name.into(),
+        template: text.into(),
+        config: None,
+        author: String::new(),
+        message: String::new(),
+    };
+    let version = store.create_version(new).await.unwrap().version;
+    if production {
+        store
+            .set_label(name, &Label::production(), version, None)
+            .await
+            .unwrap();
+    }
+    version
+}
+
+pub struct TestServer {
+    pub addr: SocketAddr,
+    pub team: Team,
+    pub stop: Option<oneshot::Sender<()>>,
+    pub task: tokio::task::JoinHandle<()>,
+    pub http: reqwest::Client,
+}
+
+impl TestServer {
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    pub async fn session(&self, id: &str) {
+        let r = self
+            .http
+            .post(self.url(&format!("/apps/bot/users/u/sessions/{id}")))
+            .bearer_auth("good")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    }
+
+    pub async fn run(&self, path: &str, session: &str) -> reqwest::Response {
+        self.http
+            .post(self.url(path))
+            .bearer_auth("good")
+            .json(&run_body(session))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// The status and body of a run in a new session.
+    pub async fn run_text(&self, path: &str, session: &str) -> (u16, String) {
+        self.session(session).await;
+        let r = self.run(path, session).await;
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    pub fn calls(&self, model: &str) -> usize {
+        self.team.models.fake(model).unwrap().calls()
+    }
+}
+
+pub fn run_body(session: &str) -> Value {
+    json!({
+        "appName": "bot", "userId": "u", "sessionId": session, "streaming": true,
+        "newMessage": {"role": "user", "parts": [{"text": "hello"}]}
+    })
+}
+
+/// Accepts the bearer token `good` as user `u`.
+pub fn token_auth() -> Arc<dyn Authenticator> {
+    custom(|parts| {
+        let ok = parts
+            .headers
+            .get("authorization")
+            .is_some_and(|v| v == "Bearer good");
+        async move {
+            if ok {
+                Ok(Some(Caller {
+                    user_id: "u".into(),
+                    claims: None,
+                }))
+            } else {
+                Err(AuthnError::Unauthenticated(None))
+            }
+        }
+    })
+}

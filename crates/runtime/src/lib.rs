@@ -4,7 +4,12 @@ pub mod agent;
 pub mod config;
 pub mod cost;
 pub mod error;
+pub mod limits;
+pub mod metrics;
 pub mod models;
+pub mod serve;
+pub mod sessions;
+pub mod telemetry;
 pub mod tools;
 mod yaml_error;
 

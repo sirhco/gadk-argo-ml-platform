@@ -24,14 +24,27 @@ gadk-openai.workspace = true
 gadk-openapi.workspace = true
 gadk-platform.workspace = true
 gadk-prompts.workspace = true
+gadk-server.workspace = true
+gadk-session.workspace = true
+gadk-session-database.workspace = true
+gadk-telemetry.workspace = true
 async-trait.workspace = true
+axum.workspace = true
 futures.workspace = true
+jiff.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
 parking_lot.workspace = true
+percent-encoding.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+reqwest = { workspace = true, features = ["json", "stream"] }
 tempfile.workspace = true
