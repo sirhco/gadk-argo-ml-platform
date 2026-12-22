@@ -11,12 +11,14 @@ What other systems and people rely on: the HTTP API, the files a team writes, an
 - **One run at a time in a session.** Wait for the answer before the next message. When two runs of a session overlap and sessions are in Postgres, one ends with 500 or an error frame that says `stale session error`, after its model calls have been made and paid for. In memory both succeed, so local mode does not show the mistake.
 - **Credentials:** `Authorization: Bearer <Google ID token>` for the `audience` in `platform.yaml`, from a service account it allows. In local mode there are none.
 - **Who may act for whom:** `userId` must be the `sub` of the caller's token, unless `act_as_users` is true. For a service account that is its numeric unique ID, not the email listed in `platform.yaml`.
+- **Shared state:** state keys that start with `app:` belong to all users of the agent. Unless `act_as_users` is true, a request that brings one gets 403, and nothing is stored or run: in the `state` or the events of a new session, or in the `stateDelta` of `/run` or `/run_sse`. With `act_as_users: true`, every allowed service account may write them, and so change what the agent tells every user. The caller is then responsible for what its own users send. Session keys and `user:` keys work either way.
+- **History:** a new session may bring `events`. The model reads them, but they decide nothing about what runs. The next run starts at the root agent, and confirmations, delegations and pauses that were open in the history are lost; ask again.
 
 | Status | Meaning |
 |---|---|
 | 400 | The body or the WebSocket handshake is not valid |
 | 401 | No valid token; the body was not read |
-| 403 | The token is valid but its service account is not allowed, the caller may not act as this user, or the browser origin is not allowed |
+| 403 | The token is valid but its service account is not allowed, the caller may not act as this user or write `app:` state, or the browser origin is not allowed |
 | 404 | No such session, or live sessions are off |
 | 500 | The run or the session database failed; the body names a limit or the database's error, see below |
 | 503 | Every run slot is in use; retry after the seconds in `Retry-After`. Without that header: on `/run_live`, every live session is in use; on `/run` and `/run_sse`, the server shut down during the run, which may have done part of its work. |
@@ -29,7 +31,7 @@ event: error
 data: {"error":"limit reached: max_model_calls (20)"}
 ```
 
-The error text of a run, in a 500 or in that frame, names a limit, a model that reported no token counts, or an error of the session database. Every other failure, such as that of a model or of a tool's server, says only `the run failed; its trace says why`, because the error can quote what the other side answered. The events of a run are different: they hold the results of its tool calls, errors included, as the tool gave them. `/run_live` closes with gadk's own error text.
+The error text of a run, in a 500 or in that frame, names a limit, a model that reported no token counts, or an error of the session database. Every other failure, such as that of a model or of a tool's server, says only `the run failed; its trace says why`, because the error can quote what the other side answered. The events of a run are different: they hold the results of its tool calls, errors included, as the tool gave them, without the platform's token. A live session that fails closes with the reason `live run failed`.
 
 A stream that stops without a last frame, or whose connection closes early, was cut off. A run ends at its limits whether or not the client reads, and a client that is too slow may then miss events but not that last frame, if it goes on reading.
 
@@ -71,14 +73,14 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | `type` | `mcp` or `openapi` |
 | `endpoints` | `{ live, test }`, as http or https URLs with a host. Experiments need `test`. |
 | `spec` | `openapi` only: the OpenAPI document, relative to `tools.yaml` |
-| `auth` | Optional: `{ bearer_env }`. The `test` endpoint gets the same token as the live one, so the token must be acceptable there. |
+| `auth` | Optional: `{ bearer_env }`. The `test` endpoint gets the same token as the live one, so the token must be acceptable there. When an answer repeats the token, `<redacted>` takes its place before the model, a client, the session, a trace or a report gets it. A token of fewer than 8 bytes could be an ordinary word and is only recognized after `Bearer`, so use a longer one. |
 
 ### `platform.yaml`
 
 | Key | Meaning |
 |---|---|
 | `listen` | Default `0.0.0.0:8080` |
-| `auth` | Required: `type: google_oidc`, `audience`, `allowed_service_accounts`, and `act_as_users` (default false) |
+| `auth` | Required: `type: google_oidc`, `audience`, `allowed_service_accounts`, and `act_as_users` (default false): whether callers may name any `userId` and write `app:` state, see [HTTP API](#1-http-api) |
 | `sessions` | Required: `{ url_env }`, naming the variable with the `postgres://` URL |
 | `drain_delay_seconds` | Default 5, at most 86400. New requests are still served during this time. |
 | `drain_timeout_seconds` | Default 300, at most 86400. Active runs and live sessions are ended after it. |
@@ -189,7 +191,7 @@ Only a server records these. Experiments run agents with the same names, and mus
 
 Logs are JSON lines, at level INFO and above. They go to stdout when serving, and to stderr in an experiment, whose results are on stdout. Each has `timestamp`, `level`, `target`, `message`, `agent`, `git_sha` and `build_id`; lines about a run also have `trace_id`. The last two come from the environment variables `GIT_SHA` and `BUILD_ID`, which the image sets.
 
-Message content, tool arguments and credentials are not logged. The error text of a failed model or tool call can quote them, so it is only in the trace. So can the lines of other libraries, and an MCP server's error can repeat the bearer token. For that reason only these lines have their text:
+Message content, tool arguments and credentials are not logged. The error text of a failed model or tool call can quote them, so it is only in the trace. So can the lines of other libraries, which can also hold what a server answered or the ID of an MCP session. For that reason only these lines have their text:
 
 - those of the platform, of the prompt registry, of the token check and of the signal handling: whole;
 - those of gadk about a failed model call, tool call or agent: the message and `model`, without the error.

@@ -4,5 +4,6 @@ auth:
   type: google_oidc
   audience: https://agents.example
   allowed_service_accounts: [gateway@my-project.iam.gserviceaccount.com]
+  # The gateway names its users. It must check them, and must not pass on `app:` state from them.
   act_as_users: true
 sessions: { url_env: SESSION_DATABASE_URL }

@@ -2,7 +2,7 @@
 
 For whoever is on call for an agent. Each alert in `ops/alerts.yaml` links to a section here.
 
-Set `SERVICE_URL` first. Queries are PromQL; logs are JSON lines with `trace_id`, `agent`, `git_sha` and `build_id`. Message content is not logged, and should not be copied into tickets. A line that says `text left out; written by <module>, line <n>` comes from a library whose text could hold content or a token. Its level and place are all there is; look for the cause in the trace with the same `trace_id`.
+Set `SERVICE_URL` first. Queries are PromQL; logs are JSON lines with `trace_id`, `agent`, `git_sha` and `build_id`. Message content is not logged, and should not be copied into tickets. A line that says `text left out; written by <module>, line <n>` comes from a library whose text could hold content. Its level and place are all there is; look for the cause in the trace with the same `trace_id`.
 
 ```bash
 curl -fsS "$SERVICE_URL/healthz"                       # the process answers

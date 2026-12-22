@@ -148,7 +148,7 @@ paths:
         - { name: user_id, in: query, required: true, schema: { type: string } }
         - { name: session_id, in: query, required: true, schema: { type: string } }
       responses:
-        "101": { description: Connected. }
+        "101": { description: Connected. A session that fails closes with the reason `live run failed`. }
         "400": { description: Not a valid WebSocket handshake. }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -172,7 +172,13 @@ components:
           schema:
             type: object
             properties:
-              state: { type: object, description: The first session state. }
+              state:
+                type: object
+                description: The first session state. Keys that start with `app:` are shared by all users and need `act_as_users`.
+              events:
+                type: array
+                description: Earlier history, for the model to read. It decides nothing about what runs. `app:` keys in it need `act_as_users`.
+                items: { $ref: "#/components/schemas/Event" }
     Run:
       required: true
       content:
@@ -188,8 +194,8 @@ components:
     Unauthorized: { description: No valid credentials. The body was not read. }
     Forbidden:
       description: >-
-        The service account is not allowed, it may not act as this user, or the browser origin is
-        not allowed.
+        The service account is not allowed, it may not act as this user, the request brings `app:`
+        state without `act_as_users`, or the browser origin is not allowed.
     NotFound: { description: No such session. }
     StoreFailed: { description: The session database failed. The body says why. }
     Busy:
@@ -209,7 +215,7 @@ components:
         sessionId: { type: string, description: An existing session. }
         newMessage: { $ref: "#/components/schemas/Content" }
         streaming: { type: boolean, default: false, description: Also send partial text. }
-        stateDelta: { type: object, description: Changes to the session state. }
+        stateDelta: { type: object, description: "Changes to the session state. Keys that start with `app:` need `act_as_users`." }
         functionCallEventId: { type: string, description: Accepted and ignored. }
     Content:
       type: object
