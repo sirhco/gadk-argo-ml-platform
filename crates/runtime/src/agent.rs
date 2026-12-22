@@ -70,6 +70,9 @@ pub struct LoadOptions {
     pub root_model: Option<String>,
     /// Uses this version of this prompt instead of its `production` label.
     pub prompt: Option<(String, u32)>,
+    /// Keep every prompt at the version its label has at load. Otherwise a label's rollout gives
+    /// some sessions another version.
+    pub pin_prompts: bool,
     pub meter: Option<Arc<CostMeter>>,
     /// How often to reread prompts; zero reads them once.
     pub prompt_refresh: Duration,
@@ -83,6 +86,7 @@ impl LoadOptions {
             stand_ins: false,
             root_model: None,
             prompt: None,
+            pin_prompts: false,
             meter: None,
             prompt_refresh: Duration::ZERO,
         }
@@ -166,6 +170,7 @@ impl AgentBundle {
             .instruction_resolver(Arc::new(PromptResolver {
                 prompts: prompts.clone(),
                 pinned: options.prompt.clone(),
+                pin_all: options.pin_prompts,
                 used: used_prompts.clone(),
             }))
             .allowed_tools(ALLOWED_TOOLS)
@@ -220,18 +225,23 @@ pub(crate) fn config_problem(path: &Path, e: &ConfigError) -> Problem {
 struct PromptResolver {
     prompts: PromptRegistry,
     pinned: Option<(String, u32)>,
+    pin_all: bool,
     used: UsedPrompts,
 }
 
 impl InstructionResolver for PromptResolver {
     fn resolve(&self, prompt: &str) -> Result<InstructionProvider, ConfigError> {
-        let sel = match &self.pinned {
+        let mut sel = match &self.pinned {
             Some((name, version)) if name == prompt => Selector::Version(*version),
             _ => Selector::Label(Label::production()),
         };
-        self.prompts
+        let resolved = self
+            .prompts
             .get(prompt, &sel)
             .map_err(|e| ConfigError::msg(format!("instruction_prompt: {e}")))?;
+        if self.pin_all {
+            sel = Selector::Version(resolved.version);
+        }
         self.used.lock().push((prompt.to_owned(), sel.clone()));
         Ok(self.prompts.instruction(prompt, sel).into_provider())
     }

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use common::{TeamDir, main_model};
 use gadk_eval_monitor::ReportStore;
 use runtime::Error;
+use runtime::agent::Team;
 use runtime::experiment::{ExperimentPlan, Outcome};
 
 const SET: &str = "name: s\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n";
@@ -30,13 +31,22 @@ async fn plan(t: &TeamDir) -> Result<ExperimentPlan, Error> {
 
 /// Runs the experiment and returns the result and the calls `main` got.
 async fn run(t: &TeamDir) -> (Outcome, usize) {
+    let (outcome, team) = run_team(t).await;
+    (outcome, calls(&team, "main"))
+}
+
+fn calls(team: &Team, model: &str) -> usize {
+    team.models.fake(model).unwrap().calls()
+}
+
+async fn run_team(t: &TeamDir) -> (Outcome, Team) {
     let team = t.team();
     let path = t.agent_dir().join("experiments/x.yaml");
     let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
         .await
         .unwrap();
     let outcome = plan.run(&team, &t.dir.path().join("out")).await.unwrap();
-    (outcome, team.models.fake("main").unwrap().calls())
+    (outcome, team)
 }
 
 fn run_error(o: &Outcome, variant: usize) -> String {
@@ -320,5 +330,274 @@ async fn an_agent_file_outside_the_folder_is_refused_unread() {
         let e = e.to_string();
         assert!(e.contains("variants[1] (b)"), "{variant}: {e}");
         assert!(e.contains("must not contain '..'"), "{variant}: {e}");
+    }
+}
+
+/// Adds a rollout to a prompt's file, which `lab` cannot write yet.
+fn roll_out(t: &TeamDir, prompt: &str, version: u32) {
+    let path = t.agent_dir().join(format!("prompts/{prompt}.yaml"));
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(&format!(
+        "rollouts:\n  production: {{version: {version}, percent: 50}}\n"
+    ));
+    std::fs::write(&path, text).unwrap();
+}
+
+#[tokio::test]
+async fn a_rollout_does_not_mix_prompt_versions() {
+    let t = team(
+        &main_model("{echo_instruction: true}"),
+        "runs: 20\nmax_cost_usd: 1\njudge: main\nvariants:\n  - {name: base}\n  \
+         - {name: new, prompt: {name: greet, version: 2}}\n",
+    );
+    t.write(
+        "agents/bot/agent.yaml",
+        "agent_class: SequentialAgent\nname: bot\nsub_agents: [{config_path: a.yaml}, {config_path: b.yaml}]\n",
+    );
+    for (agent, prompt) in [("a", "greet"), ("b", "part")] {
+        t.write(
+            &format!("agents/bot/{agent}.yaml"),
+            &format!("name: {agent}\nmodel: main\ninstruction_prompt: {prompt}\n"),
+        );
+        t.prompt(prompt, &format!("{prompt}-one."), true).await;
+        t.prompt(prompt, &format!("{prompt}-two."), false).await;
+        roll_out(&t, prompt, 2);
+    }
+    let (o, _) = run(&t).await;
+    for (i, greet, version) in [(0, "greet-one.", 1), (1, "greet-two.", 2)] {
+        for r in &o.report.report.variants[i].runs {
+            let reply = &r.transcript.turns[0].reply;
+            assert!(
+                reply.contains(greet) && reply.contains("part-one."),
+                "{reply}"
+            );
+        }
+        let prompts = &o.record.variants[i].prompts;
+        assert_eq!((prompts["greet"], prompts["part"]), (version, 1));
+    }
+}
+
+#[tokio::test]
+async fn a_fallback_does_not_start_after_the_cap() {
+    // Three calls spend the cap while the first one is failing.
+    let t = team(
+        "models:\n  main: {provider: fake, model: f, price: {input: 1, output: 1}, fallback: spare, \
+         replies: [{delay_ms: 200, error: {code: 503, message: x}}, {text: hi, delay_ms: 20}]}\n  \
+         spare: {provider: fake, model: g, price: {input: 1, output: 1}}\n",
+        "runs: 20\nmax_cost_usd: 0.000045\nvariants: [{name: a}, {name: b}]\n",
+    );
+    let (o, team) = run_team(&t).await;
+    assert_eq!((calls(&team, "main"), calls(&team, "spare")), (4, 0));
+    assert!((o.record.total_cost_usd - 45e-6).abs() < 1e-12);
+    assert_eq!(o.record.estimated_calls, 0);
+    let error = run_error(&o, 0);
+    assert!(error.contains("cost cap reached: max_cost_usd"), "{error}");
+}
+
+#[tokio::test]
+async fn each_call_of_a_chain_is_paid_once_at_its_own_price() {
+    let t = team(
+        "models:\n  main: {provider: fake, model: f, price: {input: 1, output: 1}, fallback: spare, \
+         replies: [{error: {code: 503, message: x}}]}\n  \
+         spare: {provider: fake, model: g, price: {input: 2, output: 2}}\n",
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    let (o, team) = run_team(&t).await;
+    assert_eq!((calls(&team, "main"), calls(&team, "spare")), (2, 2));
+    // Two calls of 15 tokens; the refused ones are free.
+    assert!((o.record.total_cost_usd - 60e-6).abs() < 1e-12);
+    assert_eq!(o.record.estimated_calls, 0);
+}
+
+#[tokio::test]
+async fn calls_of_unknown_cost_reach_the_cap() {
+    let judged = "name: s\ncases: [{id: c, turns: [hi], expect: [{llm_judge: ok}]}]\n";
+    let simulated = "name: s\ncases: [{id: c, simulate: {starting_prompt: hi, conversation_plan: p, max_turns: 2}, expect: [{regex: '.'}]}]\n";
+    let bad = |reply: &str| {
+        format!(
+            "models:\n  main: {{provider: fake, model: f, price: {{input: 0.001, output: 0.001}}}}\n  \
+             bad: {{provider: fake, model: g, price: {{input: 1, output: 1}}, replies: [{reply}]}}\n"
+        )
+    };
+    for reply in ["{text: hi, no_tokens: true}", "{hang: true}"] {
+        for (role, set) in [
+            ("variants", SET),
+            ("judge", judged),
+            ("simulator", simulated),
+        ] {
+            let experiment = match role {
+                "variants" => "variants: [{name: a, model: bad}, {name: b, model: bad}]\n",
+                "judge" => "judge: bad\nvariants: [{name: a}, {name: b}]\n",
+                _ => "simulator: bad\nvariants: [{name: a}, {name: b}]\n",
+            };
+            // Less than the 4096 output tokens of one call.
+            let t = team(
+                &bad(reply),
+                &format!("runs: 20\nmax_cost_usd: 0.004\n{experiment}"),
+            );
+            t.write("agents/bot/evals/s.yaml", set);
+            t.write(
+                "agents/bot/deploy.yaml",
+                "limits: {run_timeout_seconds: 1}\n",
+            );
+            let (o, team) = run_team(&t).await;
+            let n = calls(&team, "bad");
+            assert!((1..=4).contains(&n), "{role} {reply}: {n} calls");
+            assert_eq!(o.record.estimated_calls, n as u64, "{role} {reply}");
+            assert!(o.record.cost_cap_reached, "{role} {reply}");
+            assert!(
+                o.record.total_cost_usd > 0.004_096,
+                "{role} {reply}: {}",
+                o.record.total_cost_usd
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_hash_covers_every_input_and_no_output() {
+    let shared = |set: &str, comment: &str| {
+        let t = TeamDir::new(&main_model(""));
+        t.write("shared/s.yaml", set);
+        t.write("specs/orders.yaml", SPEC);
+        t.write(
+            "tools.yaml",
+            "tools:\n  orders: {type: openapi, spec: ./specs/orders.yaml, endpoints: {live: 'http://localhost', test: 'http://localhost'}}\n",
+        );
+        t.write(
+            "shared/x.yaml",
+            &format!(
+                "{comment}set: s.yaml\nmax_cost_usd: 1\nvariants: [{{name: a}}, {{name: b}}]\n"
+            ),
+        );
+        t
+    };
+    async fn hash(t: &TeamDir) -> String {
+        let team = t.team();
+        let path = t.dir.path().join("shared/x.yaml");
+        let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
+            .await
+            .unwrap();
+        // The output is in the agent folder.
+        let out = t.agent_dir().join("out");
+        plan.run(&team, &out).await.unwrap().record.inputs_sha256
+    }
+    let t = shared(SET, "");
+    let first = hash(&t).await;
+    assert_eq!(hash(&t).await, first, "reports are not inputs");
+    assert_eq!(hash(&shared(SET, "")).await, first, "another location");
+    assert_ne!(hash(&shared(&SET.replace("hi", "ho"), "")).await, first);
+    assert_ne!(hash(&shared(SET, "# x\n")).await, first);
+    t.write("specs/orders.yaml", &SPEC.replace("Finds", "Gets"));
+    assert_ne!(hash(&t).await, first);
+}
+
+#[tokio::test]
+async fn an_output_that_cannot_be_written_is_refused_before_any_call() {
+    let t = team(
+        &main_model(""),
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    t.write("file", "");
+    t.write("half/runs", "");
+    let root = t.dir.path().to_str().unwrap().to_owned();
+    for (out, want) in [
+        (format!("{root}/file"), "file"),
+        (format!("{root}/half"), "runs"),
+        ("gs://bucket/reports".to_owned(), "must be a folder"),
+        (format!("file://{root}/x"), "must be a folder"),
+    ] {
+        let team = t.team();
+        let path = t.agent_dir().join("experiments/x.yaml");
+        let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
+            .await
+            .unwrap();
+        let e = plan.run(&team, out.as_ref()).await.err().unwrap();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        assert!(e.to_string().contains(want), "{out}: {e}");
+        assert_eq!(calls(&team, "main"), 0);
+    }
+}
+
+#[tokio::test]
+async fn the_record_describes_what_ran() {
+    let t = team(
+        "models:\n  main: {provider: fake, model: f, price: {input: 1, output: 1}}\n  \
+         other: {provider: fake, model: g, price: {input: 1, output: 1}, fallback: spare}\n  \
+         spare: {provider: fake, model: h, price: {input: 1, output: 1}}\n",
+        "max_cost_usd: 1\njudge: main\nsimulator: other\nvariants: [{name: a}, {name: b}]\n",
+    );
+    let agent = |prompt: &str| {
+        t.write(
+            "agents/bot/agent.yaml",
+            &format!("name: bot\nmodel: main\ninstruction_prompt: {prompt}\n"),
+        );
+    };
+    agent("one");
+    t.prompt("one", "One.", true).await;
+    t.prompt("two", "Two.", true).await;
+    let team = t.team();
+    let path = t.agent_dir().join("experiments/x.yaml");
+    let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
+        .await
+        .unwrap();
+    agent("two");
+    let out = t.dir.path().join("out");
+    let o = plan.run(&team, &out).await.unwrap();
+    assert_eq!(
+        o.record.variants[0].prompts.keys().collect::<Vec<_>>(),
+        ["two"]
+    );
+    let text = std::fs::read_to_string(out.join("runs").join(&o.record.report)).unwrap();
+    let r: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let model = |m: &str| serde_json::json!({"provider": "fake", "model": m});
+    assert_eq!(r["judge"], serde_json::json!({"main": model("f")}));
+    assert_eq!(
+        r["simulator"],
+        serde_json::json!({"other": model("g"), "spare": model("h")})
+    );
+    assert_eq!(r["estimated_calls"], 0);
+}
+
+#[tokio::test]
+async fn a_broken_checkout_is_a_warning() {
+    let t = team(
+        &main_model(""),
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    assert_eq!(run(&t).await.0.warnings, Vec::<String>::new());
+    t.write(".git", "nonsense\n");
+    let (o, _) = run(&t).await;
+    assert_eq!((&o.record.git_commit, o.record.git_dirty), (&None, None));
+    assert_eq!(o.warnings.len(), 1, "{:?}", o.warnings);
+    assert!(
+        o.warnings[0].contains("invalid gitfile"),
+        "{:?}",
+        o.warnings
+    );
+}
+
+#[tokio::test]
+async fn a_missing_judge_or_simulator_key_is_found_before_any_call() {
+    for role in ["judge", "simulator"] {
+        let t = team(
+            "models:\n  main: {provider: fake, model: f, price: {input: 1, output: 1}}\n  \
+             paid: {provider: openai, model: m, price: {input: 1, output: 1}}\n",
+            &format!("max_cost_usd: 1\n{role}: paid\nvariants: [{{name: a}}, {{name: b}}]\n"),
+        );
+        let team = t.team();
+        let path = t.agent_dir().join("experiments/x.yaml");
+        let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
+            .await
+            .unwrap();
+        let out = t.dir.path().join("out");
+        let e = plan.run(&team, &out).await.err().unwrap();
+        assert_eq!(e.exit_code(), 1);
+        let want = format!(
+            "{}: {role}: model \"paid\": environment variable OPENAI_API_KEY is not set",
+            path.display()
+        );
+        assert_eq!(e.to_string(), want);
+        assert_eq!(calls(&team, "main"), 0);
     }
 }

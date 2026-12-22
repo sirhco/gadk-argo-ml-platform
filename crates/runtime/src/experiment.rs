@@ -1,6 +1,7 @@
 //! Compares variants of an agent on an eval set.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::agent::{AgentBundle, LoadOptions, RootHeader, Team, agent_file};
-use crate::config::{DeployFile, ExperimentFile, Limits, VariantEntry, dir_of};
+use crate::config::{DeployFile, ExperimentFile, Limits, ToolsFile, VariantEntry, dir_of};
 use crate::cost::CostMeter;
 use crate::error::{Error, Problem, Problems};
 use crate::limits;
@@ -26,8 +27,8 @@ use crate::tools::EndpointKind;
 
 /// A checked experiment, ready to run.
 pub struct ExperimentPlan {
+    path: PathBuf,
     name: String,
-    agent: String,
     agent_dir: PathBuf,
     file: ExperimentFile,
     set: EvalSet,
@@ -35,8 +36,13 @@ pub struct ExperimentPlan {
     simulator: String,
     limits: Limits,
     prices: BTreeMap<String, ModelPrice>,
-    variants: Vec<(LoadOptions, VariantRecord)>,
+    variants: Vec<LoadOptions>,
+    /// The files read by now, for the hash.
+    inputs: Inputs,
 }
+
+/// File contents by a name that does not depend on where the checkout is.
+type Inputs = BTreeMap<OsString, Vec<u8>>;
 
 /// Written beside each stored report, so a result can be traced to its inputs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,13 +50,19 @@ pub struct RunRecord {
     pub report: String,
     pub experiment: String,
     pub agent: String,
-    /// SHA-256 of the agent folder, `models.yaml`, `tools.yaml` and the OpenAPI specs.
+    /// SHA-256 of the agent folder, the experiment, its eval set, `models.yaml`, `tools.yaml` and
+    /// the OpenAPI specs.
     pub inputs_sha256: String,
     pub git_commit: Option<String>,
     pub git_dirty: Option<bool>,
     pub runner_version: String,
     pub total_cost_usd: f64,
+    /// How many calls ended without a known cost. The total has the most each can have cost.
+    pub estimated_calls: u64,
     pub cost_cap_reached: bool,
+    /// By `models.yaml` name, fallbacks included, like `simulator` and each variant's `models`.
+    pub judge: BTreeMap<String, ModelRecord>,
+    pub simulator: BTreeMap<String, ModelRecord>,
     pub variants: Vec<VariantRecord>,
 }
 
@@ -72,11 +84,21 @@ pub struct ModelRecord {
 pub struct Outcome {
     pub report: ExperimentReport,
     pub record: RunRecord,
+    /// What the record lacks and why, for people.
+    pub warnings: Vec<String>,
 }
 
 impl ExperimentPlan {
     /// Loads and checks the experiment at `path`, contacting nothing.
     pub async fn load(agent_dir: &Path, team: &Team, path: &Path) -> Result<Self, Error> {
+        let mut inputs = Inputs::new();
+        for (name, path) in [
+            ("experiment", path),
+            ("models.yaml", &team.models_path),
+            ("tools.yaml", &team.tools_path),
+        ] {
+            inputs.insert(name.into(), read_input(path)?);
+        }
         let file = ExperimentFile::load(path)?;
         let name = path
             .file_stem()
@@ -91,10 +113,11 @@ impl ExperimentPlan {
         let set = EvalSet::load(&set_path)
             .map_err(|e| Problem::new(path, format!("set: {}: {e}", file.set.display())))?;
 
+        inputs.insert("set".into(), read_input(&set_path)?);
+
         let mut problems = Problems::default();
         let mut variants = Vec::new();
         let mut used = BTreeSet::new();
-        let mut agent = String::new();
         for (i, entry) in file.variants.iter().enumerate() {
             let at = |e: &dyn std::fmt::Display| format!("variants[{i}] ({}): {e}", entry.name);
             let options = match variant_options(agent_dir, entry) {
@@ -106,17 +129,8 @@ impl ExperimentPlan {
             };
             match AgentBundle::load(agent_dir, team, &options).await {
                 Ok(b) => {
-                    used.extend(b.models.iter().cloned());
-                    if i == 0 {
-                        agent = b.agent.name().to_owned();
-                    }
-                    let record = VariantRecord {
-                        name: entry.name.clone(),
-                        agent_file: options.file.clone(),
-                        models: model_records(team, &b.models),
-                        prompts: b.prompts,
-                    };
-                    variants.push((options, record));
+                    used.extend(b.models);
+                    variants.push(options);
                 }
                 Err(Error::Invalid(p)) => {
                     for problem in p.0 {
@@ -132,7 +146,7 @@ impl ExperimentPlan {
         let judge = match &file.judge {
             Some(j) => j.clone(),
             None => {
-                let root = RootHeader::load(&agent_file(agent_dir, &variants[0].0.file)?)?;
+                let root = RootHeader::load(&agent_file(agent_dir, &variants[0].file)?)?;
                 first.model.clone().or(root.model).ok_or_else(|| {
                     Problem::new(
                         path,
@@ -170,8 +184,8 @@ impl ExperimentPlan {
         }
         problems.into_result()?;
         Ok(Self {
+            path: path.to_path_buf(),
             name,
-            agent,
             agent_dir: agent_dir.to_path_buf(),
             limits: DeployFile::load(agent_dir)?.limits,
             file,
@@ -180,6 +194,7 @@ impl ExperimentPlan {
             simulator,
             prices,
             variants,
+            inputs,
         })
     }
 
@@ -194,21 +209,27 @@ impl ExperimentPlan {
 
     /// Runs every variant and stores the report and its run record in `out`.
     pub async fn run(&self, team: &Team, out: &Path) -> Result<Outcome, Error> {
-        std::fs::create_dir_all(out).map_err(|e| Error::runtime(Problem::new(out, e)))?;
-        let store = ReportStore::open(&out.to_string_lossy()).map_err(Error::runtime)?;
+        let (store, written) = open_output(out)?;
         let meter = Arc::new(CostMeter::new(self.file.max_cost_usd, self.prices.clone()));
-        let (commit, dirty) = git_state(&self.agent_dir);
-        let inputs_sha256 = hash_inputs(&self.agent_dir, team)?;
+        let (git_commit, git_dirty, warnings) = git_state("git", &self.agent_dir);
+        let inputs_sha256 = self.hash_inputs(team, &written)?;
 
         let mut agents: BTreeMap<&str, Arc<dyn Agent>> = BTreeMap::new();
         let mut variants = Vec::new();
-        for ((options, _), entry) in self.variants.iter().zip(&self.file.variants) {
+        let mut records = Vec::new();
+        for (options, entry) in self.variants.iter().zip(&self.file.variants) {
             let options = LoadOptions {
                 stand_ins: false,
                 meter: Some(meter.clone()),
                 ..options.clone()
             };
             let bundle = AgentBundle::load(&self.agent_dir, team, &options).await?;
+            records.push(VariantRecord {
+                name: entry.name.clone(),
+                agent_file: options.file,
+                models: model_records(team, bundle.models.iter().map(String::as_str)),
+                prompts: bundle.prompts,
+            });
             agents.insert(&entry.name, bundle.agent);
             let mut v = match &entry.prompt {
                 Some(p) => Variant::prompt(&entry.name, Selector::Version(p.version)),
@@ -225,13 +246,19 @@ impl ExperimentPlan {
             meter: Some(meter.clone()),
             stand_ins: false,
         };
-        let build = |name| team.models.build(name, &model_options);
-        let judge = build(&self.judge).await.map_err(Error::Runtime)?;
-        let simulator = build(&self.simulator).await.map_err(Error::Runtime)?;
+        let build = async |role: &str, name: &str| {
+            let model = team.models.build(name, &model_options).await;
+            model.map_err(|e| Problem::new(&self.path, format!("{role}: {e}")))
+        };
+        let judge = build("judge", &self.judge).await?;
+        let simulator = build("simulator", &self.simulator).await?;
         let turns = self.set.cases.iter().map(|c| match &c.simulation {
             Some(s) => s.max_turns,
             None => u32::try_from(c.turns.len()).unwrap_or(u32::MAX),
         });
+        let agent = agents[self.file.variants[0].name.as_str()]
+            .name()
+            .to_owned();
         let evaluator = Evaluator::new(judge)
             .user_simulator(simulator)
             .runs_per_case(self.file.runs)
@@ -241,11 +268,7 @@ impl ExperimentPlan {
                     .saturating_mul(turns.max().unwrap_or(1)),
             )
             .plugin_config(PluginConfig {
-                plugins: vec![limits::plugin(
-                    &self.limits,
-                    false,
-                    Metrics::new(&self.agent),
-                )],
+                plugins: vec![limits::plugin(&self.limits, false, Metrics::new(&agent))],
                 ..Default::default()
             });
         let report = run_experiment(&self.name, &evaluator, &self.set, &variants, |v| {
@@ -256,6 +279,7 @@ impl ExperimentPlan {
         })
         .await
         .map_err(Error::runtime)?;
+        meter.close();
 
         let stored = store
             .put_experiment(&report)
@@ -264,26 +288,84 @@ impl ExperimentPlan {
         let record = RunRecord {
             report: stored.clone(),
             experiment: self.name.clone(),
-            agent: self.agent.clone(),
+            agent,
             inputs_sha256,
-            git_commit: commit,
-            git_dirty: dirty,
+            git_commit,
+            git_dirty,
             runner_version: env!("CARGO_PKG_VERSION").to_owned(),
             total_cost_usd: meter.total_usd(),
+            estimated_calls: meter.estimated_calls(),
             cost_cap_reached: meter.reached(),
-            variants: self.variants.iter().map(|(_, r)| r.clone()).collect(),
+            judge: model_records(team, [self.judge.as_str()]),
+            simulator: model_records(team, [self.simulator.as_str()]),
+            variants: records,
         };
-        let runs = out.join("runs");
-        std::fs::create_dir_all(&runs).map_err(Error::runtime)?;
         let text = serde_json::to_string_pretty(&record).map_err(Error::runtime)?;
-        std::fs::write(runs.join(&stored), text).map_err(Error::runtime)?;
-        Ok(Outcome { report, record })
+        std::fs::write(out.join(RUNS).join(&stored), text).map_err(Error::runtime)?;
+        Ok(Outcome {
+            report,
+            record,
+            warnings,
+        })
     }
+
+    /// Hashes names, lengths and contents, so that moving bytes between files changes the result.
+    /// Skips the folders in `written`.
+    fn hash_inputs(&self, team: &Team, written: &[PathBuf]) -> Result<String, Error> {
+        let mut files = self.inputs.clone();
+        collect_files(&self.agent_dir, Path::new("agent"), written, &mut files)?;
+        let tools_dir = dir_of(&team.tools_path);
+        let tools = ToolsFile::load(&team.tools_path).map_err(Error::Invalid)?;
+        for spec in tools.tools.values().filter_map(|t| t.spec.as_ref()) {
+            let mut name = OsString::from("tools/");
+            name.push(spec);
+            files.insert(name, read_input(&tools_dir.join(spec))?);
+        }
+        let mut hash = Sha256::new();
+        for (name, content) in files {
+            for bytes in [name.as_encoded_bytes(), &content] {
+                hash.update((bytes.len() as u64).to_be_bytes());
+                hash.update(bytes);
+            }
+        }
+        Ok(hex(&hash.finalize()))
+    }
+}
+
+/// The folders in the output: gadk's reports, and the run records.
+const REPORTS: &str = "experiments";
+const RUNS: &str = "runs";
+
+/// Opens the output folder and checks that it can be written, before anything is paid for.
+/// Returns the folders that get written.
+fn open_output(out: &Path) -> Result<(ReportStore, Vec<PathBuf>), Error> {
+    let setup = |path: &Path, e: &dyn std::fmt::Display| {
+        Error::Setup(format!("output {}: {e}", path.display()))
+    };
+    // gadk would take a URL, but the run records are files.
+    let url = out
+        .to_str()
+        .filter(|s| !s.contains("://"))
+        .ok_or_else(|| setup(out, &"must be a folder with a UTF-8 path, not a URL"))?;
+    let mut written = Vec::new();
+    for name in [REPORTS, RUNS] {
+        let dir = out.join(name);
+        let probe = dir.join(format!(".write-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&probe, "test"))
+            .and_then(|()| std::fs::remove_file(&probe))
+            .and_then(|()| dir.canonicalize())
+            .map(|dir| written.push(dir))
+            .map_err(|e| setup(&dir, &e))?;
+    }
+    let store = ReportStore::open(url).map_err(|e| setup(out, &e))?;
+    Ok((store, written))
 }
 
 fn variant_options(agent_dir: &Path, v: &VariantEntry) -> Result<LoadOptions, Problem> {
     let mut options = LoadOptions::new(EndpointKind::Test);
     options.stand_ins = true;
+    options.pin_prompts = true;
     if let Some(file) = &v.agent {
         options.file.clone_from(file);
     }
@@ -304,8 +386,11 @@ fn variant_options(agent_dir: &Path, v: &VariantEntry) -> Result<LoadOptions, Pr
     Ok(options)
 }
 
-fn model_records(team: &Team, used: &BTreeSet<String>) -> BTreeMap<String, ModelRecord> {
-    used.iter()
+fn model_records<'a>(
+    team: &'a Team,
+    used: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<String, ModelRecord> {
+    used.into_iter()
         .flat_map(|m| team.models.with_fallback(m))
         .filter_map(|name| {
             let e = team.models.entry(name)?;
@@ -318,61 +403,62 @@ fn model_records(team: &Team, used: &BTreeSet<String>) -> BTreeMap<String, Model
         .collect()
 }
 
-/// The commit and whether there are uncommitted changes; `None` outside a Git checkout.
-fn git_state(dir: &Path) -> (Option<String>, Option<bool>) {
+/// The commit, whether there are uncommitted changes, and why Git could not say. Outside a
+/// checkout there is no commit and nothing to warn about.
+fn git_state(program: &str, dir: &Path) -> (Option<String>, Option<bool>, Vec<String>) {
     let git = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = Command::new(program)
+            .env("LC_ALL", "C")
             .arg("-C")
             .arg(dir)
             .args(args)
             .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        }
+        let error = String::from_utf8_lossy(&out.stderr);
+        Err(error.lines().next().unwrap_or("git failed").to_owned())
     };
-    (
-        git(&["rev-parse", "HEAD"]),
-        git(&["status", "--porcelain"]).map(|s| !s.is_empty()),
-    )
+    let commit = git(&["rev-parse", "HEAD"]);
+    let dirty = git(&["status", "--porcelain"]).map(|s| !s.is_empty());
+    let error = commit.as_ref().err().or(dirty.as_ref().err());
+    let warnings = error
+        .filter(|e| !e.contains("not a git repository (or any"))
+        .map(|e| format!("the Git state is not recorded in full: {e}"));
+    (commit.ok(), dirty.ok(), warnings.into_iter().collect())
 }
 
-/// Hashes names, lengths and contents, so that moving bytes between files changes the result.
-fn hash_inputs(agent_dir: &Path, team: &Team) -> Result<String, Error> {
-    let mut files = BTreeMap::new();
-    collect_files(agent_dir, Path::new("agent"), &mut files)?;
-    files.insert(PathBuf::from("models.yaml"), team.models_path.clone());
-    files.insert(PathBuf::from("tools.yaml"), team.tools_path.clone());
-    let tools_dir = dir_of(&team.tools_path);
-    for spec in team.tools.specs() {
-        let name = spec.strip_prefix(tools_dir).unwrap_or(&spec);
-        files.insert(Path::new("tools").join(name), spec.clone());
-    }
-    let mut hash = Sha256::new();
-    for (name, path) in files {
-        let content = std::fs::read(&path).map_err(|e| Error::runtime(Problem::new(&path, e)))?;
-        let name = name.to_string_lossy();
-        hash.update((name.len() as u64).to_be_bytes());
-        hash.update(name.as_bytes());
-        hash.update((content.len() as u64).to_be_bytes());
-        hash.update(&content);
-    }
-    Ok(hex(&hash.finalize()))
+fn read_input(path: &Path) -> Result<Vec<u8>, Problem> {
+    std::fs::read(path).map_err(|e| Problem::new(path, e))
 }
 
-fn collect_files(
-    dir: &Path,
-    name: &Path,
-    out: &mut BTreeMap<PathBuf, PathBuf>,
-) -> Result<(), Error> {
-    for entry in std::fs::read_dir(dir).map_err(|e| Error::runtime(Problem::new(dir, e)))? {
-        let entry = entry.map_err(Error::runtime)?;
+fn collect_files(dir: &Path, name: &Path, skip: &[PathBuf], out: &mut Inputs) -> Result<(), Error> {
+    let real = dir.canonicalize().map_err(|e| Problem::new(dir, e))?;
+    if skip.contains(&real) {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| Problem::new(dir, e))? {
+        let entry = entry.map_err(|e| Problem::new(dir, e))?;
         let (path, name) = (entry.path(), name.join(entry.file_name()));
         if path.is_dir() {
-            collect_files(&path, &name, out)?;
+            collect_files(&path, &name, skip, out)?;
         } else {
-            out.insert(name, path);
+            out.insert(name.into_os_string(), read_input(&path)?);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_git_is_a_warning() {
+        let (commit, dirty, warnings) = git_state("no-such-git", Path::new("."));
+        assert_eq!((commit, dirty), (None, None));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
 }

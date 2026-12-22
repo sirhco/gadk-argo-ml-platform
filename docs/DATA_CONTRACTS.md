@@ -108,21 +108,37 @@ In agent files:
 |---|---|
 | `set` | The eval set, relative to this file |
 | `runs` | Runs of each conversation, 1 to 20, default 1 |
-| `max_cost_usd` | Required. No model call starts once this is spent. |
+| `max_cost_usd` | Required. No model call starts once this is spent, fallbacks, the judge and the simulator included. Calls already in progress finish and are paid for: at most 4 runs at a time, times the number of agents that run in parallel in one run. |
 | `judge` | The model that grades. Default: the first variant's root model. Required when that variant's root agent has no model. |
 | `simulator` | The model that plays the user. Default: the judge. |
 | `variants` | 2 to 10; the first is the baseline |
 
 A variant has a `name` and any of `model` (the root agent's), `prompt: { version, name }` (default: the root agent's prompt) and `agent` (another agent file, relative to the agent folder and inside it: no absolute path, no `..`, no link that leads out).
 
+In an experiment every prompt, sub-agents' included, stays at the version its `production` label has at the start, or the version the variant sets. Rollouts do not apply.
+
 ## 3. Experiment output
 
 Reports go to `.lab/reports`, which Git ignores, or to `--out`:
 
 - `experiments/<report>.json` is gadk's report. Browse it with `gadk-console --reports <folder>`.
-- `runs/<report>.json` records the inputs: `inputs_sha256`, `git_commit`, `git_dirty`, `runner_version`, `total_cost_usd`, `cost_cap_reached`, and for each variant its `agent_file`, `prompts` and `models`.
+- `runs/<report>.json` records what ran and what it cost.
 
-`inputs_sha256` covers the agent folder, `models.yaml`, `tools.yaml` and the OpenAPI documents it names.
+The output must be a folder, not a URL. An experiment that cannot write there fails before its first model call.
+
+| Key in `runs/<report>.json` | Meaning |
+|---|---|
+| `report`, `experiment`, `agent` | The report's file name, the experiment's name and the first variant's root agent |
+| `inputs_sha256` | Hash of the inputs, see below |
+| `git_commit`, `git_dirty` | `null` when Git cannot say, for example outside a checkout |
+| `runner_version` | The version of the platform |
+| `total_cost_usd` | The cost of all model calls at the prices in `models.yaml` |
+| `estimated_calls` | How many calls ended without token counts, for example at a timeout. Each is in the total at an estimate of the most it can have cost: the bytes of its request as input tokens and its output limit as output tokens. Above 0, the total is partly an estimate. A call that the provider refused with an error response is free. |
+| `cost_cap_reached` | Whether the total reached `max_cost_usd` |
+| `judge`, `simulator` | The models that grade and play the user: `provider` and `model` by `models.yaml` name, fallbacks included |
+| `variants` | For each variant its `name`, `agent_file`, `prompts` (the version of each) and `models` (as for `judge`) |
+
+`inputs_sha256` covers the experiment file and its eval set, wherever they are, every file in the agent folder, `models.yaml`, `tools.yaml` and the OpenAPI documents it names. It does not depend on where the checkout is. It leaves out `experiments/` and `runs/` in the output folder, also when that is in the agent folder.
 
 ## 4. Telemetry
 

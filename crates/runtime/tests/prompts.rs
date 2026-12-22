@@ -78,3 +78,24 @@ async fn a_new_prompt_is_used_and_a_bad_one_is_not() {
         assert_eq!(warned, warns, "{version}: {log}");
     }
 }
+
+#[tokio::test]
+async fn a_rollout_serves_both_versions() {
+    let t = TeamDir::new(&main_model("{echo_instruction: true}"));
+    t.write(
+        "agents/bot/agent.yaml",
+        "name: bot\nmodel: main\ninstruction_prompt: greet\n",
+    );
+    t.prompt("greet", "Say one.", true).await;
+    t.prompt("greet", "Say two.", false).await;
+    let path = t.agent_dir().join("prompts/greet.yaml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("rollouts:\n  production: {version: 2, percent: 50}\n");
+    std::fs::write(&path, text).unwrap();
+    let s = t.start().await;
+    let mut replies = String::new();
+    for i in 0..20 {
+        replies += &s.run_text("/run", &format!("s{i}")).await.1;
+    }
+    assert!(replies.contains("Say one.") && replies.contains("Say two."));
+}

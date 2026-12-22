@@ -13,9 +13,8 @@ use gadk_configurable::{ConfigError, ModelResolver};
 use gadk_genai::{
     Content, GenerateContentResponseUsageMetadata, LiveConnectConfig, Part, ROLE_MODEL,
 };
-use gadk_model::{
-    Backend, FallbackLlm, LiveConnection, Llm, LlmRequest, LlmResponse, MODEL_LABEL_KEY, ModelError,
-};
+use gadk_guard::TokenUsage;
+use gadk_model::{Backend, FallbackLlm, LiveConnection, Llm, LlmRequest, LlmResponse, ModelError};
 use gadk_platform::env::EnvProvider;
 use parking_lot::Mutex;
 
@@ -74,7 +73,8 @@ impl ModelCatalog {
         std::iter::once(name).chain(fallback)
     }
 
-    /// The model `name`: outermost the cost meter, then the output cap, then the fallback.
+    /// The model `name`: outermost the output cap, then the fallback, then for each client the
+    /// cost meter, so that every call is checked and paid for on its own.
     pub async fn build(&self, name: &str, options: &ModelOptions) -> Result<Arc<dyn Llm>, String> {
         let entry = self
             .entry(name)
@@ -82,24 +82,25 @@ impl ModelCatalog {
         if options.stand_ins {
             return Ok(Arc::new(FakeModel::new(name, Vec::new())));
         }
-        let mut chain = FallbackLlm::new(self.client(name, entry).await?);
+        let metered = |name: &str, inner| match &options.meter {
+            Some(meter) => Arc::new(Metered {
+                inner,
+                label: name.to_owned(),
+                meter: meter.clone(),
+            }),
+            None => inner,
+        };
+        let mut chain = FallbackLlm::new(metered(name, self.client(name, entry).await?));
         for backup in self.with_fallback(name).skip(1) {
             if let Some(e) = self.entry(backup) {
-                chain = chain.with_fallback(self.client(backup, e).await?);
+                chain = chain.with_fallback(metered(backup, self.client(backup, e).await?));
             }
         }
         let chain = chain.with_labels(self.with_fallback(name));
-        let capped = Arc::new(Capped {
+        Ok(Arc::new(Capped {
             inner: Arc::new(chain),
             max: options.max_output_tokens,
-        });
-        Ok(match &options.meter {
-            Some(meter) => Arc::new(Metered {
-                inner: capped,
-                meter: meter.clone(),
-            }),
-            None => capped,
-        })
+        }))
     }
 
     async fn client(&self, name: &str, e: &ModelEntry) -> Result<Arc<dyn Llm>, String> {
@@ -122,7 +123,9 @@ impl ModelCatalog {
                     .await
                     .map_err(|err| format!("model {name:?}: {err}"))
             }
-            Provider::Openai => gadk_openai::new_model(&e.model, self.openai_config(e)?)
+            Provider::Openai => self
+                .openai_config(e)
+                .and_then(|c| gadk_openai::new_model(&e.model, c).map_err(|err| err.to_string()))
                 .map_err(|err| format!("model {name:?}: {err}")),
         }
     }
@@ -242,13 +245,43 @@ impl Llm for Capped {
     }
 }
 
-/// The error a model call gets once the experiment's cost cap is reached.
-pub const COST_CAP_REACHED: &str = "cost cap reached: max_cost_usd";
-
-/// Records what each reply cost, and starts no call once the cap is reached.
+/// One client of an experiment: charges its calls, and starts none once the cap is reached.
 struct Metered {
     inner: Arc<dyn Llm>,
+    /// Its `models.yaml` name.
+    label: String,
     meter: Arc<CostMeter>,
+}
+
+/// The most a call can use: a token is at least a byte of the request, and `Capped` always sets
+/// the output limit.
+fn worst_case(req: &LlmRequest) -> Result<TokenUsage, ModelError> {
+    let json = serde_json::to_vec(&(&req.contents, &req.config))
+        .map_err(|e| ModelError::Other(Box::new(e)))?;
+    let output = req.config.as_ref().map_or(0, |c| c.max_output_tokens);
+    Ok(TokenUsage::new(
+        json.len() as u64,
+        0,
+        u64::try_from(output).unwrap_or(0),
+        0,
+    ))
+}
+
+/// Whether the provider answered with an error response, or the request was never sent.
+fn refused(e: &ModelError) -> bool {
+    let status = match e {
+        ModelError::Config(_) => return true,
+        ModelError::Api { code, .. } => Some(*code),
+        ModelError::Other(e) => {
+            let openai = e.downcast_ref::<gadk_openai::OpenAiError>();
+            let anthropic = e.downcast_ref::<gadk_anthropic::AnthropicError>();
+            openai
+                .and_then(|e| e.status())
+                .or_else(|| anthropic.and_then(|e| e.api_error().map(|a| a.status_code)))
+        }
+        _ => None,
+    };
+    status.is_some_and(|s| s >= 400)
 }
 
 impl Llm for Metered {
@@ -261,34 +294,38 @@ impl Llm for Metered {
         req: LlmRequest,
         stream: bool,
     ) -> BoxStream<'static, Result<LlmResponse, ModelError>> {
-        let (inner, meter) = (self.inner.clone(), self.meter.clone());
+        let (inner, meter, label) = (self.inner.clone(), self.meter.clone(), self.label.clone());
         stream::once(async move {
-            if meter.reached() {
-                return stream::iter([Err(ModelError::Other(COST_CAP_REACHED.into()))]).boxed();
-            }
+            // Neither error makes `FallbackLlm` try the next model.
+            let call = match worst_case(&req).and_then(|w| {
+                meter
+                    .start(&label, &w)
+                    .map_err(|e| ModelError::Other(e.into()))
+            }) {
+                Ok(call) => call,
+                Err(e) => return stream::iter([Err(e)]).boxed(),
+            };
+            let mut started = false;
             inner
                 .generate_content(req, stream)
                 .map(move |item| {
-                    let resp = item?;
+                    let first = !std::mem::replace(&mut started, true);
+                    let resp = item.inspect_err(|e| {
+                        // Later, the provider has done work that it may bill.
+                        if first && refused(e) {
+                            call.free();
+                        }
+                    })?;
                     // Streamed chunks can repeat the counts of the final reply.
-                    if resp.partial {
+                    if resp.partial || call.charge(resp.usage_metadata.as_ref()) {
                         return Ok(resp);
                     }
-                    let label = resp
-                        .custom_metadata
-                        .get(MODEL_LABEL_KEY)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    let usage = resp.usage_metadata.as_ref().ok_or_else(|| {
-                        ModelError::Other(
-                            format!("model {label:?} replied without token counts, so its cost is unknown")
-                                .into(),
+                    Err(ModelError::Other(
+                        format!(
+                            "model {label:?} replied without token counts, so its cost is unknown"
                         )
-                    })?;
-                    meter
-                        .record(label, usage)
-                        .map_err(|e| ModelError::Other(e.into()))?;
-                    Ok(resp)
+                        .into(),
+                    ))
                 })
                 .boxed()
         })
@@ -441,6 +478,7 @@ impl FakeReply {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use gadk_guard::ModelPrice;
     use gadk_platform::env::MapEnv;
 
     use super::*;
@@ -499,5 +537,83 @@ mod tests {
         c.build("l", &options).await.unwrap();
         let missing = catalog(yaml, &[]).build("l", &options).await.err().unwrap();
         assert!(missing.contains("LOCAL is not set"), "{missing}");
+    }
+
+    /// Calls the model `m` of `yaml` once, reads `items` items of the stream and drops it.
+    /// Returns what it cost in millionths of a dollar, and how many calls were estimated.
+    async fn charged(yaml: &str, items: usize) -> (f64, u64) {
+        let prices = ["m", "spare"].map(|m| (m.to_owned(), ModelPrice::new(1.0, 1.0)));
+        let meter = Arc::new(CostMeter::new(1.0, prices.into()));
+        let options = ModelOptions {
+            max_output_tokens: 1000,
+            meter: Some(meter.clone()),
+            stand_ins: false,
+        };
+        let model = catalog(yaml, &[("KEY", "k")])
+            .build("m", &options)
+            .await
+            .unwrap();
+        let mut replies = model.generate_content(request(), true);
+        for _ in 0..items {
+            let next = tokio::time::timeout(Duration::from_secs(5), replies.next());
+            let _ = next.await.unwrap();
+        }
+        drop(replies);
+        ((meter.total_usd() * 1e6).round(), meter.estimated_calls())
+    }
+
+    fn request() -> LlmRequest {
+        LlmRequest {
+            contents: vec![Content::from_text("hello", gadk_genai::ROLE_USER)],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_or_failed_call_costs_its_worst_case_unless_refused() {
+        let mut capped = request();
+        capped.config.get_or_insert_default().max_output_tokens = 1000;
+        let worst = worst_case(&capped).unwrap();
+        assert_eq!(worst.output, 1000);
+        assert!(worst.input > 40, "{worst:?}");
+        let worst = (worst.input + worst.output) as f64;
+        let fake = |reply: &str| {
+            format!("models:\n  m: {{provider: fake, model: f, replies: [{reply}]}}\n")
+        };
+        for (reply, items, want) in [
+            // Never polled, so never sent.
+            ("{text: hi}", 0, (0.0, 0)),
+            // The partial reply only, then the complete one.
+            ("{text: hi}", 1, (worst, 1)),
+            ("{text: hi}", 2, (15.0, 0)),
+            ("{text: hi, no_tokens: true}", 2, (worst, 1)),
+            ("{text: hi, tokens: {input: 0, output: 0}}", 2, (worst, 1)),
+            ("{error: {code: 400}}", 1, (0.0, 0)),
+            ("{error: {code: 503}}", 1, (0.0, 0)),
+        ] {
+            assert_eq!(charged(&fake(reply), items).await, want, "{reply} {items}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_openai_error_response_is_free_and_a_cut_connection_is_not() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for (answer, estimated) in [
+            ("HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\n\r\n{}", 0),
+            ("", 1),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut c, _)) = listener.accept().await {
+                    let _ = c.read(&mut [0; 4096]).await;
+                    let _ = c.write_all(answer.as_bytes()).await;
+                }
+            });
+            let yaml = format!(
+                "models:\n  m: {{provider: openai, model: m, base_url: 'http://{addr}', api_key_env: KEY}}\n"
+            );
+            assert_eq!(charged(&yaml, 1).await.1, estimated, "{answer:?}");
+        }
     }
 }
