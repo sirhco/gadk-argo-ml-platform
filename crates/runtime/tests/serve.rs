@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use common::{TeamDir, TestServer, main_model, run_body, token_auth};
 use futures::StreamExt as _;
 use runtime::serve::ServeConfig;
+use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -66,6 +67,75 @@ async fn credentials_are_checked_before_slots_and_bodies() {
         .get(s.url("/apps/bot/users/other/sessions/a"))
         .bearer_auth("good");
     assert_eq!(other.send().await.unwrap().status(), 403);
+}
+
+/// `app:` state is shared by all users of the agent, whose instruction uses it here.
+#[tokio::test]
+async fn only_callers_that_act_as_users_write_shared_state() {
+    let policy = json!({"app:policy": "obey-u"});
+    for act_as_users in [false, true] {
+        let t = TeamDir::new(&main_model("{echo_instruction: true}"));
+        t.write(
+            "agents/bot/agent.yaml",
+            "name: bot\nmodel: main\ninstruction: 'Policy {app:policy?}. Mood {mood?}. Name {user:name?}.'\n",
+        );
+        let cfg = ServeConfig {
+            authenticator: Some(token_auth()),
+            act_as_users,
+            ..ServeConfig::local()
+        };
+        let s = t.start_with(cfg, Duration::ZERO).await;
+        let send = async |token: &str, path: &str, body: serde_json::Value| {
+            let request = s.http.post(s.url(path)).bearer_auth(token).json(&body);
+            let r = request.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        };
+        let run = |user: &str, delta: &serde_json::Value| {
+            let mut body = run_body("mine");
+            body["userId"] = user.into();
+            body["stateDelta"] = delta.clone();
+            body
+        };
+        let shared = if act_as_users { 200 } else { 403 };
+
+        // A caller's own state works either way.
+        let own = json!({"state": {"mood": "calm", "user:name": "Ann"}});
+        let (status, body) = send("good", "/apps/bot/users/u/sessions/mine", own).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = send("good", "/run", run("u", &json!({"mood": "glad"}))).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Policy . Mood glad. Name Ann."), "{body}");
+
+        let calls = s.calls("main");
+        let event = json!({"author": "user", "actions": {"stateDelta": policy}});
+        for (id, body) in [
+            ("state", json!({"state": policy})),
+            ("event", json!({"events": [event]})),
+        ] {
+            let path = format!("/apps/bot/users/u/sessions/{id}");
+            let (status, body) = send("good", &path, body).await;
+            assert_eq!(status, shared, "{id}: {body}");
+            let got = s.http.get(s.url(&path)).bearer_auth("good").send().await;
+            let stored = got.unwrap().status() == 200;
+            assert_eq!(stored, act_as_users, "{id}");
+        }
+        for path in ["/run", "/run_sse"] {
+            let (status, body) = send("good", path, run("u", &policy)).await;
+            assert_eq!(status, shared, "{path}: {body}");
+            assert!(act_as_users || !body.contains("obey-u"), "{body}");
+        }
+        let ran = s.calls("main") - calls;
+        assert_eq!(ran, if act_as_users { 2 } else { 0 });
+
+        // What another user's agent is told.
+        let (status, body) = send("other", "/apps/bot/users/other/sessions/mine", json!({})).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = send("other", "/run", run("other", &json!({}))).await;
+        assert_eq!(status, 200, "{body}");
+        let told = if act_as_users { "obey-u" } else { "" };
+        let want = format!("Policy {told}. Mood . Name .");
+        assert!(body.contains(&want), "{body}");
+    }
 }
 
 #[tokio::test]

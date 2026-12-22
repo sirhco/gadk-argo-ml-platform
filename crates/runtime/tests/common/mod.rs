@@ -183,22 +183,21 @@ pub fn run_body(session: &str) -> Value {
     })
 }
 
-/// Accepts the bearer token `good` as user `u`.
+/// Accepts the bearer token `good` as user `u`, and `other` as user `other`.
 pub fn token_auth() -> Arc<dyn Authenticator> {
     custom(|parts| {
-        let ok = parts
-            .headers
-            .get("authorization")
-            .is_some_and(|v| v == "Bearer good");
+        let token = parts.headers.get("authorization");
+        let user = match token.map(|v| v.as_bytes()) {
+            Some(b"Bearer good") => Some("u"),
+            Some(b"Bearer other") => Some("other"),
+            _ => None,
+        };
         async move {
-            if ok {
-                Ok(Some(Caller {
-                    user_id: "u".into(),
-                    claims: None,
-                }))
-            } else {
-                Err(AuthnError::Unauthenticated(None))
-            }
+            let user = user.ok_or(AuthnError::Unauthenticated(None))?;
+            Ok(Some(Caller {
+                user_id: user.into(),
+                claims: None,
+            }))
         }
     })
 }

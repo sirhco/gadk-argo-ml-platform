@@ -33,7 +33,7 @@ pub struct ServeConfig {
     pub sessions: Arc<dyn SessionService>,
     /// `None` only in local mode.
     pub authenticator: Option<Arc<dyn Authenticator>>,
-    /// Whether a caller may name any `user_id`.
+    /// Whether a caller may name any `user_id`, and write the `app:` state that all users share.
     pub act_as_users: bool,
     pub drain_delay: Duration,
     pub drain_timeout: Duration,
