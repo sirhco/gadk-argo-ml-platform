@@ -167,13 +167,6 @@ impl ToolCatalog {
             }
         }
     }
-
-    /// The OpenAPI documents, for the folder hash.
-    pub fn specs(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.entries
-            .values()
-            .filter_map(|t| t.spec.as_ref().map(|s| self.dir.join(s)))
-    }
 }
 
 /// The stand-in for a remote toolset.

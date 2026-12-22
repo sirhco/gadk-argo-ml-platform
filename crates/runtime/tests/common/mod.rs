@@ -3,9 +3,11 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse as _;
 use gadk_platform::env::MapEnv;
 use gadk_prompts::{FileStore, Label, NewVersion, PromptStore as _};
 use gadk_server::authn::{Authenticator, AuthnError, Caller, custom};
@@ -27,12 +29,15 @@ pub fn main_model(replies: &str) -> String {
 
 pub struct TeamDir {
     pub dir: tempfile::TempDir,
+    /// The environment variables the team sees.
+    pub env: MapEnv,
 }
 
 impl TeamDir {
     pub fn new(models: &str) -> Self {
         let t = Self {
             dir: tempfile::tempdir().unwrap(),
+            env: MapEnv::default(),
         };
         t.write("models.yaml", models);
         t.write("tools.yaml", "tools: {}\n");
@@ -53,7 +58,7 @@ impl TeamDir {
 
     pub fn team(&self) -> Team {
         let p = self.dir.path();
-        let env = Arc::new(MapEnv::default());
+        let env = Arc::new(self.env.clone());
         Team::load(&p.join("models.yaml"), &p.join("tools.yaml"), env).unwrap()
     }
 
@@ -196,4 +201,60 @@ pub fn token_auth() -> Arc<dyn Authenticator> {
             }
         }
     })
+}
+
+/// An MCP server with the tools `lookup` and `delete`.
+#[derive(Clone, Default)]
+pub struct McpStub {
+    pub url: String,
+    /// The `Authorization` header and the method of each request, with the tool for a call.
+    pub requests: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl McpStub {
+    pub async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stub = Self {
+            url: format!("http://{}/mcp", listener.local_addr().unwrap()),
+            ..Self::default()
+        };
+        let seen = stub.requests.clone();
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(
+                move |headers: HeaderMap, axum::Json(req): axum::Json<Value>| async move {
+                    let auth = headers.get("authorization");
+                    let auth = auth.map_or("", |v| v.to_str().unwrap()).to_owned();
+                    let method = req["method"].as_str().unwrap();
+                    let tool = req["params"]["name"].as_str().filter(|_| method == "tools/call");
+                    let what = tool.map_or(method.to_owned(), |t| format!("{method} {t}"));
+                    seen.lock().unwrap().push((auth, what));
+                    let tool = |name: &str| json!({"name": name, "description": name, "inputSchema": {"type": "object"}});
+                    let result = match method {
+                        "initialize" => json!({
+                            "protocolVersion": req["params"]["protocolVersion"],
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "stub", "version": "1"}
+                        }),
+                        "tools/list" => json!({"tools": [tool("lookup"), tool("delete")]}),
+                        "tools/call" => json!({"content": [{"type": "text", "text": "found it"}]}),
+                        _ => return StatusCode::ACCEPTED.into_response(),
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                    axum::Json(reply).into_response()
+                },
+            ),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        stub
+    }
+
+    /// The tools that were called.
+    pub fn calls(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        let calls = requests
+            .iter()
+            .filter_map(|(_, m)| m.strip_prefix("tools/call "));
+        calls.map(str::to_owned).collect()
+    }
 }
