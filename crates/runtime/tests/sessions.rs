@@ -43,6 +43,26 @@ async fn conversations_survive_a_restart() {
         .await
         .unwrap();
     assert!(got.contains("remembered"), "{got}");
+    drop(s);
+
+    // docs/DATA_CONTRACTS.md allows one run at a time in a session: another one that writes first
+    // makes this one fail. In the same test, because it needs the tables made above.
+    t.write(
+        "models.yaml",
+        &main_model("{text: slow, delay_ms: 1500}, {text: quick}"),
+    );
+    let s = start().await;
+    let slow = s.run("/run", &id);
+    let quick = async {
+        while s.calls("main") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        s.run("/run", &id).await.status()
+    };
+    let (slow, quick) = tokio::join!(slow, quick);
+    assert_eq!((slow.status().as_u16(), quick.as_u16()), (500, 200));
+    let error = slow.text().await.unwrap();
+    assert!(error.contains("stale session error"), "{error}");
 }
 
 #[tokio::test]

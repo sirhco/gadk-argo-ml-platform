@@ -8,6 +8,7 @@ What other systems and people rely on: the HTTP API, the files a team writes, an
 
 - `appName` is the `name` in the root agent's `agent.yaml`, not the folder's name.
 - **Create a session before a run.** A run in a session that does not exist gets 404.
+- **One run at a time in a session.** Wait for the answer before the next message. When two runs of a session overlap and sessions are in Postgres, one ends with 500 or an error frame that says `stale session error`, after its model calls have been made and paid for. In memory both succeed, so local mode does not show the mistake.
 - **Credentials:** `Authorization: Bearer <Google ID token>` for the `audience` in `platform.yaml`, from a service account it allows. In local mode there are none.
 - **Who may act for whom:** `userId` must be the `sub` of the caller's token, unless `act_as_users` is true. For a service account that is its numeric unique ID, not the email listed in `platform.yaml`.
 

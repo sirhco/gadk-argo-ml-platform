@@ -26,6 +26,7 @@ curl -sS -w ' %{http_code}\n' "$SERVICE_URL/readyz"    # 200 ready, 503 starting
 - *Model provider errors (429 or 5xx).* Check the provider's status and quota. If the model has no `fallback` in `models.yaml`, add one.
 - *A tool fails.* Contact its owner. A failed call goes back to the model, which may work around it, so the run can end `ok`. The logs show `execute_tool failed`; the trace names the tool. An MCP server that cannot list its tools fails the run.
 - *Postgres is unreachable.* Runs fail but the pods stay ready. Traces and logs do not name the cause; the response to the client does. Restore the database; no restart is needed.
+- *A client overlaps its runs.* The response says `stale session error`: another run wrote to the same session in the meantime. Clients must wait for the answer before they send the next message of a session; retry the failed one.
 - *A limit is reached.* See [Runs Reach a Limit](#runs-reach-a-limit).
 - *A new version.* [Roll back](#roll-back).
 
