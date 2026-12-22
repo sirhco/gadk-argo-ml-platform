@@ -51,6 +51,8 @@ REQUIRED_FILES=(
   "SECURITY.md"
   "LICENSE"
   "Cargo.toml"
+  "Dockerfile"
+  "examples/team/models.yaml"
   "Cargo.lock"
   "Taskfile.yml"
   "mise.toml"
@@ -75,6 +77,7 @@ REQUIRED_FILES=(
   ".github/dependabot.yml"
   ".github/ruleset.json"
   "scripts/apply-gh-rulesets.sh"
+  "scripts/image-test.sh"
   "scripts/smoke-test.sh"
   "scripts/verify-handoff.sh"
 )

@@ -29,9 +29,10 @@ tasks:
       - cargo test --workspace --lib --bins --locked
 
   test:integration:
-    desc: Run the integration tests
+    desc: Run the integration tests, and test the image when Docker is available
     cmds:
       - cargo test --workspace --test '*' --locked
+      - ./scripts/image-test.sh
 
   test:race:
     desc: Run every test with eight threads, to expose shared state

@@ -1,0 +1,2 @@
+auth: { type: google_oidc, audience: https://image-test.example, allowed_service_accounts: [test@example.com] }
+sessions: { url_env: SESSION_DATABASE_URL }

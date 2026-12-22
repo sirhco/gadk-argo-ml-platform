@@ -1,0 +1,7 @@
+# Compares two scripted models: try it with `lab experiment support-bot offline`.
+set: ../evals/smoke.yaml
+max_cost_usd: 1
+judge: demo-short
+variants:
+  - { name: looks-up, model: demo }
+  - { name: guesses, model: demo-short }

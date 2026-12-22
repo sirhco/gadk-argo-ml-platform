@@ -1,0 +1,8 @@
+# Used by `runner serve` outside local mode.
+listen: 0.0.0.0:8080
+auth:
+  type: google_oidc
+  audience: https://agents.example
+  allowed_service_accounts: [gateway@my-project.iam.gserviceaccount.com]
+  act_as_users: true
+sessions: { url_env: SESSION_DATABASE_URL }

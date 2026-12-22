@@ -1,0 +1,9 @@
+target
+dist
+.git
+.lab
+.agent-memory
+.orchestration
+.worktrees
+.env
+.env.local

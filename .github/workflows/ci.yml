@@ -34,6 +34,17 @@ jobs:
     name: Unit, Integration & Race Tests
     needs: QualityAndLint
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --host 127.0.0.1" --health-interval 2s --health-retries 15
+    env:
+      TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
@@ -86,9 +97,10 @@ jobs:
           key: build-${{ runner.os }}-${{ hashFiles('mise.toml', 'Cargo.lock') }}
           restore-keys: build-${{ runner.os }}-
       - run: task build
-      - name: Write the SBOM
+      - name: Collect the binaries and write the SBOM
         run: |
           mkdir -p dist
+          cp target/release/runner target/release/lab dist/
           syft dir:. --exclude ./target --exclude ./dist -o cyclonedx-json=dist/sbom.cdx.json
       - uses: actions/upload-artifact@v7
         with:

@@ -1,0 +1,8 @@
+tools:
+  orders:
+    type: openapi
+    spec: specs/orders.yaml
+    endpoints:
+      live: https://orders.example
+      # Start a stub here to let experiments call the tool.
+      test: http://127.0.0.1:9000
