@@ -86,6 +86,7 @@ Tasks 2 to 8 are committed on `feat/agent-platform-support`.
 **Files:**
 - Modify: `crates/gadk-goyaml/src/lib.rs` — `Options`
 - Modify: `crates/gadk-goyaml/src/de.rs` — `DecodeState`, `SeqWalk`, `MapWalk`
+- Modify: `crates/gadk-configurable/src/config.rs` — `OPTIONS`
 - Test: `crates/gadk-goyaml/tests/strict.rs`
 
 **Interfaces:**
@@ -385,16 +386,18 @@ diff --git a/crates/gadk-goyaml/src/lib.rs b/crates/gadk-goyaml/src/lib.rs
  impl Options {
 ````
 
+In `crates/gadk-configurable/src/config.rs`, `OPTIONS` names every field of `Options`, so it no longer compiles. Replace its line `field_keys: Default::default(),` with `..Default::default()`.
+
 - [ ] **Step 4: Run the tests**
 
-Run: `cargo test -p gadk-goyaml`
+Run: `cargo test -p gadk-goyaml && cargo test -p gadk-configurable`
 Expected: all pass, with 4 in `tests/strict.rs`. The yaml.v3 parity tests pass unmodified.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 cargo fmt --all --check
-git add crates/gadk-goyaml
+git add crates/gadk-goyaml crates/gadk-configurable/src/config.rs
 git commit -m "feat(goyaml): report unknown keys in strict mode"
 ```
 
@@ -972,8 +975,7 @@ diff --git a/crates/gadk-configurable/src/config.rs b/crates/gadk-configurable/s
  
  static OPTIONS: LazyLock<Options> = LazyLock::new(|| Options {
      verbatim_structs: VERBATIM_STRUCTS.into_iter().collect(),
--    field_keys: Default::default(),
-+    ..Default::default()
+     ..Default::default()
 +});
 +
 +static STRICT_OPTIONS: LazyLock<Options> = LazyLock::new(|| Options {
