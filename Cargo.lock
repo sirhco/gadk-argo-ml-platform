@@ -358,6 +358,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
+dependencies = [
+ "clap_builder",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
+dependencies = [
+ "anstyle",
+ "clap_lex",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -922,6 +947,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "gadk-cloudtrace"
+version = "0.6.0"
+source = "git+https://github.com/sirhco/gadk-rust?rev=b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff#b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "gadk-model",
+ "gadk-platform",
+ "google-cloud-auth",
+ "http",
+ "jiff 1.1.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "gadk-configurable"
 version = "0.6.0"
 source = "git+https://github.com/sirhco/gadk-rust?rev=b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff#b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff"
@@ -941,6 +985,23 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "gadk-decide"
+version = "0.6.0"
+source = "git+https://github.com/sirhco/gadk-rust?rev=b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff#b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff"
+dependencies = [
+ "futures",
+ "gadk-agent",
+ "gadk-gemini",
+ "gadk-genai",
+ "gadk-model",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -979,6 +1040,7 @@ source = "git+https://github.com/sirhco/gadk-rust?rev=b7ede2c3fc5fa24d063a6d4e2b
 dependencies = [
  "futures",
  "gadk-agent",
+ "gadk-decide",
  "gadk-engine",
  "gadk-genai",
  "gadk-model",
@@ -991,6 +1053,54 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "gadk-eval-monitor"
+version = "0.6.0"
+source = "git+https://github.com/sirhco/gadk-rust?rev=b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff#b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "clap",
+ "futures",
+ "gadk-agent",
+ "gadk-cloudtrace",
+ "gadk-decide",
+ "gadk-engine",
+ "gadk-eval",
+ "gadk-gemini",
+ "gadk-guard",
+ "gadk-model",
+ "gadk-platform",
+ "gadk-prompts",
+ "gadk-prompts-cli",
+ "google-cloud-auth",
+ "http",
+ "jiff 1.1.1",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "gadk-firestore"
+version = "0.6.0"
+source = "git+https://github.com/sirhco/gadk-rust?rev=b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff#b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "gadk-model",
+ "gadk-platform",
+ "google-cloud-auth",
+ "http",
+ "jiff 1.1.1",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1197,6 +1307,36 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "gadk-prompts-cli"
+version = "0.6.0"
+source = "git+https://github.com/sirhco/gadk-rust?rev=b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff#b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff"
+dependencies = [
+ "clap",
+ "gadk-platform",
+ "gadk-prompts",
+ "gadk-prompts-firestore",
+ "jiff 1.1.1",
+ "serde_json",
+ "similar",
+ "tokio",
+]
+
+[[package]]
+name = "gadk-prompts-firestore"
+version = "0.6.0"
+source = "git+https://github.com/sirhco/gadk-rust?rev=b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff#b7ede2c3fc5fa24d063a6d4e2ba946d1bcf61fff"
+dependencies = [
+ "async-trait",
+ "gadk-firestore",
+ "gadk-model",
+ "gadk-platform",
+ "gadk-prompts",
+ "http",
+ "jiff 1.1.1",
+ "serde_json",
 ]
 
 [[package]]
@@ -3027,6 +3167,8 @@ dependencies = [
  "gadk-auth",
  "gadk-configurable",
  "gadk-engine",
+ "gadk-eval",
+ "gadk-eval-monitor",
  "gadk-gemini",
  "gadk-genai",
  "gadk-guard",
@@ -3049,6 +3191,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -3468,6 +3611,12 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "simple_asn1"
