@@ -10,14 +10,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+gadk-agent.workspace = true
 gadk-anthropic.workspace = true
+gadk-auth.workspace = true
 gadk-configurable.workspace = true
+gadk-engine.workspace = true
 gadk-gemini.workspace = true
 gadk-genai.workspace = true
 gadk-guard.workspace = true
+gadk-mcp.workspace = true
 gadk-model.workspace = true
 gadk-openai.workspace = true
+gadk-openapi.workspace = true
 gadk-platform.workspace = true
+gadk-prompts.workspace = true
+async-trait.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

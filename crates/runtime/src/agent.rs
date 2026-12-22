@@ -1,0 +1,263 @@
+//! `AgentBundle`: one agent built from its folder.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gadk_agent::Agent;
+use gadk_configurable::{ConfigError, InstructionResolver, Registry};
+use gadk_engine::llm::InstructionProvider;
+use gadk_platform::env::EnvProvider;
+use gadk_prompts::{
+    FileStore, Label, NewVersion, PromptRegistry, PromptSnapshot, PromptStore, PromptVersion,
+    RolloutSnapshot, Selector, StoreError,
+};
+use parking_lot::Mutex;
+use serde::Deserialize;
+
+use crate::config::{DeployFile, Limits, ModelsFile, ToolsFile, dir_of, read_yaml};
+use crate::cost::CostMeter;
+use crate::error::{Error, Problem, Problems};
+use crate::models::{CatalogResolver, ModelCatalog, ModelOptions};
+use crate::tools::{ALLOWED_TOOLS, EndpointKind, ToolCatalog, check_specs};
+
+/// The files agents of a team share.
+pub struct Team {
+    pub models: Arc<ModelCatalog>,
+    pub tools: Arc<ToolCatalog>,
+    pub models_path: PathBuf,
+    pub tools_path: PathBuf,
+}
+
+impl Team {
+    pub fn load(models: &Path, tools: &Path, env: Arc<dyn EnvProvider>) -> Result<Self, Error> {
+        let tools_file = ToolsFile::load(tools).and_then(|file| {
+            let problems = check_specs(&file, dir_of(tools));
+            if problems.0.is_empty() {
+                Ok(file)
+            } else {
+                Err(problems)
+            }
+        });
+        match (ModelsFile::load(models), tools_file) {
+            (Ok(m), Ok(t)) => Ok(Self {
+                models: Arc::new(ModelCatalog::new(m, env.clone())),
+                tools: Arc::new(ToolCatalog::new(t, dir_of(tools).to_path_buf(), env)),
+                models_path: models.to_path_buf(),
+                tools_path: tools.to_path_buf(),
+            }),
+            (m, t) => {
+                let mut all = Problems::default();
+                all.0.extend(m.err().into_iter().flat_map(|p| p.0));
+                all.0.extend(t.err().into_iter().flat_map(|p| p.0));
+                Err(Error::Invalid(all))
+            }
+        }
+    }
+}
+
+/// How to build an agent.
+#[derive(Clone)]
+pub struct LoadOptions {
+    /// The agent file, relative to the agent folder.
+    pub file: PathBuf,
+    pub endpoints: EndpointKind,
+    /// Check everything but contact nothing; the agent cannot run.
+    pub stand_ins: bool,
+    /// Replaces the root agent's model.
+    pub root_model: Option<String>,
+    /// Uses this version of this prompt instead of its `production` label.
+    pub prompt: Option<(String, u32)>,
+    pub meter: Option<Arc<CostMeter>>,
+    /// How often to reread prompts; zero reads them once.
+    pub prompt_refresh: Duration,
+}
+
+impl LoadOptions {
+    pub fn new(endpoints: EndpointKind) -> Self {
+        Self {
+            file: PathBuf::from("agent.yaml"),
+            endpoints,
+            stand_ins: false,
+            root_model: None,
+            prompt: None,
+            meter: None,
+            prompt_refresh: Duration::ZERO,
+        }
+    }
+}
+
+/// What the runtime reads from the root agent's file before gadk loads it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RootHeader {
+    pub name: String,
+    pub model: Option<String>,
+    pub instruction_prompt: Option<String>,
+}
+
+impl RootHeader {
+    pub fn load(path: &Path) -> Result<Self, Problem> {
+        read_yaml(path)
+    }
+}
+
+pub struct AgentBundle {
+    pub agent: Arc<dyn Agent>,
+    pub limits: Limits,
+    /// Every `models.yaml` name the agent uses, without fallbacks.
+    pub models: BTreeSet<String>,
+    /// Every prompt the agent uses, with the version in use at load.
+    pub prompts: BTreeMap<String, u32>,
+}
+
+type UsedPrompts = Arc<Mutex<Vec<(String, Selector)>>>;
+
+impl AgentBundle {
+    pub async fn load(dir: &Path, team: &Team, options: &LoadOptions) -> Result<Self, Error> {
+        let path = dir.join(&options.file);
+        let header = RootHeader::load(&path)?;
+        let limits = DeployFile::load(dir)?.limits;
+        if options.root_model.is_some() && header.model.is_none() {
+            return Err(
+                Problem::new(&path, "model: the root agent has no model to replace").into(),
+            );
+        }
+
+        let used_prompts = UsedPrompts::default();
+        let store = CheckedStore {
+            files: FileStore::new(dir.join("prompts")),
+            used: used_prompts.clone(),
+        };
+        let prompts = PromptRegistry::builder(Arc::new(store))
+            .refresh_interval(options.prompt_refresh)
+            .load()
+            .await
+            .map_err(|e| Problem::new(dir.join("prompts"), e))?;
+
+        let used_models = Arc::new(Mutex::new(BTreeSet::new()));
+        let registry = Registry::builder()
+            .model_resolver(Arc::new(CatalogResolver {
+                catalog: team.models.clone(),
+                options: ModelOptions {
+                    max_output_tokens: limits.max_output_tokens_per_call,
+                    meter: options.meter.clone(),
+                    stand_ins: options.stand_ins,
+                },
+                root_model: options.root_model.clone().map(|m| (header.name, m)),
+                used: used_models.clone(),
+            }))
+            .instruction_resolver(Arc::new(PromptResolver {
+                prompts: prompts.clone(),
+                pinned: options.prompt.clone(),
+                used: used_prompts.clone(),
+            }))
+            .allowed_tools(ALLOWED_TOOLS)
+            .strict(true)
+            .build();
+        registry
+            .register_toolset_factory(
+                "RemoteTool",
+                team.tools.factory(options.endpoints, options.stand_ins),
+            )
+            .map_err(Error::runtime)?;
+        let agent = registry
+            .from_config(&path)
+            .await
+            .map_err(|e| config_problem(&path, &e))?;
+
+        let mut versions = BTreeMap::new();
+        for (name, sel) in used_prompts.lock().iter() {
+            let v = prompts.get(name, sel).map_err(Error::runtime)?;
+            versions.insert(name.clone(), v.version);
+        }
+        if let Some((name, _)) = &options.prompt
+            && !versions.contains_key(name)
+        {
+            return Err(
+                Problem::new(&path, format!("the agent does not use prompt {name:?}")).into(),
+            );
+        }
+        let models = used_models.lock().clone();
+        Ok(Self {
+            agent,
+            limits,
+            models,
+            prompts: versions,
+        })
+    }
+}
+
+/// gadk's loader errors start with the file they are about. For a sub-agent's file that is the
+/// root agent's, and the message names the other one.
+pub(crate) fn config_problem(path: &Path, e: &ConfigError) -> Problem {
+    let text = e.to_string();
+    match text.split_once(": ") {
+        Some((file, message)) if Path::new(file).is_absolute() => Problem::new(file, message),
+        _ => Problem::new(path, text),
+    }
+}
+
+/// Resolves `instruction_prompt: <name>`.
+struct PromptResolver {
+    prompts: PromptRegistry,
+    pinned: Option<(String, u32)>,
+    used: UsedPrompts,
+}
+
+impl InstructionResolver for PromptResolver {
+    fn resolve(&self, prompt: &str) -> Result<InstructionProvider, ConfigError> {
+        let sel = match &self.pinned {
+            Some((name, version)) if name == prompt => Selector::Version(*version),
+            _ => Selector::Label(Label::production()),
+        };
+        self.prompts
+            .get(prompt, &sel)
+            .map_err(|e| ConfigError::msg(format!("instruction_prompt: {e}")))?;
+        self.used.lock().push((prompt.to_owned(), sel.clone()));
+        Ok(self.prompts.instruction(prompt, sel).into_provider())
+    }
+}
+
+/// A `FileStore` that fails to load when a prompt in use is missing, so that the registry keeps
+/// its last good snapshot.
+struct CheckedStore {
+    files: FileStore,
+    used: UsedPrompts,
+}
+
+#[async_trait::async_trait]
+impl PromptStore for CheckedStore {
+    async fn load_all(&self) -> Result<PromptSnapshot, StoreError> {
+        Ok(self.load_all_with_rollouts().await?.0)
+    }
+
+    async fn load_all_with_rollouts(
+        &self,
+    ) -> Result<(PromptSnapshot, RolloutSnapshot), StoreError> {
+        let loaded = self.files.load_all_with_rollouts().await?;
+        for (name, sel) in self.used.lock().iter() {
+            loaded.0.resolve(name, sel)?;
+        }
+        Ok(loaded)
+    }
+
+    async fn create_version(&self, new: NewVersion) -> Result<PromptVersion, StoreError> {
+        self.files.create_version(new).await
+    }
+
+    async fn set_label(
+        &self,
+        name: &str,
+        label: &Label,
+        version: u32,
+        expected: Option<Option<u32>>,
+    ) -> Result<(), StoreError> {
+        self.files.set_label(name, label, version, expected).await
+    }
+
+    async fn remove_label(&self, name: &str, label: &Label) -> Result<(), StoreError> {
+        self.files.remove_label(name, label).await
+    }
+}
