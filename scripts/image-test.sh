@@ -12,16 +12,20 @@ if ! docker info >/dev/null 2>&1; then
   exit 0
 fi
 
-if [ -z "${IMAGE:-}" ]; then
-  IMAGE=runner:test
-  docker build --tag "$IMAGE" .
-fi
-name="runner-image-test-$$"
+# Unique, so that runs in several checkouts do not use each other's image or containers.
+name="runner-image-test-$$-$RANDOM"
+built=
 cleanup() {
-  docker rm --force --volumes "$name-runner" "$name-db" >/dev/null 2>&1 || true
+  docker rm --force --volumes "$name-runner" "$name-db" "$name-files" >/dev/null 2>&1 || true
   docker network rm "$name" >/dev/null 2>&1 || true
+  [ -z "$built" ] || docker image rm "$built" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+if [ -z "${IMAGE:-}" ]; then
+  IMAGE="$name:latest"
+  built=$IMAGE
+  docker build --tag "$IMAGE" .
+fi
 fail() {
   echo "image test: $1" >&2
   docker logs "$name-runner" >&2 2>/dev/null || true
@@ -30,7 +34,9 @@ fail() {
 
 user=$(docker image inspect --format '{{.Config.User}}' "$IMAGE")
 case "$user" in "" | 0 | 0:* | root | root:*) fail "runs as root ('$user')" ;; esac
-size=$(docker image inspect --format '{{.Size}}' "$IMAGE")
+# The unpacked files: depending on its image store, `docker image inspect` gives the compressed size.
+docker create --name "$name-files" "$IMAGE" >/dev/null
+size=$(docker export "$name-files" | wc -c | tr -d ' ')
 [ "$size" -lt 150000000 ] || fail "is $size bytes, over 150 MB"
 if docker run --rm --entrypoint /bin/sh "$IMAGE" -c true >/dev/null 2>&1; then
   fail "has a shell"
@@ -68,4 +74,4 @@ done
 docker stop --time 60 "$name-runner" >/dev/null
 code=$(docker inspect --format '{{.State.ExitCode}}' "$name-runner")
 [ "$code" = 0 ] || fail "exited with $code on SIGTERM"
-echo "image test: ok ($size bytes, user $user)"
+echo "image test: ok ($size bytes unpacked, user $user)"

@@ -38,7 +38,10 @@ jobs:
       - name: Collect the binaries, and write the SBOM and checksums
         run: |
           mkdir -p dist
-          cp target/release/runner target/release/lab dist/
+          platform="linux-$(dpkg --print-architecture)"
+          for name in runner lab; do
+            cp "target/release/$name" "dist/$name-$platform"
+          done
           syft dir:. --exclude ./target --exclude ./dist -o cyclonedx-json=dist/sbom.cdx.json
           (cd dist && sha256sum -- * > SHA256SUMS.txt)
       - uses: actions/attest-build-provenance@v4

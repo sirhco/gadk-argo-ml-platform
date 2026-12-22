@@ -23,6 +23,16 @@ To use a real model, add it to `models.yaml` and name it in the agent's `agent.y
 
 Keep API keys in your shell's environment or in a file outside this checkout, never in a `.env` file here. Git ignores `.env`, but `task sec` still scans it and fails when it holds a real key: a key inside the checkout is easily copied into an image, an archive or a coding agent's context.
 
+[examples/team](examples/team) is a complete team folder. Its experiment also needs no cloud account:
+
+```bash
+cd examples/team                  # in this checkout
+lab validate
+lab experiment support-bot offline
+```
+
+One variant passes and the other fails, because it answers without looking the order up. The log line `execute_tool failed` is expected: no order service runs at the tool's test endpoint.
+
 ## What a team writes
 
 ```text

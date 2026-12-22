@@ -1,4 +1,7 @@
-# Compares two scripted models: try it with `lab experiment support-bot offline`.
+# Compares two scripted models, without a cloud account or cost. In examples/team, run
+# `lab experiment support-bot offline`. `looks-up` passes; `guesses` fails, because it answers
+# without looking the order up. The log line "execute_tool failed" is expected: nothing listens at
+# the tool's test endpoint in tools.yaml, and the scripted answer does not depend on its result.
 set: ../evals/smoke.yaml
 max_cost_usd: 1
 judge: demo-short

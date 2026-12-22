@@ -239,6 +239,29 @@ else
   fail "Shared agent skills validation failed"
 fi
 
+# 6c. The image must be built with the Rust version that the checks use
+if python3 - <<'PY'
+import pathlib, re, sys
+
+def version(path, pattern):
+    found = re.findall(pattern, pathlib.Path(path).read_text(encoding="utf-8"), flags=re.MULTILINE)
+    if len(found) != 1:
+        print(f"{path}: expected one Rust version, found {found}", file=sys.stderr)
+        sys.exit(1)
+    return found[0]
+
+mise = version("mise.toml", r'^rust\s*=.*?"(\d+\.\d+\.\d+)"')
+image = version("Dockerfile", r"^FROM\s+(?:\S+/)?rust:(\d+\.\d+\.\d+)[-@\s]")
+if mise != image:
+    print(f"Rust is {mise} in mise.toml but {image} in the Dockerfile", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  pass "mise.toml and the Dockerfile have the same Rust version"
+else
+  fail "The Rust versions in mise.toml and the Dockerfile must match"
+fi
+
 # 7. Verify active JSON configs parse cleanly
 if jq empty "${JSON_FILES[@]}" >/dev/null 2>&1; then
   pass "All active JSON configs (${JSON_FILES[*]}) are valid JSON"

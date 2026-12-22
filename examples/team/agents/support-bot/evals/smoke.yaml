@@ -3,4 +3,6 @@ cases:
   - id: order-status
     turns: ["Where is order 1042?"]
     expect:
+      # Looked it up, instead of guessing.
+      - tools: [lookup_order]
       - contains: { text: shipped, ignore_case: true }
