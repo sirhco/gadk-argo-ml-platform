@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gadk_genai::GenerateContentResponseUsageMetadata;
 use gadk_guard::{ModelPrice, TokenUsage};
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 /// The error a model call gets once the experiment's cost cap is reached.
 pub const COST_CAP_REACHED: &str = "cost cap reached: max_cost_usd";
@@ -18,6 +19,8 @@ pub const INTERRUPTED: &str = "interrupted";
 pub struct CostMeter {
     max_usd: f64,
     prices: BTreeMap<String, ModelPrice>,
+    /// Cancelled when the experiment is interrupted.
+    stop: CancellationToken,
     state: Mutex<State>,
 }
 
@@ -28,7 +31,6 @@ struct State {
     next_id: u64,
     /// The worst case of each call whose cost is not known yet.
     open: BTreeMap<u64, f64>,
-    interrupted: bool,
     /// Whether the interruption has kept a call from starting.
     cut_short: bool,
 }
@@ -43,11 +45,17 @@ impl State {
 }
 
 impl CostMeter {
-    /// `prices` by `models.yaml` name.
-    pub fn new(max_usd: f64, prices: BTreeMap<String, ModelPrice>) -> Self {
+    /// `prices` by `models.yaml` name. Once `stop` is cancelled no call starts, and calls in progress
+    /// go on.
+    pub fn new(
+        max_usd: f64,
+        prices: BTreeMap<String, ModelPrice>,
+        stop: CancellationToken,
+    ) -> Self {
         Self {
             max_usd,
             prices,
+            stop,
             state: Mutex::default(),
         }
     }
@@ -65,18 +73,13 @@ impl CostMeter {
         self.state.lock().estimated_calls
     }
 
-    /// Starts no call from now on. Calls in progress go on.
-    pub fn interrupt(&self) {
-        self.state.lock().interrupted = true;
-    }
-
-    /// Whether [`interrupt`](Self::interrupt) has kept a call from starting.
+    /// Whether the interruption has kept a call from starting.
     pub fn cut_short(&self) -> bool {
         self.state.lock().cut_short
     }
 
     /// Starts a call of `model`, which costs at most `worst_case`. Fails when the cap is reached,
-    /// after [`interrupt`](Self::interrupt), or when the model has no price.
+    /// after the interruption, or when the model has no price.
     pub fn start(self: &Arc<Self>, model: &str, worst_case: &TokenUsage) -> Result<Call, String> {
         let price = self
             .prices
@@ -84,7 +87,7 @@ impl CostMeter {
             .cloned()
             .ok_or_else(|| format!("model {model:?} has no price"))?;
         let mut state = self.state.lock();
-        if state.interrupted {
+        if self.stop.is_cancelled() {
             state.cut_short = true;
             return Err(INTERRUPTED.to_owned());
         }
@@ -162,7 +165,7 @@ mod tests {
 
     fn meter() -> Arc<CostMeter> {
         let prices = BTreeMap::from([("m".to_owned(), ModelPrice::new(1.0, 2.0))]);
-        Arc::new(CostMeter::new(0.000_04, prices))
+        Arc::new(CostMeter::new(0.000_04, prices, CancellationToken::new()))
     }
 
     fn spent(m: &CostMeter, millionths: f64) -> bool {
@@ -214,7 +217,7 @@ mod tests {
     fn an_interruption_stops_new_calls_only() {
         let meter = meter();
         let call = start(&meter, "m").unwrap();
-        meter.interrupt();
+        meter.stop.cancel();
         assert!(!meter.cut_short());
         let usage = GenerateContentResponseUsageMetadata {
             prompt_token_count: 10,

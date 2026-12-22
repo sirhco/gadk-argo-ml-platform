@@ -485,6 +485,7 @@ impl FakeReply {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use gadk_guard::ModelPrice;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::config::parse_yaml;
@@ -541,7 +542,7 @@ mod tests {
     /// Returns what it cost in millionths of a dollar, and how many calls were estimated.
     async fn charged(yaml: &str, items: usize) -> (f64, u64) {
         let prices = ["m", "spare"].map(|m| (m.to_owned(), ModelPrice::new(1.0, 1.0)));
-        let meter = Arc::new(CostMeter::new(1.0, prices.into()));
+        let meter = Arc::new(CostMeter::new(1.0, prices.into(), CancellationToken::new()));
         let options = ModelOptions {
             max_output_tokens: 1000,
             meter: Some(meter.clone()),
@@ -737,7 +738,7 @@ mod tests {
         let (url, requests) = stub(|r| completion(r, tokens())).await;
         let catalog = catalog(&with_spare(&url, &url), &[("KEY", "k")]);
         let prices = ["m", "spare"].map(|m| (m.to_owned(), ModelPrice::new(1.0, 1.0)));
-        let meter = Arc::new(CostMeter::new(0.0, prices.into()));
+        let meter = Arc::new(CostMeter::new(0.0, prices.into(), CancellationToken::new()));
         let e = last(&catalog, Some(meter), false).await.unwrap_err();
         assert!(!should_fail_over(&e));
         assert_eq!(e.to_string(), crate::cost::COST_CAP_REACHED);
@@ -788,7 +789,7 @@ mod tests {
         );
         for stream in [false, true] {
             let prices = BTreeMap::from([("m".to_owned(), ModelPrice::new(1.0, 10.0))]);
-            let meter = Arc::new(CostMeter::new(100.0, prices));
+            let meter = Arc::new(CostMeter::new(100.0, prices, CancellationToken::new()));
             last(&catalog, Some(meter.clone()), stream).await.unwrap();
             let cost = meter.total_usd();
             assert!((cost - 10.0).abs() < 1e-9, "stream={stream}: {cost}");
@@ -822,7 +823,7 @@ mod tests {
         assert!(reply.unwrap().unwrap().usage_metadata.is_none());
 
         let prices = BTreeMap::from([("m".to_owned(), ModelPrice::new(1.0, 1.0))]);
-        let meter = Arc::new(CostMeter::new(1.0, prices));
+        let meter = Arc::new(CostMeter::new(1.0, prices, CancellationToken::new()));
         let metered = Metered {
             inner,
             label: "m".into(),

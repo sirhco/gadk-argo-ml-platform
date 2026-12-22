@@ -29,7 +29,11 @@ impl Chat {
             artifact_service: None,
             memory_service: None,
             plugin_config: PluginConfig {
-                plugins: vec![limits::plugin(&bundle.limits, true, Metrics::new(&name))],
+                plugins: vec![limits::plugin(
+                    &bundle.limits,
+                    true,
+                    Some(Metrics::new(&name)),
+                )],
                 ..Default::default()
             },
             auto_create_session: true,

@@ -94,7 +94,7 @@ fn router(
     // `run::drive` ends a run at its deadline and tells the client why.
     api.sse_write_timeout = Timeout::Disabled;
     api.plugin_config = PluginConfig {
-        plugins: vec![limits::plugin(limits, true, metrics.clone())],
+        plugins: vec![limits::plugin(limits, true, Some(metrics.clone()))],
         ..Default::default()
     };
     api.bind_host = addr.ip().to_string();

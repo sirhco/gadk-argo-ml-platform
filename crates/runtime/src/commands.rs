@@ -215,26 +215,29 @@ pub async fn experiment(
     let header = RootHeader::load(&agent_dir.join("agent.yaml"))?;
     let providers = telemetry::init(&header.name, LogOutput::Stderr).await?;
     let stop = CancellationToken::new();
-    let work = async {
-        let done = run_experiment(&plan, team, out, &stop).await;
-        telemetry::shutdown(&providers).await;
-        done
-    };
-    let signals = async {
-        first_signal.await;
-        let second_signal = shutdown_signal();
-        print_note(format_args!(
-            "stopping: no new model call starts, and those in progress have {} seconds; press Ctrl-C again to end at once, without a report",
-            INTERRUPT_GRACE.as_secs()
-        ));
-        stop.cancel();
-        second_signal.await;
-    };
-    tokio::select! {
-        done = work => done,
-        // Returning would wait for blocking work, such as sending telemetry.
-        () = signals => std::process::exit(EXIT_KILLED),
-    }
+    let stored = CancellationToken::new();
+    // On a task of its own, so that work which blocks this one does not hold up the signal.
+    tokio::spawn({
+        let (stop, stored) = (stop.clone(), stored.clone());
+        async move {
+            first_signal.await;
+            let second_signal = shutdown_signal();
+            stop.cancel();
+            if stored.is_cancelled() {
+                print_note("sending telemetry, then stopping; press Ctrl-C again to end at once");
+            } else {
+                print_note(format_args!(
+                    "stopping: no new model call starts, and those in progress have {} seconds; press Ctrl-C again to end at once, without a report",
+                    INTERRUPT_GRACE.as_secs()
+                ));
+            }
+            second_signal.await;
+            std::process::exit(EXIT_KILLED);
+        }
+    });
+    let done = run_experiment(&plan, team, out, &stop, &stored).await;
+    telemetry::shutdown(&providers).await;
+    done
 }
 
 /// The experiments in `folder`, without `.yaml`.
@@ -256,24 +259,26 @@ pub fn there_are(mut names: Vec<String>) -> String {
     format!("there are: {}", names.join(", "))
 }
 
+/// Cancels `stored` once the report is stored, or will not be.
 async fn run_experiment(
     plan: &ExperimentPlan,
     team: &Team,
     out: &Path,
     stop: &CancellationToken,
+    stored: &CancellationToken,
 ) -> Result<u8, Error> {
     print_result(format_args!(
         "{} runs, at most ${} in model calls; calls in progress when that is reached can go past it",
         plan.runs(),
         plan.max_cost_usd()
     ))?;
+    let ran = plan.run_until(team, out, stop, INTERRUPT_GRACE).await;
+    stored.cancel();
     let Outcome {
         report,
         record,
         warnings,
-    } = plan
-        .run_until(team, out, stop.cancelled(), INTERRUPT_GRACE)
-        .await?;
+    } = ran?;
     for warning in warnings {
         print_note(format_args!("warning: {warning}"));
     }

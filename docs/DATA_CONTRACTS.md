@@ -149,7 +149,7 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 | 2 | Something failed, or every run ended in an error, its own or a scorer's, so there is nothing to compare. In the second case the report is stored. |
 | 3 | The cost reached `max_cost_usd`; the partial report is stored |
 | 4 | A signal stopped it; the partial report is stored |
-| 130 | A second signal ended it at once; what was not stored yet is lost |
+| 130 | A second signal ended it at once; what was not stored yet is lost. A first signal that comes after the report is stored does not change the exit code, and a second one still ends the sending of telemetry. |
 
 **Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 15 seconds, for these and for sending telemetry; the default in Kubernetes is 30.
 
@@ -166,11 +166,11 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 | `judge`, `simulator` | The models that grade and play the user: `provider` and `model` by `models.yaml` name, fallbacks included |
 | `variants` | For each variant its `name`, `agent_file`, `prompts` (the version of each) and `models` (as for `judge`) |
 
-`inputs_sha256` covers the experiment file and its eval set, wherever they are, every file in the agent folder, `models.yaml`, `tools.yaml` and the OpenAPI documents it names. It does not depend on where the checkout is. It leaves out `experiments/` and `runs/` in the output folder, also when that is in the agent folder.
+`inputs_sha256` covers the experiment file and its eval set, wherever they are, every file in the agent folder except entries whose name starts with `..`, `models.yaml`, `tools.yaml` and the OpenAPI documents it names. It does not depend on where the checkout is. It leaves out `experiments/` and `runs/` in the output folder, also when that is in the agent folder.
 
 ## 4. Telemetry
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event records over OTLP/HTTP, when serving and in experiments. This variable, and those for a single signal such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, must be an http or https URL with a host, or the process ends with exit code 1. At exit, sending what is left takes at most 5 seconds; what the collector has not taken by then is lost, and a warning says so.
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event records over OTLP/HTTP. Experiments export them too, without the metrics below. This variable, and those for a single signal such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, must be an http or https URL with a host, or the process ends with exit code 1. At exit, sending what is left takes at most 5 seconds; what the collector has not taken by then is lost, and a warning says so.
 
 | Metric | Type | Labels |
 |---|---|---|
@@ -179,6 +179,8 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event rec
 | `agent.requests.shed` | Counter | `agent` |
 | `agent.limit.hits` | Counter | `agent`, `limit` |
 | `gen_ai.client.token.usage` | Histogram, tokens | `agent`, `gen_ai.token.type` (`input`, `output`) |
+
+Only a server records these. Experiments run agents with the same names, and must not raise the alerts of the served ones; their cost is in the run record.
 
 `outcome` is `ok`, `error`, `rejected` (the request was not valid) or `cancelled` (the client left). A run ended by a shutdown, or that broke off, is an `error`. The duration of a run does not include sending an answer that is complete. `agent.run.duration` has bucket boundaries on a scale of seconds, 60 among them. `output` tokens include thinking tokens.
 

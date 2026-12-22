@@ -25,7 +25,7 @@ struct RunLimits {
     /// By invocation ID. gadk calls `after_run_callback` however a run ends, also when its stream
     /// is dropped, so no entry outlives its run.
     runs: Mutex<HashMap<String, Run>>,
-    metrics: Metrics,
+    metrics: Option<Metrics>,
 }
 
 /// `limit reached: max_model_calls (20)`.
@@ -54,7 +54,9 @@ impl RunLimits {
         };
         match reached {
             Some((name, value)) => {
-                self.metrics.limit_hit(name);
+                if let Some(metrics) = &self.metrics {
+                    metrics.limit_hit(name);
+                }
                 Err(limit_message(name, value))
             }
             None => {
@@ -78,15 +80,18 @@ impl RunLimits {
         if let Some(run) = self.runs.lock().get_mut(invocation) {
             run.tokens = run.tokens.saturating_add(tokens);
         }
-        self.metrics.tokens("input", usage.prompt_token_count);
-        self.metrics.tokens("output", output_tokens(usage));
+        if let Some(metrics) = &self.metrics {
+            metrics.tokens("input", usage.prompt_token_count);
+            metrics.tokens("output", output_tokens(usage));
+        }
         Ok(())
     }
 }
 
 /// The plugin enforcing `limits` on every run. `check_time` is off in experiments, where the
-/// evaluator bounds a whole case.
-pub fn plugin(limits: &Limits, check_time: bool, metrics: Metrics) -> Plugin {
+/// evaluator bounds a whole case, and `metrics` is `None` there: the served agent has the same name,
+/// and its alerts must not count them.
+pub fn plugin(limits: &Limits, check_time: bool, metrics: Option<Metrics>) -> Plugin {
     enforce(Arc::new(RunLimits {
         max_calls: limits.max_model_calls,
         max_tokens: limits.max_total_tokens,
@@ -294,7 +299,7 @@ mod tests {
             max_tokens,
             timeout,
             runs: Mutex::new(HashMap::new()),
-            metrics: Metrics::new("test"),
+            metrics: None,
         }
     }
 

@@ -10,6 +10,7 @@ use std::time::Duration;
 use common::{TeamDir, main_model};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+use runtime::experiment::ExperimentPlan;
 
 /// Each data point as `name{label=value,...} count`.
 fn points(exporter: &InMemoryMetricExporter) -> BTreeSet<String> {
@@ -91,4 +92,37 @@ async fn runs_are_measured() {
     ] {
         assert!(got.contains(want), "{want} is not in {got:#?}");
     }
+
+    // An experiment with the same agent, which also reaches a limit, adds nothing.
+    t.write("models.yaml", &main_model("{text: hi}"))
+        .write(
+            "agents/bot/deploy.yaml",
+            "limits: {max_total_tokens: 1}\n",
+        )
+        .write(
+            "agents/bot/evals/s.yaml",
+            "name: s\ncases: [{id: c, turns: [hi, ho], expect: [{regex: '.'}]}]\n",
+        )
+        .write(
+            "agents/bot/agent.yaml",
+            "agent_class: LoopAgent\nname: bot\nsub_agents: [{config_path: w.yaml}]\n",
+        )
+        .write(
+            "agents/bot/w.yaml",
+            "name: w\nmodel: main\ninstruction: Go.\n",
+        )
+        .write(
+            "agents/bot/experiments/x.yaml",
+            "set: ../evals/s.yaml\nmax_cost_usd: 1\njudge: main\nvariants: [{name: a}, {name: b}]\n",
+        );
+    let team = t.team();
+    let path = t.agent_dir().join("experiments/x.yaml");
+    let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
+        .await
+        .unwrap();
+    let o = plan.run(&team, &t.dir.path().join("out")).await.unwrap();
+    let error = o.report.report.variants[0].runs[0].transcript.error.clone();
+    assert!(error.unwrap().contains("max_total_tokens"));
+    provider.force_flush().unwrap();
+    assert_eq!(points(&exporter), got);
 }

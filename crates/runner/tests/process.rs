@@ -590,9 +590,13 @@ fn an_experiment_prints_results_on_stdout_and_logs_on_stderr() {
         let line: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
         assert_eq!(line["agent"], "bot");
     }
-    let paths: Vec<_> = posts.try_iter().map(|(path, _)| path).collect();
-    for path in ["/v1/traces", "/v1/metrics"] {
-        assert!(paths.iter().any(|p| p == path), "{path}: {paths:?}");
+    let posts: Vec<_> = posts.try_iter().collect();
+    assert!(posts.iter().any(|(path, _)| path == "/v1/traces"));
+    // An experiment must not count for the alerts of the served agent.
+    for name in ["gen_ai.client.token.usage", "agent."] {
+        let has = |body: &[u8]| body.windows(name.len()).any(|w| w == name.as_bytes());
+        let mut metrics = posts.iter().filter(|(path, _)| path == "/v1/metrics");
+        assert!(!metrics.any(|(_, body)| has(body)), "{name}");
     }
 }
 
@@ -715,6 +719,65 @@ fn a_signal_stops_an_experiment_and_stores_a_partial_report() {
             "{stdout}"
         );
     }
+}
+
+#[test]
+fn no_run_starts_after_a_signal_during_the_setup() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // The setup asks Git for its state, twice.
+    let bin = tempfile::tempdir().unwrap();
+    let git = bin.path().join("git");
+    std::fs::write(&git, "#!/bin/sh\n/bin/sleep 0.5\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The order in which the signal and the runs come is not left to chance.
+    for _ in 0..5 {
+        let dir = experiment("{text: hi}", "1");
+        let mut c = run_experiment(dir.path(), "x");
+        let mut child = c.env("PATH", bin.path()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut stdout = String::new();
+        out.read_line(&mut stdout).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        signal(child.id(), "-INT");
+        out.read_to_string(&mut stdout).unwrap();
+        let ran = child.wait_with_output().unwrap();
+        let stderr = text(ran.stderr);
+        assert_eq!(ran.status.code(), Some(4), "{stdout}{stderr}");
+        assert!(stdout.contains("cost: $0.0000\n"), "{stdout}");
+        let reports = std::fs::read_dir(dir.path().join("out/experiments")).unwrap();
+        let report = reports.map(|e| e.unwrap().path()).next().unwrap();
+        let report: Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+        for variant in report["report"]["variants"].as_array().unwrap() {
+            // A run that had started would say at which turn it stopped.
+            assert_eq!(variant["runs"][0]["transcript"]["error"], "interrupted");
+        }
+    }
+}
+
+#[test]
+fn a_signal_after_the_report_is_stored_does_not_say_that_it_is_lost() {
+    let dir = experiment("{text: hi}", "1");
+    let collector = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", collector.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let _open: Vec<_> = collector.incoming().collect();
+    });
+    let mut c = run_experiment(dir.path(), "x");
+    let mut child = c.env("OTEL_EXPORTER_OTLP_ENDPOINT", url).spawn().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.starts_with("report: ") {
+        line.clear();
+        assert_ne!(out.read_line(&mut line).unwrap(), 0);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    signal(child.id(), "-INT");
+    let ran = child.wait_with_output().unwrap();
+    let stderr = text(ran.stderr);
+    assert_eq!(ran.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("without a report"), "{stderr}");
+    assert!(stderr.contains("sending telemetry"), "{stderr}");
 }
 
 #[test]

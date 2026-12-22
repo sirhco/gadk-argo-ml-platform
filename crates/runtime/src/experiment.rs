@@ -24,11 +24,10 @@ use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentBundle, LoadOptions, RootHeader, Team, agent_file};
-use crate::config::{DeployFile, ExperimentFile, Limits, ToolsFile, VariantEntry, dir_of};
+use crate::config::{ExperimentFile, Limits, ToolsFile, VariantEntry, dir_of};
 use crate::cost::{CostMeter, INTERRUPTED};
 use crate::error::{Error, Problem, Problems};
 use crate::limits;
-use crate::metrics::Metrics;
 use crate::models::ModelOptions;
 use crate::telemetry::hex;
 use crate::tools::EndpointKind;
@@ -45,7 +44,6 @@ pub struct ExperimentPlan {
     set: EvalSet,
     judge: String,
     simulator: String,
-    limits: Limits,
     prices: BTreeMap<String, ModelPrice>,
     variants: Vec<LoadOptions>,
     /// The files read by now, for the hash.
@@ -187,7 +185,6 @@ impl ExperimentPlan {
             path: path.to_path_buf(),
             name,
             agent_dir: agent_dir.to_path_buf(),
-            limits: DeployFile::load(agent_dir)?.limits,
             file,
             set,
             judge,
@@ -209,25 +206,31 @@ impl ExperimentPlan {
 
     /// Runs every variant and stores the report and its run record in `out`.
     pub async fn run(&self, team: &Team, out: &Path) -> Result<Outcome, Error> {
-        let never = std::future::pending();
-        self.run_until(team, out, never, Duration::ZERO).await
+        let never = CancellationToken::new();
+        self.run_until(team, out, &never, Duration::ZERO).await
     }
 
-    /// Like [`run`](Self::run), until `interrupt` completes. From then on no run and no model call
-    /// starts. Runs in progress get `grace` to finish what they are doing and are then given up.
+    /// Like [`run`](Self::run), until `stop` is cancelled. From then on no run and no model call starts,
+    /// because each checks `stop` before it does, also when that was during the setup. Runs in progress get `grace` to finish what they are doing and are then given up.
     /// Everything that finished is stored.
     pub async fn run_until(
         &self,
         team: &Team,
         out: &Path,
-        interrupt: impl Future<Output = ()>,
+        stop: &CancellationToken,
         grace: Duration,
     ) -> Result<Outcome, Error> {
         let (store, written) = open_output(out)?;
-        let meter = Arc::new(CostMeter::new(self.file.max_cost_usd, self.prices.clone()));
+        let meter = Arc::new(CostMeter::new(
+            self.file.max_cost_usd,
+            self.prices.clone(),
+            stop.clone(),
+        ));
         let (git_commit, git_dirty, warnings) = git_state("git", &self.agent_dir);
         let inputs_sha256 = self.hash_inputs(team, &written)?;
 
+        // Every variant has these limits: they are the folder's.
+        let mut limits = Limits::default();
         let mut agents: BTreeMap<&str, Arc<dyn Agent>> = BTreeMap::new();
         let mut variants = Vec::new();
         let mut records = Vec::new();
@@ -238,6 +241,7 @@ impl ExperimentPlan {
                 ..options.clone()
             };
             let bundle = AgentBundle::load(&self.agent_dir, team, &options).await?;
+            limits = bundle.limits;
             records.push(VariantRecord {
                 name: entry.name.clone(),
                 agent_file: options.file,
@@ -256,7 +260,7 @@ impl ExperimentPlan {
         }
 
         let model_options = ModelOptions {
-            max_output_tokens: self.limits.max_output_tokens_per_call,
+            max_output_tokens: limits.max_output_tokens_per_call,
             meter: Some(meter.clone()),
             stand_ins: false,
         };
@@ -276,12 +280,12 @@ impl ExperimentPlan {
         let evaluator = Evaluator::new(judge)
             .user_simulator(simulator)
             .run_timeout(
-                self.limits
+                limits
                     .run_timeout()
                     .saturating_mul(turns.max().unwrap_or(1)),
             )
             .plugin_config(PluginConfig {
-                plugins: vec![limits::plugin(&self.limits, false, Metrics::new(&agent))],
+                plugins: vec![limits::plugin(&limits, false, None)],
                 ..Default::default()
             });
         let jobs = Jobs {
@@ -293,13 +297,11 @@ impl ExperimentPlan {
                 .iter()
                 .filter_map(|v| agents.get(v.name.as_str()).cloned())
                 .collect(),
-            stop: CancellationToken::new(),
+            stop,
             give_up: CancellationToken::new(),
         };
         let interruption = async {
-            interrupt.await;
-            meter.interrupt();
-            jobs.stop.cancel();
+            stop.cancelled().await;
             tokio::time::sleep(grace).await;
             jobs.give_up.cancel();
             std::future::pending::<Infallible>().await
@@ -371,7 +373,7 @@ struct Jobs<'a> {
     /// One for each variant.
     agents: Vec<Arc<dyn Agent>>,
     /// Start no more.
-    stop: CancellationToken,
+    stop: &'a CancellationToken,
     /// Drop those in progress.
     give_up: CancellationToken,
 }
@@ -588,6 +590,11 @@ fn collect_files(dir: &Path, name: &Path, skip: &[PathBuf], out: &mut Inputs) ->
     }
     for entry in std::fs::read_dir(dir).map_err(|e| Problem::new(dir, e))? {
         let entry = entry.map_err(|e| Problem::new(dir, e))?;
+        // The copies in a Kubernetes ConfigMap volume. Their names change with every update, and the
+        // links beside them lead to the files in use.
+        if entry.file_name().as_encoded_bytes().starts_with(b"..") {
+            continue;
+        }
         let (path, name) = (entry.path(), name.join(entry.file_name()));
         if path.is_dir() {
             collect_files(&path, &name, skip, out)?;

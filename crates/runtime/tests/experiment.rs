@@ -12,6 +12,7 @@ use gadk_eval_monitor::ReportStore;
 use runtime::Error;
 use runtime::agent::Team;
 use runtime::experiment::{ExperimentPlan, Outcome};
+use tokio_util::sync::CancellationToken;
 
 const SET: &str = "name: s\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n";
 
@@ -211,6 +212,36 @@ async fn run_limits_apply() {
         assert!(error.contains(want), "{limits}: {error}");
         assert_eq!(calls, want_calls, "{limits}");
     }
+}
+
+#[tokio::test]
+async fn the_limits_are_those_of_the_files_at_the_start_of_the_run() {
+    let t = team(
+        &main_model("{text: again}"),
+        "max_cost_usd: 1\njudge: main\nvariants: [{name: a}, {name: b}]\n",
+    );
+    t.write(
+        "agents/bot/agent.yaml",
+        "agent_class: LoopAgent\nname: bot\nmax_iterations: 5\nsub_agents: [{config_path: worker.yaml}]\n",
+    );
+    t.write(
+        "agents/bot/worker.yaml",
+        "name: worker\nmodel: main\ninstruction: Go on.\n",
+    );
+    let team = t.team();
+    let path = t.agent_dir().join("experiments/x.yaml");
+    let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
+        .await
+        .unwrap();
+    t.write(
+        "agents/bot/deploy.yaml",
+        "limits: {max_model_calls: 2, max_output_tokens_per_call: 7}\n",
+    );
+    let o = plan.run(&team, &t.dir.path().join("out")).await.unwrap();
+    let error = run_error(&o, 0);
+    assert!(error.contains("max_model_calls (2)"), "{error}");
+    let main = team.models.fake("main").unwrap();
+    assert_eq!(main.max_output_tokens(), [7; 4]);
 }
 
 const SPEC: &str = "openapi: 3.0.0\ninfo: {title: Orders, version: '1'}\npaths:\n  /orders/{id}:\n    get:\n      \
@@ -489,6 +520,9 @@ async fn the_hash_covers_every_input_and_no_output() {
     assert_eq!(hash(&shared(SET, "")).await, first, "another location");
     assert_ne!(hash(&shared(&SET.replace("hi", "ho"), "")).await, first);
     assert_ne!(hash(&shared(SET, "# x\n")).await, first);
+    // The copies that a Kubernetes ConfigMap volume keeps, and changes without a new content.
+    t.write("agents/bot/..2026_12_21/agent.yaml", "x");
+    assert_eq!(hash(&t).await, first, "copies are not inputs");
     t.write("specs/orders.yaml", &SPEC.replace("Finds", "Gets"));
     assert_ne!(hash(&t).await, first);
 }
@@ -604,6 +638,30 @@ async fn a_missing_judge_or_simulator_key_is_found_before_any_call() {
 }
 
 #[tokio::test]
+async fn nothing_starts_after_an_interruption() {
+    let t = team(
+        &main_model("{text: a}"),
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    for _ in 0..10 {
+        let team = t.team();
+        let path = t.agent_dir().join("experiments/x.yaml");
+        let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
+            .await
+            .unwrap();
+        let out = t.dir.path().join("out");
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let done = plan.run_until(&team, &out, &stop, Duration::ZERO);
+        let o = done.await.unwrap();
+        assert!(o.record.interrupted);
+        assert_eq!(calls(&team, "main"), 0);
+        // A run that had started would say at which turn it stopped.
+        assert_eq!([run_error(&o, 0), run_error(&o, 1)], ["interrupted"; 2]);
+    }
+}
+
+#[tokio::test]
 async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
     // Runs 1 to 3 finish, 4 to 7 hang, and there is no slot for the others.
     let t = team(
@@ -617,13 +675,16 @@ async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
         .unwrap();
     let out = t.dir.path().join("out");
     let main = team.models.fake("main").unwrap();
+    let stop = CancellationToken::new();
     let busy = async {
         while main.calls() < 7 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        stop.cancel();
     };
     let grace = Duration::from_millis(100);
-    let done = plan.run_until(&team, &out, busy, grace);
+    let run = plan.run_until(&team, &out, &stop, grace);
+    let done = async { tokio::join!(run, busy).0 };
     let o = tokio::time::timeout(Duration::from_secs(30), done)
         .await
         .unwrap()
