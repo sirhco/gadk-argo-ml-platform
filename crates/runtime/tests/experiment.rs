@@ -5,6 +5,7 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use common::{TeamDir, main_model};
 use gadk_eval_monitor::ReportStore;
@@ -600,4 +601,49 @@ async fn a_missing_judge_or_simulator_key_is_found_before_any_call() {
         assert_eq!(e.to_string(), want);
         assert_eq!(calls(&team, "main"), 0);
     }
+}
+
+#[tokio::test]
+async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
+    // Runs 1 to 3 finish, 4 to 7 hang, and there is no slot for the others.
+    let t = team(
+        &main_model("{text: a}, {text: b}, {text: c}, {hang: true}"),
+        "runs: 10\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    let team = t.team();
+    let path = t.agent_dir().join("experiments/x.yaml");
+    let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
+        .await
+        .unwrap();
+    let out = t.dir.path().join("out");
+    let main = team.models.fake("main").unwrap();
+    let busy = async {
+        while main.calls() < 7 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let grace = Duration::from_millis(100);
+    let done = plan.run_until(&team, &out, busy, grace);
+    let o = tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(main.calls(), 7);
+    assert!(o.record.interrupted && !o.record.cost_cap_reached);
+    // Three known calls, and four whose cost is estimated.
+    assert_eq!(o.record.estimated_calls, 4);
+    let [a, b] = &o.report.report.variants[..] else {
+        panic!("two variants");
+    };
+    let numbers: Vec<_> = a.runs.iter().map(|r| r.run).collect();
+    assert_eq!(numbers, (1..=10).collect::<Vec<_>>());
+    let finished = |r: &&gadk_eval::CaseRun| r.transcript.error.is_none();
+    assert_eq!(a.runs.iter().filter(finished).count(), 3);
+    assert_eq!(b.runs.len(), 10);
+    for run in a.runs.iter().chain(&b.runs).filter(|r| !finished(r)) {
+        assert_eq!(run.transcript.error.as_deref(), Some("interrupted"));
+    }
+    assert!(out.join("experiments").join(&o.record.report).is_file());
+    let text = std::fs::read_to_string(out.join("runs").join(&o.record.report)).unwrap();
+    assert!(text.contains("\"interrupted\": true"), "{text}");
 }

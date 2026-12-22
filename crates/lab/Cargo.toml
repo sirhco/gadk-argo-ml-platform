@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 runtime.workspace = true
 clap.workspace = true
+granit-parser.workspace = true
 tokio.workspace = true
 gadk-prompts.workspace = true
 

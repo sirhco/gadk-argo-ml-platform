@@ -14,9 +14,11 @@ use gadk_prompts::DEFAULT_REFRESH_INTERVAL;
 use gadk_server::authn::{GoogleOidcConfig, google_oidc};
 use gadk_server::lifecycle::shutdown_signal;
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentBundle, LoadOptions, RootHeader, Team};
 use crate::config::{AuthType, PlatformFile, Provider, read_yaml};
+use crate::cost::{COST_CAP_REACHED, INTERRUPTED};
 use crate::error::Error;
 use crate::experiment::{ExperimentPlan, Outcome};
 use crate::serve::{ServeConfig, serve};
@@ -28,15 +30,28 @@ use crate::{sessions, telemetry};
 pub const EXIT_COST_CAP: u8 = 3;
 /// The exit code of an experiment in which every run failed.
 const EXIT_FAILED: u8 = 2;
+/// The exit code of an experiment that a signal stopped, with a partial report.
+const EXIT_INTERRUPTED: u8 = 4;
+/// The exit code after a second signal, with no report: what a shell gives for Ctrl-C.
+const EXIT_KILLED: i32 = 130;
+/// How long the runs in progress may go on after a signal. Kubernetes allows 30 seconds in all.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 
-/// Prints a line of results. A reader that has left, as in `… | head -1`, is not an error, because
-/// the work behind the result is done or must still be finished.
-pub fn print_result(line: impl std::fmt::Display) -> Result<(), Error> {
+/// Whether anyone still reads stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    Present,
+    /// It has left, as in `… | head -1`.
+    Gone,
+}
+
+/// Prints a line of results. A reader that has left is not an error, because the work behind the
+/// result is done or must still be finished. A loop that costs money for each line must stop.
+pub fn print_result(line: impl std::fmt::Display) -> Result<Reader, Error> {
     match writeln!(std::io::stdout().lock(), "{line}") {
-        Err(e) if e.kind() != ErrorKind::BrokenPipe => {
-            Err(Error::Runtime(format!("writing to stdout: {e}")))
-        }
-        _ => Ok(()),
+        Ok(()) => Ok(Reader::Present),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(Reader::Gone),
+        Err(e) => Err(Error::Runtime(format!("writing to stdout: {e}"))),
     }
 }
 
@@ -172,28 +187,81 @@ async fn start(
     served
 }
 
-/// Runs an experiment, printing what it will do and what came out. Returns the exit code.
+/// Runs an experiment, printing what it will do and what came out. Returns the exit code. The
+/// first signal stops it with a partial report, and a second one ends the process.
 pub async fn experiment(
     team: &Team,
     agent_dir: &Path,
     name: &str,
     out: &Path,
 ) -> Result<u8, Error> {
+    let folder = agent_dir.join("experiments");
     if name.contains(['/', '\\']) || name.contains("..") {
         return Err(Error::Setup(format!(
-            "experiment {name:?}: must be the name of a file in experiments/, without .yaml"
+            "experiment {name:?}: must be the name of a file in experiments/, without .yaml; {}",
+            there_are(experiment_names(&folder))
         )));
     }
-    let path = agent_dir.join("experiments").join(format!("{name}.yaml"));
+    let path = folder.join(format!("{name}.yaml"));
+    if !path.is_file() {
+        return Err(Error::Setup(format!(
+            "no experiment {name:?}: {} does not exist; {}",
+            path.display(),
+            there_are(experiment_names(&folder))
+        )));
+    }
     let plan = ExperimentPlan::load(agent_dir, team, &path).await?;
+    let first_signal = shutdown_signal();
     let header = RootHeader::load(&agent_dir.join("agent.yaml"))?;
     let providers = telemetry::init(&header.name, LogOutput::Stderr).await?;
-    let done = run_experiment(&plan, team, out).await;
-    telemetry::shutdown(&providers).await;
-    done
+    let stop = CancellationToken::new();
+    let work = async {
+        let done = run_experiment(&plan, team, out, &stop).await;
+        telemetry::shutdown(&providers).await;
+        done
+    };
+    let signals = async {
+        first_signal.await;
+        let second_signal = shutdown_signal();
+        print_note(format_args!(
+            "stopping: no new model call starts, and those in progress have {} seconds; press Ctrl-C again to end at once, without a report",
+            INTERRUPT_GRACE.as_secs()
+        ));
+        stop.cancel();
+        second_signal.await;
+    };
+    tokio::select! {
+        done = work => done,
+        // Returning would wait for blocking work, such as sending telemetry.
+        () = signals => std::process::exit(EXIT_KILLED),
+    }
 }
 
-async fn run_experiment(plan: &ExperimentPlan, team: &Team, out: &Path) -> Result<u8, Error> {
+/// The experiments in `folder`, without `.yaml`.
+fn experiment_names(folder: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let names = entries.filter(|e| e.path().is_file()).filter_map(|e| {
+        let name = e.file_name().into_string().ok()?;
+        name.strip_suffix(".yaml").map(str::to_owned)
+    });
+    names.collect()
+}
+
+/// Lists names for a message about one that does not exist.
+pub fn there_are(mut names: Vec<String>) -> String {
+    if names.is_empty() {
+        return "there are none".to_owned();
+    }
+    names.sort();
+    format!("there are: {}", names.join(", "))
+}
+
+async fn run_experiment(
+    plan: &ExperimentPlan,
+    team: &Team,
+    out: &Path,
+    stop: &CancellationToken,
+) -> Result<u8, Error> {
     print_result(format_args!(
         "{} runs, at most ${} in model calls; calls in progress when that is reached can go past it",
         plan.runs(),
@@ -203,17 +271,22 @@ async fn run_experiment(plan: &ExperimentPlan, team: &Team, out: &Path) -> Resul
         report,
         record,
         warnings,
-    } = plan.run(team, out).await?;
+    } = plan
+        .run_until(team, out, stop.cancelled(), INTERRUPT_GRACE)
+        .await?;
     for warning in warnings {
         print_note(format_args!("warning: {warning}"));
     }
-    let nothing_scored = first_error_if_all_failed(&report);
-    if let Some(cause) = &nothing_scored {
-        print_note(format_args!(
-            "warning: every run failed, so nothing was compared; the first: {cause}"
-        ));
+    for line in failures(&report) {
+        print_note(format_args!("warning: {line}"));
     }
-    if record.cost_cap_reached {
+    let nothing_scored = report.variant_stats().iter().all(|v| v.errors == v.runs);
+    if nothing_scored {
+        print_note("warning: every run failed, so nothing was compared");
+    }
+    if record.interrupted {
+        print_note("stopped: interrupted, so the report is partial");
+    } else if record.cost_cap_reached {
         print_note("stopped: the cost reached max_cost_usd, so the report is partial");
     }
     let estimate = match record.estimated_calls {
@@ -227,25 +300,133 @@ async fn run_experiment(plan: &ExperimentPlan, team: &Team, out: &Path) -> Resul
     ))?;
     let stored = out.join("experiments").join(&record.report);
     print_result(format_args!("report: {}", stored.display()))?;
-    Ok(if record.cost_cap_reached {
+    Ok(if record.interrupted {
+        EXIT_INTERRUPTED
+    } else if record.cost_cap_reached {
         EXIT_COST_CAP
-    } else if nothing_scored.is_some() {
+    } else if nothing_scored {
         EXIT_FAILED
     } else {
         0
     })
 }
 
-/// The first run's error, when every run has an error of its own or of a scorer.
-fn first_error_if_all_failed(report: &ExperimentReport) -> Option<String> {
-    let stats = report.variant_stats();
-    if stats.iter().any(|v| v.errors < v.runs) {
-        return None;
+/// One line for each variant with failed runs: how many, and why the first one failed. A run fails
+/// by an error of its own or of a scorer.
+fn failures(report: &ExperimentReport) -> Vec<String> {
+    let mut out = Vec::new();
+    for variant in &report.report.variants {
+        let mut errors = variant.runs.iter().filter_map(|run| {
+            let failed = |s: &&ScoreResult| s.outcome == ScoreOutcome::Error;
+            let scorer = || run.scores.iter().find(failed).map(|s| &s.rationale);
+            let error = run.transcript.error.as_ref().or_else(scorer)?;
+            Some((run, error))
+        });
+        if let Some((run, error)) = errors.next() {
+            out.push(format!(
+                "variant {:?}: {} of {} runs failed; the first (case {:?}, run {}): {}",
+                variant.name,
+                1 + errors.count(),
+                variant.runs.len(),
+                run.case,
+                run.run,
+                cause(error)
+            ));
+        }
     }
-    let run = report.report.variants.iter().flat_map(|v| &v.runs).next()?;
-    let scorer = || {
-        let failed = |s: &&ScoreResult| s.outcome == ScoreOutcome::Error;
-        run.scores.iter().find(failed).map(|s| s.rationale.clone())
-    };
-    run.transcript.error.clone().or_else(scorer)
+    out
+}
+
+/// What an error text says, without repeating it: providers, tools and judges quote messages in
+/// theirs. Only fixed texts and status codes come out.
+fn cause(error: &str) -> String {
+    let after = |marker: &str| error.split_once(marker).map(|(_, rest)| rest);
+    for known in [COST_CAP_REACHED, "replied without token counts"] {
+        if error.contains(known) {
+            return match known {
+                COST_CAP_REACHED => known.to_owned(),
+                _ => format!("a model {known}, so its cost and tokens are unknown"),
+            };
+        }
+    }
+    for limit in ["max_model_calls", "max_total_tokens"] {
+        if after("limit reached: ").is_some_and(|rest| rest.starts_with(limit)) {
+            return format!("limit reached: {limit}");
+        }
+    }
+    for marker in ["model API error ", "OpenAI API error: ", "(status "] {
+        let code = after(marker).and_then(|rest| rest.get(..3));
+        if let Some(code) = code.filter(|c| c.bytes().all(|b| b.is_ascii_digit())) {
+            return format!("model API error {code}");
+        }
+    }
+    for (marker, what) in [
+        (
+            "run timed out after ",
+            "the run took longer than run_timeout_seconds allows",
+        ),
+        ("judge timed out after ", "the judge did not answer in time"),
+        (
+            "unparseable judge reply",
+            "the judge's reply had the wrong form",
+        ),
+        (
+            "state key does not exist",
+            "a placeholder in an instruction has no value in the session state",
+        ),
+    ] {
+        if error.contains(marker) {
+            return what.to_owned();
+        }
+    }
+    if error == INTERRUPTED || error.ends_with(&format!(": {INTERRUPTED}")) {
+        return INTERRUPTED.to_owned();
+    }
+    "see the error in the report, which can quote messages".to_owned()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cause_never_repeats_foreign_text() {
+        for (error, want) in [
+            (
+                "turn 1: model API error 429 : secret",
+                "model API error 429",
+            ),
+            ("turn 1: model API error 12x secret", "see the error"),
+            (
+                "openai: call failed: OpenAI API error: 401 secret",
+                "model API error 401",
+            ),
+            (
+                "judge model error: anthropicmodel: api error (status 529) [type=x]: secret",
+                "model API error 529",
+            ),
+            (
+                "turn 2: limit reached: max_total_tokens (30)",
+                "limit reached: max_total_tokens",
+            ),
+            ("turn 2: limit reached: secret (30)", "see the error"),
+            (
+                "cost cap reached: max_cost_usd",
+                "cost cap reached: max_cost_usd",
+            ),
+            ("run timed out after 1s", "run_timeout_seconds"),
+            ("unparseable judge reply: secret", "wrong form"),
+            ("turn 1: interrupted", "interrupted"),
+            ("error tool \"x\" secret", "see the error"),
+            (
+                "model \"secret\" replied without token counts, so",
+                "without token counts",
+            ),
+        ] {
+            let got = cause(error);
+            assert!(got.contains(want), "{error}: {got}");
+            assert!(!got.contains("secret"), "{error}: {got}");
+        }
+    }
 }

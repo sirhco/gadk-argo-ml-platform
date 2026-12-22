@@ -2321,6 +2321,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "gadk-prompts",
+ "granit-parser",
  "runtime",
  "serde_json",
  "tempfile",

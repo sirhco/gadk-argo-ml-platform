@@ -52,12 +52,14 @@ agents/my-bot/
 |---|---|
 | `lab new <agent>` | Create an agent folder |
 | `lab validate [agent]` | Check one agent or all, without calling anything |
-| `lab run <agent> [message]` | Send one message, or chat |
-| `lab experiment <agent> <name>` | Compare variants and store a report |
+| `lab run <agent> [message] [--live-tools]` | Send one message, or chat |
+| `lab experiment <agent> <name> [--out <folder>]` | Compare variants and store a report. Ctrl-C stops it and keeps what has finished. |
 | `lab prompt save <agent> <prompt> --file <path> [--label production]` | Add a prompt version |
-| `lab serve <agent>` | Serve on this machine |
+| `lab serve <agent> [--live-tools] [--listen <address>]` | Serve on this machine |
 
-Exit codes: 0 success, 1 invalid input, 2 failure while running, 3 stopped by the cost cap.
+`lab run` and `lab serve` use the test endpoints of tools, unless given `--live-tools`.
+
+Exit codes: 0 success, 1 invalid input, 2 failure while running, 3 stopped by the cost cap, 4 stopped by a signal with a partial report.
 
 ## Call a served agent
 

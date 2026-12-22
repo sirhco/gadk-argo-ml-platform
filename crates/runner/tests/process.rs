@@ -491,7 +491,7 @@ fn an_experiment_that_cannot_run_or_score_says_why() {
             "x",
             2,
             "estimate for 2 calls",
-            "every run failed, so nothing was compared; the first: ",
+            "every run failed, so nothing was compared",
         ),
         (&capped, "x", 3, "report: ", "stopped: the cost reached"),
         (&good, "../experiments/x", 1, "", "experiment \"../exp"),
@@ -547,4 +547,80 @@ fn validate_names_a_missing_folder() {
     let err = text(out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("/bot: no such folder"), "{err}");
+}
+
+#[test]
+fn a_signal_stops_an_experiment_and_stores_a_partial_report() {
+    for name in ["-INT", "-TERM"] {
+        // Two calls a run: the first run needs none after the signal, the others do.
+        let dir = experiment("{text: hi, delay_ms: 1500}", "1");
+        std::fs::write(
+            dir.path().join("bot/evals/s.yaml"),
+            "name: s\ncases:\n  - {id: short, turns: [hi], expect: [{regex: '.'}]}\n  - {id: long, turns: [hi, ho], expect: [{regex: '.'}]}\n",
+        )
+        .unwrap();
+        let mut running = run_experiment(dir.path(), "x").spawn().unwrap();
+        let mut out = BufReader::new(running.stdout.take().unwrap());
+        let mut stdout = String::new();
+        out.read_line(&mut stdout).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        signal(running.id(), name);
+        out.read_to_string(&mut stdout).unwrap();
+        let ran = running.wait_with_output().unwrap();
+        let stderr = text(ran.stderr);
+        assert_eq!(ran.status.code(), Some(4), "{stdout}{stderr}");
+        assert!(
+            stderr.contains("interrupted, so the report is partial"),
+            "{stderr}"
+        );
+        let read = |folder: &str| -> Value {
+            let folder = std::fs::read_dir(dir.path().join("out").join(folder)).unwrap();
+            let path = folder.map(|e| e.unwrap().path()).next().unwrap();
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let record = read("runs");
+        assert_eq!(record["interrupted"], true);
+        // Four calls of 15 tokens, one for each run, and none after the signal.
+        assert!(
+            (record["total_cost_usd"].as_f64().unwrap() - 60e-6).abs() < 1e-12,
+            "{record}"
+        );
+        let report = read("experiments");
+        for variant in report["report"]["variants"].as_array().unwrap() {
+            let runs = &variant["runs"];
+            assert!(runs[0]["transcript"]["error"].is_null(), "{runs}");
+            assert_eq!(runs[0]["scores"][0]["outcome"], "pass");
+            let error = runs[1]["transcript"]["error"].as_str().unwrap();
+            assert!(error.contains("interrupted"), "{error}");
+        }
+        assert!(
+            stdout.contains("1/1 (100%)") && stdout.contains("report: "),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn the_first_error_of_each_variant_is_named_without_its_text() {
+    let dir = experiment("", "1");
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "models.yaml",
+        "models:\n  main: {provider: fake, model: f, price: {input: 1, output: 1}}\n  bad: {provider: fake, model: g, price: {input: 1, output: 1}, replies: [{error: {code: 503, message: private-text}}]}\n",
+    );
+    write(
+        "bot/experiments/x.yaml",
+        "set: ../evals/s.yaml\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b, model: bad}]\n",
+    );
+    let ran = output(run_experiment(dir.path(), "x"));
+    let (stdout, stderr) = (text(ran.stdout), text(ran.stderr));
+    assert_eq!(ran.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "variant \"b\": 1 of 1 runs failed; the first (case \"c\", run 1): model API error 503"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("variant \"a\""), "{stderr}");
+    assert!(!stderr.contains("private-text") && !stdout.contains("private-text"));
 }

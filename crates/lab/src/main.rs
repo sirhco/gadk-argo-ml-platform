@@ -1,21 +1,22 @@
 //! `lab`: create, check, try, compare and serve agents from a team folder.
 
+mod chat;
 mod new;
+mod prompt;
 
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use gadk_prompts::{FileStore, Label, NewVersion, PromptStore as _};
 use runtime::agent::{AgentBundle, LoadOptions};
 use runtime::chat::Chat;
-use runtime::commands::{print_note, print_result};
+use runtime::commands::{print_note, print_result, there_are};
 use runtime::tools::EndpointKind;
 use runtime::validate::validate;
 use runtime::{Error, commands};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::BufReader;
 
 #[derive(Parser)]
 #[command(name = "lab", version, about = "Build and compare agents")]
@@ -27,12 +28,21 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Create an agent folder.
-    New { agent: String },
+    New {
+        /// Its name: lowercase letters, digits and '-', starting with a letter, at most 40 characters.
+        /// In agent.yaml each '-' becomes '_'.
+        agent: String,
+    },
     /// Check one agent, or all of them.
-    Validate { agent: Option<String> },
+    Validate {
+        /// A folder in agents/; without it, all of them.
+        agent: Option<String>,
+    },
     /// Send one message, or chat until end of input.
     Run {
+        /// The agent's folder in agents/.
         agent: String,
+        /// The message; without it, each line of input is one.
         message: Option<String>,
         /// Use the tools' live endpoints instead of their test endpoints.
         #[arg(long)]
@@ -40,16 +50,20 @@ enum Command {
     },
     /// Serve an agent on this machine.
     Serve {
+        /// The agent's folder in agents/.
         agent: String,
         /// Use the tools' live endpoints instead of their test endpoints.
         #[arg(long)]
         live_tools: bool,
+        /// A loopback address, because there is no authentication.
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
     },
-    /// Compare variants of an agent.
+    /// Compare variants of an agent. Ctrl-C stops it and stores a partial report.
     Experiment {
+        /// The agent's folder in agents/.
         agent: String,
+        /// A file in the agent's experiments/, without .yaml.
         name: String,
         /// Where to store the report [default: .lab/reports in the team folder].
         #[arg(long)]
@@ -66,7 +80,10 @@ enum Command {
 enum PromptCommand {
     /// Add a version of a prompt.
     Save {
+        /// The agent's folder in agents/.
         agent: String,
+        /// The prompt's name: lowercase letters, digits, '.', '_' and '-', starting with a letter or
+        /// digit, no '/'. A new name makes a new prompt.
         prompt: String,
         /// The file with the prompt's text.
         #[arg(long)]
@@ -96,7 +113,7 @@ async fn run(command: Command) -> Result<u8, Error> {
     let cwd = std::env::current_dir().map_err(Error::runtime)?;
     let root = team_root(&cwd);
     if let Command::New { agent } = &command {
-        new::create(&cwd, root.as_deref(), agent).await?;
+        new::new_agent(&cwd, root.as_deref(), agent).await?;
         return Ok(0);
     }
     let root = root.ok_or_else(|| {
@@ -110,7 +127,14 @@ async fn run(command: Command) -> Result<u8, Error> {
         Command::Validate { agent } => {
             let agents = match agent {
                 Some(a) => vec![a],
-                None => agent_names(&root)?,
+                None => {
+                    let names = agent_names(&root)?;
+                    if names.is_empty() {
+                        let dir = root.join("agents");
+                        return Err(Error::Setup(format!("no agents in {}", dir.display())));
+                    }
+                    names
+                }
             };
             let dirs = agents
                 .iter()
@@ -129,7 +153,17 @@ async fn run(command: Command) -> Result<u8, Error> {
         } => {
             let options = LoadOptions::new(endpoints(live_tools));
             let bundle = AgentBundle::load(&agent_dir(&root, &agent)?, &team()?, &options).await?;
-            chat(&Chat::new(&bundle)?, message).await
+            let chat = Chat::new(&bundle)?;
+            match message {
+                Some(m) => {
+                    print_result(chat.send(&m).await?)?;
+                }
+                None => {
+                    let interactive = std::io::stdin().is_terminal();
+                    chat::talk(&chat, BufReader::new(tokio::io::stdin()), interactive).await?;
+                }
+            }
+            Ok(0)
         }
         Command::Serve {
             agent,
@@ -144,11 +178,8 @@ async fn run(command: Command) -> Result<u8, Error> {
             let (dir, team) = (agent_dir(&root, &agent)?, team()?);
             let out = match out {
                 Some(out) => out,
-                None => {
-                    // Git ignores the reports, so they do not mark the next run as changed.
-                    new::write_if_absent(&root.join(".lab/.gitignore"), "*\n")?;
-                    root.join(".lab/reports")
-                }
+                // Git ignores the reports, so they do not mark the next run as changed.
+                None => new::reports_folder(&root.join(".lab"))?,
             };
             commands::experiment(&team, &dir, &name, &out).await
         }
@@ -161,8 +192,9 @@ async fn run(command: Command) -> Result<u8, Error> {
                     label,
                 },
         } => {
-            let dir = agent_dir(&root, &agent)?.join("prompts");
-            save_prompt(&dir, &prompt, &file, label.as_deref()).await
+            let dir = agent_dir(&root, &agent)?;
+            prompt::save(&dir, &agent, &prompt, &file, label.as_deref()).await?;
+            Ok(0)
         }
     }
 }
@@ -183,16 +215,15 @@ fn team_root(from: &Path) -> Option<PathBuf> {
 }
 
 fn agent_dir(root: &Path, agent: &str) -> Result<PathBuf, Error> {
-    new::check_agent_name(agent)?;
-    let dir = root.join("agents").join(agent);
-    if dir.is_dir() {
-        Ok(dir)
-    } else {
-        Err(Error::Setup(format!(
-            "no agent {agent:?} in {}",
-            root.join("agents").display()
-        )))
-    }
+    let agents = root.join("agents");
+    let dir = agents.join(agent);
+    let problem = match new::check_agent_name(agent) {
+        Ok(()) if dir.is_dir() => return Ok(dir),
+        Ok(()) => format!("no agent {agent:?} in {}", agents.display()),
+        Err(e) => e.to_string(),
+    };
+    let names = there_are(agent_names(root)?);
+    Err(Error::Setup(format!("{problem}; {names}")))
 }
 
 fn agent_names(root: &Path) -> Result<Vec<String>, Error> {
@@ -208,73 +239,6 @@ fn agent_names(root: &Path) -> Result<Vec<String>, Error> {
             }
         }
     }
-    if names.is_empty() {
-        return Err(Error::Setup(format!("no agents in {}", dir.display())));
-    }
     names.sort();
     Ok(names)
-}
-
-async fn chat(chat: &Chat, message: Option<String>) -> Result<u8, Error> {
-    if let Some(m) = message {
-        print_result(chat.send(&m).await?)?;
-        return Ok(0);
-    }
-    let interactive = std::io::stdin().is_terminal();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    loop {
-        if interactive {
-            // Not a result, so not on stdout.
-            let _ = write!(std::io::stderr(), "> ");
-        }
-        let Some(line) = lines.next_line().await.map_err(Error::runtime)? else {
-            return Ok(0);
-        };
-        if !line.trim().is_empty() {
-            print_result(chat.send(&line).await?)?;
-        }
-    }
-}
-
-async fn save_prompt(
-    dir: &Path,
-    prompt: &str,
-    file: &Path,
-    label: Option<&str>,
-) -> Result<u8, Error> {
-    let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
-    // `FileStore` checks the rest of the name; to it a '/' is a folder.
-    if prompt.contains('/') {
-        return Err(Error::Setup(format!(
-            "prompt name {prompt:?} must not contain '/'"
-        )));
-    }
-    let label = label.map(Label::new).transpose().map_err(|e| setup(&e))?;
-    let template = std::fs::read_to_string(file)
-        .map_err(|e| Error::Setup(format!("{}: {e}", file.display())))?;
-    let store = FileStore::new(dir);
-    let (saved, created) = store
-        .create_version_reporting(NewVersion {
-            name: prompt.to_owned(),
-            template,
-            config: None,
-            author: String::new(),
-            message: String::new(),
-        })
-        .await
-        .map_err(|e| setup(&e))?;
-    let state = if created { "saved" } else { "unchanged" };
-    print_result(format_args!("{prompt} version {} {state}", saved.version))?;
-    if let Some(label) = label {
-        store
-            .set_label(prompt, &label, saved.version, None)
-            .await
-            .map_err(Error::runtime)?;
-        print_result(format_args!(
-            "{} is now version {}",
-            label.as_str(),
-            saved.version
-        ))?;
-    }
-    Ok(0)
 }

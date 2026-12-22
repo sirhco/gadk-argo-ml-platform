@@ -10,7 +10,11 @@ use parking_lot::Mutex;
 /// The error a model call gets once the experiment's cost cap is reached.
 pub const COST_CAP_REACHED: &str = "cost cap reached: max_cost_usd";
 
-/// Adds up the cost of model calls and starts none once the cap is reached.
+/// The error a model call gets once the experiment was told to stop.
+pub const INTERRUPTED: &str = "interrupted";
+
+/// Adds up the cost of model calls and starts none once the cap is reached or the experiment is
+/// interrupted.
 pub struct CostMeter {
     max_usd: f64,
     prices: BTreeMap<String, ModelPrice>,
@@ -24,6 +28,9 @@ struct State {
     next_id: u64,
     /// The worst case of each call whose cost is not known yet.
     open: BTreeMap<u64, f64>,
+    interrupted: bool,
+    /// Whether the interruption has kept a call from starting.
+    cut_short: bool,
 }
 
 impl State {
@@ -58,8 +65,18 @@ impl CostMeter {
         self.state.lock().estimated_calls
     }
 
-    /// Starts a call of `model`, which costs at most `worst_case`. Fails when the cap is reached
-    /// or the model has no price.
+    /// Starts no call from now on. Calls in progress go on.
+    pub fn interrupt(&self) {
+        self.state.lock().interrupted = true;
+    }
+
+    /// Whether [`interrupt`](Self::interrupt) has kept a call from starting.
+    pub fn cut_short(&self) -> bool {
+        self.state.lock().cut_short
+    }
+
+    /// Starts a call of `model`, which costs at most `worst_case`. Fails when the cap is reached,
+    /// after [`interrupt`](Self::interrupt), or when the model has no price.
     pub fn start(self: &Arc<Self>, model: &str, worst_case: &TokenUsage) -> Result<Call, String> {
         let price = self
             .prices
@@ -67,6 +84,10 @@ impl CostMeter {
             .cloned()
             .ok_or_else(|| format!("model {model:?} has no price"))?;
         let mut state = self.state.lock();
+        if state.interrupted {
+            state.cut_short = true;
+            return Err(INTERRUPTED.to_owned());
+        }
         if state.spent >= self.max_usd {
             return Err(COST_CAP_REACHED.to_owned());
         }
@@ -187,6 +208,22 @@ mod tests {
         drop(call);
         assert!(spent(&meter, 40.0));
         assert_eq!(meter.estimated_calls(), 1);
+    }
+
+    #[test]
+    fn an_interruption_stops_new_calls_only() {
+        let meter = meter();
+        let call = start(&meter, "m").unwrap();
+        meter.interrupt();
+        assert!(!meter.cut_short());
+        let usage = GenerateContentResponseUsageMetadata {
+            prompt_token_count: 10,
+            ..Default::default()
+        };
+        assert!(call.charge(Some(&usage)));
+        assert!(spent(&meter, 10.0));
+        assert_eq!(start(&meter, "m").err().unwrap(), INTERRUPTED);
+        assert!(meter.cut_short());
     }
 
     #[test]

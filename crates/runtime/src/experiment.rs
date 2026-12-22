@@ -1,29 +1,40 @@
 //! Compares variants of an agent on an eval set.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use gadk_agent::Agent;
 use gadk_engine::runner::PluginConfig;
-use gadk_eval::{EvalSet, Evaluator, Variant};
-use gadk_eval_monitor::{ExperimentReport, ReportStore, run_experiment};
+use gadk_eval::{
+    CaseRun, EvalCase, EvalReport, EvalSet, Evaluator, MeasuredReport, RunMetrics, RunTranscript,
+    Variant, VariantReport,
+};
+use gadk_eval_monitor::{ExperimentReport, ReportStore};
 use gadk_guard::ModelPrice;
 use gadk_prompts::Selector;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentBundle, LoadOptions, RootHeader, Team, agent_file};
 use crate::config::{DeployFile, ExperimentFile, Limits, ToolsFile, VariantEntry, dir_of};
-use crate::cost::CostMeter;
+use crate::cost::{CostMeter, INTERRUPTED};
 use crate::error::{Error, Problem, Problems};
 use crate::limits;
 use crate::metrics::Metrics;
 use crate::models::ModelOptions;
 use crate::telemetry::hex;
 use crate::tools::EndpointKind;
+
+/// How many conversations run at the same time.
+const CONCURRENCY: usize = 4;
 
 /// A checked experiment, ready to run.
 pub struct ExperimentPlan {
@@ -60,6 +71,8 @@ pub struct RunRecord {
     /// How many calls ended without a known cost. The total has the most each can have cost.
     pub estimated_calls: u64,
     pub cost_cap_reached: bool,
+    /// Whether an interruption kept runs from starting or finishing. They are errors in the report.
+    pub interrupted: bool,
     /// By `models.yaml` name, fallbacks included, like `simulator` and each variant's `models`.
     pub judge: BTreeMap<String, ModelRecord>,
     pub simulator: BTreeMap<String, ModelRecord>,
@@ -196,6 +209,20 @@ impl ExperimentPlan {
 
     /// Runs every variant and stores the report and its run record in `out`.
     pub async fn run(&self, team: &Team, out: &Path) -> Result<Outcome, Error> {
+        let never = std::future::pending();
+        self.run_until(team, out, never, Duration::ZERO).await
+    }
+
+    /// Like [`run`](Self::run), until `interrupt` completes. From then on no run and no model call
+    /// starts. Runs in progress get `grace` to finish what they are doing and are then given up.
+    /// Everything that finished is stored.
+    pub async fn run_until(
+        &self,
+        team: &Team,
+        out: &Path,
+        interrupt: impl Future<Output = ()>,
+        grace: Duration,
+    ) -> Result<Outcome, Error> {
         let (store, written) = open_output(out)?;
         let meter = Arc::new(CostMeter::new(self.file.max_cost_usd, self.prices.clone()));
         let (git_commit, git_dirty, warnings) = git_state("git", &self.agent_dir);
@@ -248,7 +275,6 @@ impl ExperimentPlan {
             .to_owned();
         let evaluator = Evaluator::new(judge)
             .user_simulator(simulator)
-            .runs_per_case(self.file.runs)
             .run_timeout(
                 self.limits
                     .run_timeout()
@@ -258,14 +284,31 @@ impl ExperimentPlan {
                 plugins: vec![limits::plugin(&self.limits, false, Metrics::new(&agent))],
                 ..Default::default()
             });
-        let report = run_experiment(&self.name, &evaluator, &self.set, &variants, |v| {
-            agents
-                .get(v.name())
-                .cloned()
-                .ok_or_else(|| format!("no variant {:?}", v.name()))
-        })
-        .await
-        .map_err(Error::runtime)?;
+        let jobs = Jobs {
+            evaluator,
+            variants: &variants,
+            agents: self
+                .file
+                .variants
+                .iter()
+                .filter_map(|v| agents.get(v.name.as_str()).cloned())
+                .collect(),
+            stop: CancellationToken::new(),
+            give_up: CancellationToken::new(),
+        };
+        let interruption = async {
+            interrupt.await;
+            meter.interrupt();
+            jobs.stop.cancel();
+            tokio::time::sleep(grace).await;
+            jobs.give_up.cancel();
+            std::future::pending::<Infallible>().await
+        };
+        let (report, all_ran) = tokio::select! {
+            done = jobs.run_all(&self.set, self.file.runs) => done?,
+            never = interruption => match never {},
+        };
+        let report = ExperimentReport::new(&self.name, Timestamp::now(), &variants, report);
         meter.close();
 
         let stored = store
@@ -283,6 +326,7 @@ impl ExperimentPlan {
             total_cost_usd: meter.total_usd(),
             estimated_calls: meter.estimated_calls(),
             cost_cap_reached: meter.reached(),
+            interrupted: !all_ran || meter.cut_short(),
             judge: model_records(team, [self.judge.as_str()]),
             simulator: model_records(team, [self.simulator.as_str()]),
             variants: records,
@@ -316,6 +360,102 @@ impl ExperimentPlan {
             }
         }
         Ok(hex(&hash.finalize()))
+    }
+}
+
+/// The conversations of an experiment. gadk's evaluator runs each one by itself, so that the
+/// finished ones can be kept when the others are given up.
+struct Jobs<'a> {
+    evaluator: Evaluator,
+    variants: &'a [Variant],
+    /// One for each variant.
+    agents: Vec<Arc<dyn Agent>>,
+    /// Start no more.
+    stop: CancellationToken,
+    /// Drop those in progress.
+    give_up: CancellationToken,
+}
+
+impl Jobs<'_> {
+    /// Runs every case of `set` `runs` times for each variant. Also returns whether all of them
+    /// could run to their end.
+    async fn run_all(&self, set: &EvalSet, runs: u32) -> Result<(MeasuredReport, bool), Error> {
+        let mut jobs = Vec::new();
+        for (variant, agent) in self.variants.iter().zip(&self.agents) {
+            for case in &set.cases {
+                jobs.extend((1..=runs).map(|run| self.run_one(set, variant, agent, case, run)));
+            }
+        }
+        let numbered = jobs
+            .into_iter()
+            .enumerate()
+            .map(|(i, job)| async move { Ok::<_, Error>((i, job.await?)) });
+        let done: BTreeMap<_, _> = stream::iter(numbered)
+            .buffer_unordered(CONCURRENCY)
+            .try_collect()
+            .await?;
+        let mut done = done.into_values();
+        let mut all_ran = true;
+        let mut report = EvalReport {
+            set: set.name.clone(),
+            variants: Vec::new(),
+        };
+        let mut metrics = Vec::new();
+        for variant in self.variants {
+            let mut of_variant = (Vec::new(), Vec::new());
+            for (run, measured) in done.by_ref().take(set.cases.len() * runs as usize) {
+                all_ran &= measured.is_some();
+                of_variant.0.push(run);
+                of_variant.1.push(measured.unwrap_or_default());
+            }
+            report.variants.push(VariantReport {
+                name: variant.name().to_owned(),
+                runs: of_variant.0,
+            });
+            metrics.push(of_variant.1);
+        }
+        Ok((MeasuredReport::new(report, metrics), all_ran))
+    }
+
+    /// Runs `case` once. Without metrics, it was interrupted.
+    async fn run_one(
+        &self,
+        set: &EvalSet,
+        variant: &Variant,
+        agent: &Arc<dyn Agent>,
+        case: &EvalCase,
+        run: u32,
+    ) -> Result<(CaseRun, Option<RunMetrics>), Error> {
+        let interrupted = CaseRun {
+            case: case.id.clone(),
+            run,
+            transcript: RunTranscript {
+                error: Some(INTERRUPTED.to_owned()),
+                ..Default::default()
+            },
+            scores: Vec::new(),
+        };
+        if self.stop.is_cancelled() {
+            return Ok((interrupted, None));
+        }
+        let only = EvalSet {
+            cases: vec![case.clone()],
+            ..set.clone()
+        };
+        let variants = std::slice::from_ref(variant);
+        let build = |_: &Variant| Ok::<_, Infallible>(agent.clone());
+        let measured = tokio::select! {
+            done = self.evaluator.run_measured(&only, variants, build) => done,
+            () = self.give_up.cancelled() => return Ok((interrupted, None)),
+        }
+        .map_err(Error::runtime)?;
+        let done = measured.report.variants.into_iter().flat_map(|v| v.runs);
+        let metrics = measured.metrics.into_iter().flatten();
+        let (done, metrics) = done
+            .zip(metrics)
+            .next()
+            .ok_or_else(|| Error::Runtime(format!("case {:?} was not run", case.id)))?;
+        Ok((CaseRun { run, ..done }, Some(metrics)))
     }
 }
 

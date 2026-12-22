@@ -86,6 +86,10 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | `experiments/<name>.yaml` | Variants to compare |
 | `deploy.yaml` | Optional limits |
 
+**Names.** The folder of an agent that `lab` works with is in `agents/`. Its name has lowercase letters, digits and `-`, starts with a letter, does not end with `-`, has at most 40 characters and is not `user`, which gadk reserves. `lab new my-bot` writes `name: my_bot` in `agent.yaml`, because agent names have no `-`; clients of the HTTP API use `my_bot`. A prompt's name has at most 128 lowercase letters, digits, `.`, `_` and `-`, and starts with a letter or digit. `/` is not allowed. It is the file's name without `.yaml`.
+
+**Saving prompts.** `lab prompt save` rewrites the whole file. It refuses one with YAML comments, which would be lost, one with unknown keys, and one whose versions are not in ascending order. Notes belong in a version's `message`.
+
 In agent files:
 
 - Every agent in the tree has its own name, and each agent has one parent.
@@ -130,14 +134,18 @@ Reports go to `.lab/reports`, which Git ignores, or to `--out`:
 
 The output must be a folder, not a URL. An experiment that cannot write there fails before its first model call.
 
-Results go to stdout, and warnings to stderr. The exit code is:
+Results go to stdout, and warnings to stderr. For each variant with failed runs, a warning gives the number and the kind of the first error. It never quotes the error's text, which can hold message content and is only in the report. The exit code is:
 
 | Code | Meaning |
 |---|---|
 | 0 | Done. Failing test cases do not change this. |
 | 1 | The files or the setup are wrong; nothing ran |
-| 2 | Something failed, or every run ended in an error, its own or a scorer's, so there is nothing to compare. In the second case the report is stored and stderr has the first error, which can quote content. |
+| 2 | Something failed, or every run ended in an error, its own or a scorer's, so there is nothing to compare. In the second case the report is stored. |
 | 3 | The cost reached `max_cost_usd`; the partial report is stored |
+| 4 | A signal stopped it; the partial report is stored |
+| 130 | A second signal ended it at once; what was not stored yet is lost |
+
+**Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 10 seconds; the default in Kubernetes is 30.
 
 | Key in `runs/<report>.json` | Meaning |
 |---|---|
@@ -148,6 +156,7 @@ Results go to stdout, and warnings to stderr. The exit code is:
 | `total_cost_usd` | The cost of all model calls at the prices in `models.yaml` |
 | `estimated_calls` | How many calls ended without token counts, for example at a timeout. Each is in the total at an estimate of the most it can have cost: the bytes of its request as input tokens and its output limit as output tokens. Above 0, the total is partly an estimate. A call that the provider refused with an error response is free. |
 | `cost_cap_reached` | Whether the total reached `max_cost_usd` |
+| `interrupted` | Whether a signal kept runs from starting or finishing |
 | `judge`, `simulator` | The models that grade and play the user: `provider` and `model` by `models.yaml` name, fallbacks included |
 | `variants` | For each variant its `name`, `agent_file`, `prompts` (the version of each) and `models` (as for `judge`) |
 

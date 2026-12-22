@@ -1,7 +1,8 @@
 //! `lab new`.
 
+use std::fs::File;
 use std::io::{ErrorKind, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gadk_prompts::{FileStore, Label, NewVersion, PromptStore as _};
 use runtime::Error;
@@ -11,6 +12,8 @@ use runtime::error::Problem;
 
 const MODELS: &str = include_str!("../templates/models.yaml");
 const TOOLS: &str = include_str!("../templates/tools.yaml");
+const SMOKE: &str = include_str!("../templates/smoke.yaml");
+const FIRST: &str = include_str!("../templates/first.yaml");
 const PROMPTS: [&str; 2] = [
     "You are a helpful assistant.\n",
     "You are a helpful assistant. Answer in one sentence.\n",
@@ -34,9 +37,9 @@ pub fn check_agent_name(name: &str) -> Result<(), Error> {
     )))
 }
 
-/// Creates `agents/<agent>` in `cwd`, and the team files when there are none. Nothing is created
-/// unless all of it can be, and nothing that exists is changed.
-pub async fn create(cwd: &Path, team_root: Option<&Path>, agent: &str) -> Result<(), Error> {
+/// Creates `agents/<agent>` in `cwd`, and the team files when there are none. Nothing that exists
+/// is changed, and nothing new is left when it cannot finish.
+pub async fn new_agent(cwd: &Path, team_root: Option<&Path>, agent: &str) -> Result<(), Error> {
     check_agent_name(agent)?;
     if let Some(root) = team_root
         && root != cwd
@@ -68,25 +71,46 @@ pub async fn create(cwd: &Path, team_root: Option<&Path>, agent: &str) -> Result
     };
     let model = free_model(&models)?;
 
-    std::fs::create_dir_all(&agents).map_err(Error::runtime)?;
-    // Fails when someone else has just made it.
-    std::fs::create_dir(&dir).map_err(|e| Error::Setup(format!("{}: {e}", dir.display())))?;
-    write_if_absent(&models_path, MODELS)?;
-    write_if_absent(&tools_path, TOOLS)?;
-    let text = include_str!("../templates/agent.yaml")
-        .replace("{{name}}", &yaml_string(&agent.replace('-', "_")))
-        .replace("{{model}}", &yaml_string(model));
-    write_if_absent(&dir.join("agent.yaml"), &text)?;
-    write_if_absent(
-        &dir.join("evals/smoke.yaml"),
-        include_str!("../templates/smoke.yaml"),
-    )?;
-    write_if_absent(
-        &dir.join("experiments/first.yaml"),
-        include_str!("../templates/first.yaml"),
-    )?;
+    let mut made = Made::default();
+    let files = [
+        (models_path, MODELS.to_owned()),
+        (tools_path, TOOLS.to_owned()),
+        (dir.join("agent.yaml"), agent_yaml(agent, model)),
+        (dir.join("evals/smoke.yaml"), SMOKE.to_owned()),
+        (dir.join("experiments/first.yaml"), FIRST.to_owned()),
+    ];
+    if let Err(e) = make(&mut made, &agents, &dir, &files).await {
+        made.remove();
+        return Err(e);
+    }
+    print_result(format_args!("created {}", dir.display()))?;
+    print_result(format_args!("try: lab run {agent} hello"))?;
+    Ok(())
+}
 
-    let store = FileStore::new(dir.join("prompts"));
+async fn make(
+    made: &mut Made,
+    agents: &Path,
+    dir: &Path,
+    files: &[(PathBuf, String)],
+) -> Result<(), Error> {
+    if !exists(agents) {
+        made.dir(agents)?;
+    }
+    // Fails when someone else has just made it.
+    made.dir(dir)?;
+    for name in ["evals", "experiments", "prompts"] {
+        made.dir(&dir.join(name))?;
+    }
+    for (path, text) in files {
+        made.file(path, text)?;
+    }
+    let prompts = dir.join("prompts");
+    // gadk writes `main.yaml`, and the others while it does.
+    for name in ["main.yaml", "main.yaml.lock", "main.yaml.tmp"] {
+        made.0.push(prompts.join(name));
+    }
+    let store = FileStore::new(prompts);
     for text in PROMPTS {
         let new = NewVersion {
             name: "main".to_owned(),
@@ -100,9 +124,45 @@ pub async fn create(cwd: &Path, team_root: Option<&Path>, agent: &str) -> Result
     store
         .set_label("main", &Label::production(), 1, None)
         .await
-        .map_err(Error::runtime)?;
-    print_result(format_args!("created {}", dir.display()))?;
-    print_result(format_args!("try: lab run {agent} hello"))
+        .map_err(Error::runtime)
+}
+
+/// What `lab new` has made, to remove it when it cannot finish.
+#[derive(Default)]
+struct Made(Vec<PathBuf>);
+
+impl Made {
+    fn dir(&mut self, path: &Path) -> Result<(), Error> {
+        std::fs::create_dir(path).map_err(|e| failed(path, &e))?;
+        self.0.push(path.to_path_buf());
+        Ok(())
+    }
+
+    /// Writes a new file; one that exists is kept.
+    fn file(&mut self, path: &Path, text: &str) -> Result<(), Error> {
+        if let Some(mut file) = create(path)? {
+            self.0.push(path.to_path_buf());
+            file.write_all(text.as_bytes())
+                .map_err(|e| failed(path, &e))?;
+        }
+        Ok(())
+    }
+
+    /// Leaves a folder in which someone else has put something.
+    fn remove(self) {
+        for path in self.0.iter().rev() {
+            let _ = match path.is_dir() {
+                true => std::fs::remove_dir(path),
+                false => std::fs::remove_file(path),
+            };
+        }
+    }
+}
+
+fn agent_yaml(name: &str, model: &str) -> String {
+    include_str!("../templates/agent.yaml")
+        .replace("{{name}}", &yaml_string(&name.replace('-', "_")))
+        .replace("{{model}}", &yaml_string(model))
 }
 
 /// The model of a new agent: its example experiment must cost nothing, and needs a price.
@@ -144,15 +204,25 @@ fn is_inside(path: &Path, dir: &Path) -> Result<bool, Error> {
     Ok(real(path)?.starts_with(real(dir)?))
 }
 
-/// Writes a new file. One that exists is kept, and a link is not followed.
-pub fn write_if_absent(path: &Path, text: &str) -> Result<(), Error> {
-    let failed = |e| Error::Runtime(format!("{}: {e}", path.display()));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(failed)?;
+fn failed(path: &Path, e: &std::io::Error) -> Error {
+    Error::Runtime(format!("{}: {e}", path.display()))
+}
+
+/// Opens a new file, or returns `None` when there is one. A link is not followed.
+fn create(path: &Path) -> Result<Option<File>, Error> {
+    match File::create_new(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(failed(path, &e)),
     }
-    match std::fs::File::create_new(path) {
-        Ok(mut file) => file.write_all(text.as_bytes()).map_err(failed),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(failed(e)),
+}
+
+/// Makes the reports folder `dir`, which Git ignores.
+pub fn reports_folder(dir: &Path) -> Result<PathBuf, Error> {
+    std::fs::create_dir_all(dir).map_err(|e| failed(dir, &e))?;
+    let ignore = dir.join(".gitignore");
+    if let Some(mut file) = create(&ignore)? {
+        file.write_all(b"*\n").map_err(|e| failed(&ignore, &e))?;
     }
+    Ok(dir.join("reports"))
 }

@@ -1,10 +1,11 @@
 //! `lab` as a researcher runs it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::net::TcpListener;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 
 use serde_json::Value;
 
@@ -158,7 +159,14 @@ fn prompt_save_adds_a_version_and_moves_the_label() {
     let p = dir.path();
     std::fs::write(p.join("p.txt"), "Third.").unwrap();
     let save = ["prompt", "save", "my-bot", "main", "--file", "p.txt"];
-    assert_eq!(ok(p, &save), "main version 3 saved\n");
+    let out = ok(p, &save);
+    assert!(out.starts_with("main version 3 saved\n"), "{out}");
+    // What is live has not changed, and how to change it.
+    assert!(out.contains("production is still version 1"), "{out}");
+    assert!(
+        out.contains("lab prompt save my-bot main --file p.txt --label production"),
+        "{out}"
+    );
     let file = p.join("agents/my-bot/prompts/main.yaml");
     assert!(
         std::fs::read_to_string(&file)
@@ -491,4 +499,497 @@ fn a_reader_that_has_left_is_not_an_error() {
         let err = String::from_utf8(out.stderr).unwrap();
         assert_eq!((out.status.code(), &*err), (Some(0), ""), "{args:?}");
     }
+}
+
+/// An HTTP server that gives every request the same JSON answer, and its requests: the head and
+/// the body.
+fn stub(answer: &'static str) -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, requests) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut request, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+                request.push_str(&line);
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            request.push_str(&String::from_utf8(body).unwrap());
+            let _ = tx.send(request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    (url, requests)
+}
+
+const SPEC: &str = "openapi: 3.0.3\ninfo: {title: Orders, version: '1'}\npaths:\n  /orders/{id}:\n    get:\n      operationId: lookup_order\n      parameters: [{name: id, in: path, required: true, schema: {type: string}}]\n      responses: {'200': {description: The order.}}\n";
+
+/// A team whose agent calls a tool and then answers. Returns the requests of the tool's live and
+/// test endpoints.
+fn tool_team() -> (
+    tempfile::TempDir,
+    mpsc::Receiver<String>,
+    mpsc::Receiver<String>,
+) {
+    let dir = new_team();
+    let (live, live_requests) = stub("{}");
+    let (test, test_requests) = stub("{}");
+    let write = |path: &str, text: &str| std::fs::write(dir.path().join(path), text).unwrap();
+    write("spec.yaml", SPEC);
+    write(
+        "tools.yaml",
+        &format!(
+            "tools:\n  orders: {{type: openapi, spec: spec.yaml, endpoints: {{live: '{live}', test: '{test}'}}}}\n"
+        ),
+    );
+    write(
+        "models.yaml",
+        "models:\n  demo: {provider: fake, model: f, replies: [{call: {name: lookup_order, args: {id: '7'}}}, {text: shipped}]}\n",
+    );
+    write(
+        "agents/my-bot/agent.yaml",
+        "name: my_bot\nmodel: demo\ninstruction: Hi.\ntools: [{name: RemoteTool, args: {endpoint: orders}}]\n",
+    );
+    (dir, live_requests, test_requests)
+}
+
+const ENDPOINTS: [(&[&str], (usize, usize)); 2] = [(&[], (0, 1)), (&["--live-tools"], (1, 0))];
+
+#[test]
+fn run_uses_live_tools_only_when_told() {
+    for (flag, want) in ENDPOINTS {
+        let (dir, live, test) = tool_team();
+        let out = ok(
+            dir.path(),
+            &[&["run", "my-bot", "where is it?"], flag].concat(),
+        );
+        assert_eq!(out, "shipped\n");
+        let hits = (live.try_iter().count(), test.try_iter().count());
+        assert_eq!(hits, want, "{flag:?}");
+    }
+}
+
+/// Kills the process when the test ends.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn post(addr: &str, path: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+    answer
+}
+
+#[test]
+fn serve_answers_and_uses_live_tools_only_when_told() {
+    for (flag, want) in ENDPOINTS {
+        let (dir, live, test) = tool_team();
+        let args = [&["serve", "my-bot", "--listen", "127.0.0.1:0"], flag].concat();
+        let mut child = Killed(
+            command(dir.path(), &args)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let addr = BufReader::new(child.0.stdout.take().unwrap())
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap())
+            .find(|l| l["message"] == "serving")
+            .expect("the agent is served")["addr"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        post(&addr, "/apps/my_bot/users/u/sessions/s", "{}");
+        let run = r#"{"appName":"my_bot","userId":"u","sessionId":"s","newMessage":{"role":"user","parts":[{"text":"where is it?"}]}}"#;
+        let answer = post(&addr, "/run", run);
+        assert!(answer.contains("shipped"), "{answer}");
+        let hits = (live.try_iter().count(), test.try_iter().count());
+        assert_eq!(hits, want, "{flag:?}");
+    }
+}
+
+#[test]
+fn a_later_line_sees_the_earlier_ones() {
+    let dir = new_team();
+    let (url, requests) = stub(
+        r#"{"id":"x","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Noted."}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+    );
+    std::fs::write(
+        dir.path().join("models.yaml"),
+        format!("models:\n  demo: {{provider: openai, model: m, base_url: '{url}', api_key_env: STUB_KEY}}\n"),
+    )
+    .unwrap();
+    let mut child = command(dir.path(), &["run", "my-bot"])
+        .env("STUB_KEY", "k")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"my cat is Tom\nwho is Tom?\n").unwrap();
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.stdout, b"Noted.\nNoted.\n");
+    let requests: Vec<_> = requests.try_iter().collect();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[0].contains("who is Tom?"), "{}", requests[0]);
+    for text in ["my cat is Tom", "Noted.", "who is Tom?"] {
+        assert!(requests[1].contains(text), "{text}: {}", requests[1]);
+    }
+}
+
+fn set_replies(dir: &Path, replies: &str) {
+    let text = format!(
+        "models:\n  demo: {{provider: fake, model: f, price: {{input: 1, output: 1}}, replies: [{replies}]}}\n"
+    );
+    std::fs::write(dir.join("models.yaml"), text).unwrap();
+}
+
+#[test]
+fn piped_lines_stop_at_the_first_error() {
+    let dir = new_team();
+    set_replies(
+        dir.path(),
+        "{text: one}, {error: {code: 400, message: broken}}, {text: three}",
+    );
+    let r = lab(dir.path(), &["run", "my-bot"], "a\nb\nc\n");
+    assert_eq!((r.code, &*r.out), (2, "one\n"), "{}", r.err);
+    assert!(r.err.contains("broken"), "{}", r.err);
+}
+
+#[test]
+fn run_stops_when_the_reader_has_left() {
+    let dir = new_team();
+    // Without stopping, the second message would hang.
+    set_replies(dir.path(), "{text: one}, {hang: true}");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut child = command(dir.path(), &["run", "my-bot"])
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"a\nb\nc\n").unwrap();
+    let mut child = Killed(child);
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(started.elapsed().as_secs() < 60, "still calls the model");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn new_removes_what_it_made_when_a_write_fails() {
+    // No file may grow past 1024 bytes, or 512 with some shells. A model's long name makes
+    // agent.yaml longer, after the folders and tools.yaml. Without room for a byte, the first file
+    // fails.
+    let long = format!(
+        "models: {{{}: {{provider: fake, model: f, price: {{input: 1, output: 1}}}}}}\n",
+        "m".repeat(1000)
+    );
+    for (models, blocks) in [(None, "0"), (Some(long), "1")] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        if let Some(text) = &models {
+            std::fs::write(p.join("models.yaml"), text).unwrap();
+            std::fs::create_dir_all(p.join("agents/other")).unwrap();
+        }
+        let before = tree(p);
+        let script = "trap '' XFSZ; ulimit -f \"$1\"; exec \"$0\" new bot";
+        let out = Command::new("sh")
+            .args(["-c", script, env!("CARGO_BIN_EXE_lab"), blocks])
+            .current_dir(p)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        let file = if models.is_some() {
+            "agent.yaml"
+        } else {
+            "models.yaml"
+        };
+        assert!(err.contains(file), "{err}");
+        assert_eq!(tree(p), before);
+        // Nothing is in the way of another try.
+        ok(p, &["new", "bot"]);
+    }
+}
+
+#[test]
+fn prompt_save_keeps_what_a_rewrite_would_lose() {
+    let dir = new_team();
+    let p = dir.path();
+    std::fs::write(p.join("p.txt"), "Third.").unwrap();
+    let path = p.join("agents/my-bot/prompts/main.yaml");
+    let good = std::fs::read_to_string(&path).unwrap();
+    let save = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let args = ["prompt", "save", "my-bot", "main", "--file", "p.txt"];
+        let r = lab(p, &args, "");
+        let after = std::fs::read_to_string(&path).unwrap();
+        (r, after)
+    };
+    let second = good.split_once("- name: main\n  version: 2").unwrap();
+    let versions = |first: u32, last: u32| {
+        format!(
+            "{}- name: main\n  version: {last}{}",
+            second
+                .0
+                .replace("  version: 1\n", &format!("  version: {first}\n")),
+            second.1
+        )
+    };
+    for (text, want) in [
+        (format!("# Ask Ann first.\n{good}"), "line 1"),
+        (good.replace("versions:\n", "versions: # all\n"), "comment"),
+        (good.replace("template: |", "template: | # x"), "comment"),
+        (format!("{good}owner: ann\n"), "unknown key `owner`"),
+        (good.replacen("name: main", "name: other", 1), "file name"),
+        (versions(2, 1), "ascending"),
+        (versions(1, 1), "ascending"),
+        ("nonsense".to_owned(), "main.yaml"),
+    ] {
+        assert_ne!(text, good, "{want}");
+        let (r, after) = save(&text);
+        assert_eq!(r.code, 1, "{want}: {}", r.out);
+        assert!(r.err.contains(want), "{want}: {}", r.err);
+        assert_eq!(after, text, "{want}");
+        if want == "comment" {
+            for help in ["rewrites the file", "`message`", "delete"] {
+                assert!(r.err.contains(help), "{help}: {}", r.err);
+            }
+        }
+    }
+    // Not comments: a heading, a `#` in quotes, in a value and in a message.
+    let hashes = good
+        .replace(
+            "    You are a helpful assistant.\n",
+            "    # Role\n    Help. # not a comment\n",
+        )
+        .replace("message: \"\"", "message: \"see #12 # here\"")
+        .replace("author: \"\"", "author: ann#1");
+    assert_eq!(hashes.matches('#').count(), 8, "{hashes}");
+    let (r, after) = save(&hashes);
+    assert_eq!(r.code, 0, "{}", r.err);
+    for text in [
+        "# Role",
+        "Help. # not a comment",
+        "see #12 # here",
+        "Third.",
+    ] {
+        assert!(after.contains(text), "{text}: {after}");
+    }
+}
+
+#[test]
+fn prompt_save_says_what_is_live() {
+    let dir = new_team();
+    let p = dir.path();
+    let text = p.join("p.txt");
+    std::fs::write(&text, "Text.").unwrap();
+    let save = ["prompt", "save", "my-bot", "greet", "--file", "p.txt"];
+    let out = ok(p, &save);
+    assert!(
+        out.starts_with("greet version 1 saved (new prompt)\n"),
+        "{out}"
+    );
+    assert!(out.contains("no version is in production"), "{out}");
+    let out = ok(p, &[&save[..], &["--label", "staging"]].concat());
+    assert!(out.contains("staging is now version 1\n"), "{out}");
+    assert!(out.contains("no version is in production"), "{out}");
+    let out = ok(p, &[&save[..], &["--label", "production"]].concat());
+    assert!(out.ends_with("production is now version 1\n"), "{out}");
+    let out = ok(p, &save);
+    assert_eq!(out, "greet version 1 unchanged\nproduction is version 1\n");
+
+    let before = tree(p);
+    std::fs::write(&text, " \n").unwrap();
+    let r = lab(p, &["prompt", "save", "my-bot", "x", "--file", "p.txt"], "");
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("p.txt: is empty"), "{}", r.err);
+    assert_eq!(tree(p), before);
+}
+
+/// The warning must follow gadk's rule, so `lab run`, where gadk fills in the text, is the judge.
+#[test]
+fn prompt_save_warns_of_placeholders_that_gadk_would_fill_in() {
+    let dir = new_team();
+    let p = dir.path();
+    for (text, names) in [
+        ("Hello {name}.", &["{name}"][..]),
+        (
+            "{ user:id } and {{app:x}}, {temp:t}",
+            &["{user:id}", "{app:x}", "{temp:t}"],
+        ),
+        ("{a} {a} {b}", &["{a}", "{b}"]),
+        ("{größe2}", &["{größe2}"]),
+        ("{artifact.notes.txt}", &["{artifact.notes.txt}"]),
+        ("{artifact.notes.txt?}", &["{artifact.notes.txt}"]),
+        ("{\nname\n}", &["{name}"]),
+        ("${a}{b}", &["{b}"]),
+        ("Hello {name?}.", &[]),
+        ("${name} \\{name}", &[]),
+        (
+            "{\"a\": 1} {a b} {1a} {other:x} {a:b:c} {} { } {a-b} {a.b}",
+            &[],
+        ),
+        ("{ name ?}", &[]),
+        ("{?}", &[]),
+        ("No braces } here {", &[]),
+    ] {
+        std::fs::write(p.join("p.txt"), text).unwrap();
+        let args = [
+            "prompt",
+            "save",
+            "my-bot",
+            "main",
+            "--file",
+            "p.txt",
+            "--label",
+            "production",
+        ];
+        let r = lab(p, &args, "");
+        assert_eq!(r.code, 0, "{text}: {}", r.err);
+        let ran = lab(p, &["run", "my-bot", "hi"], "");
+        assert_eq!(
+            ran.code != 0,
+            r.err.contains("warning: "),
+            "{text}: {}{}",
+            r.err,
+            ran.err
+        );
+        assert_eq!(!names.is_empty(), ran.code != 0, "{text}: {}", ran.err);
+        if !names.is_empty() {
+            assert!(r.err.contains(&names.join(", ")), "{text}: {}", r.err);
+        }
+    }
+}
+
+#[test]
+fn a_wrong_name_lists_the_names_that_exist() {
+    let dir = new_team();
+    let p = dir.path();
+    ok(p, &["new", "other"]);
+    let r = lab(p, &["run", "my-bto", "hi"], "");
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("no agent \"my-bto\""), "{}", r.err);
+    assert!(r.err.contains("my-bot, other"), "{}", r.err);
+    let second = p.join("agents/my-bot/experiments/second.yaml");
+    std::fs::copy(p.join("agents/my-bot/experiments/first.yaml"), second).unwrap();
+    for name in ["frist", "first.yaml", "../evals/smoke"] {
+        let r = lab(p, &["experiment", "my-bot", name], "");
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("first, second"), "{name}: {}", r.err);
+    }
+}
+
+#[test]
+fn help_explains_every_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["new"][..],
+        &["validate"],
+        &["run"],
+        &["serve"],
+        &["experiment"],
+        &["prompt", "save"],
+    ] {
+        let out = ok(dir.path(), &[args, &["--help"]].concat());
+        let arguments = out.split("Arguments:\n").nth(1).unwrap();
+        for line in arguments.split("\n\n").next().unwrap().lines() {
+            assert!(line.split_whitespace().count() > 3, "{args:?}: {out}");
+        }
+    }
+    let new = ok(dir.path(), &["new", "--help"]);
+    assert!(new.contains("lowercase") && new.contains("40"), "{new}");
+    let save = ok(dir.path(), &["prompt", "save", "--help"]);
+    assert!(save.contains("no '/'"), "{save}");
+}
+
+/// Starts the example experiment with slow replies and sends signals, each after its delay.
+#[cfg(unix)]
+fn interrupted(replies: &str, signals: &[(&str, u64)]) -> (tempfile::TempDir, Ran, u64) {
+    let dir = new_team();
+    set_replies(dir.path(), replies);
+    let started = std::time::Instant::now();
+    let mut child = command(dir.path(), &["experiment", "my-bot", "first"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The first line comes when the handlers are in place and before the first call.
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut text = String::new();
+    out.read_line(&mut text).unwrap();
+    for (signal, after_ms) in signals {
+        std::thread::sleep(std::time::Duration::from_millis(*after_ms));
+        let sent = Command::new("kill")
+            .args([*signal, &child.id().to_string()])
+            .status();
+        assert!(sent.unwrap().success());
+    }
+    out.read_to_string(&mut text).unwrap();
+    let rest = child.wait_with_output().unwrap();
+    let ran = Ran {
+        code: rest.status.code().unwrap_or(-1),
+        out: text,
+        err: String::from_utf8(rest.stderr).unwrap(),
+    };
+    (dir, ran, started.elapsed().as_secs())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_lets_calls_in_progress_finish() {
+    for signal in ["-INT", "-TERM"] {
+        // Both calls are the last of their runs, so nothing is lost.
+        let (dir, r, _) = interrupted("{text: hi}, {text: ho, delay_ms: 3000}", &[(signal, 1000)]);
+        assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+        let records = tree(&dir.path().join(".lab/reports/runs"));
+        let record = std::fs::read_to_string(&records[0]).unwrap();
+        assert!(record.contains("\"interrupted\": false"), "{record}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_signal_ends_at_once() {
+    let (dir, r, seconds) = interrupted("{hang: true}", &[("-INT", 500), ("-INT", 500)]);
+    assert_eq!(r.code, 130, "{}{}", r.out, r.err);
+    assert!(seconds < 8, "{seconds}");
+    assert!(r.err.contains("again to end at once"), "{}", r.err);
+    assert!(tree(&dir.path().join(".lab/reports/runs")).is_empty());
 }

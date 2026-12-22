@@ -538,6 +538,24 @@ pub struct PromptDoc {
     pub rollouts: BTreeMap<String, PromptDocRollout>,
 }
 
+impl PromptDoc {
+    /// Reads and checks the file.
+    pub fn load(path: &Path) -> Result<Self, Problem> {
+        let doc: Self = read_yaml(path)?;
+        if path.file_stem().is_none_or(|s| *s != *doc.name) {
+            return Err(Problem::new(path, "name: must match the file name"));
+        }
+        // gadk numbers a new version after the last one in the file.
+        if !doc.versions.is_sorted_by(|a, b| a.version < b.version) {
+            return Err(Problem::new(
+                path,
+                "versions: must be in ascending order of `version`, each number once",
+            ));
+        }
+        Ok(doc)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptDocVersion {
