@@ -24,7 +24,8 @@ trap cleanup EXIT
 if [ -z "${IMAGE:-}" ]; then
   IMAGE="$name:latest"
   built=$IMAGE
-  docker build --tag "$IMAGE" .
+  # Without --load, some builders keep the image in their cache only.
+  docker build --load --tag "$IMAGE" .
 fi
 fail() {
   echo "image test: $1" >&2
