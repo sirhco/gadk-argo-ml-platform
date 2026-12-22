@@ -1,0 +1,6 @@
+name: smoke
+cases:
+  - id: greeting
+    turns: ["Hello"]
+    expect:
+      - regex: "\\S"

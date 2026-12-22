@@ -1,0 +1,7 @@
+# Compares the prompt in production with version 2.
+set: ../evals/smoke.yaml
+runs: 1
+max_cost_usd: 1
+variants:
+  - { name: current }
+  - { name: new-prompt, prompt: { version: 2 } }

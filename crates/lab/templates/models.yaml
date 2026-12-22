@@ -1,0 +1,16 @@
+# The models agents may use, by name. Prices are USD per million tokens.
+models:
+  # Answers from a script, so you can try everything without a cloud account.
+  demo:
+    provider: fake
+    model: demo
+    price: { input: 1, output: 1 }
+    replies:
+      - text: Hello! How can I help?
+  # A real model. Uses Application Default Credentials and GOOGLE_CLOUD_PROJECT.
+  # Check the current price before you rely on it.
+  # default-fast:
+  #   provider: gemini_vertex
+  #   model: gemini-3.8-flash
+  #   location: us
+  #   price: { input: 0.10, output: 0.40 }

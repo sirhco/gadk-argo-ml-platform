@@ -1,0 +1,5 @@
+name: {{name}}
+description: Describe what this agent does.
+model: {{model}}
+# The `production` version of prompts/main.yaml. Add versions with `lab prompt save`.
+instruction_prompt: main

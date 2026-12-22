@@ -1,0 +1,7 @@
+# The remote tools agents may use, by name. Experiments use the `test` endpoint.
+# tools:
+#   orders:
+#     type: mcp
+#     endpoints: { live: https://orders.example/mcp, test: https://orders-test.example/mcp }
+#     auth: { bearer_env: ORDERS_TOKEN }
+tools: {}
