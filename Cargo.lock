@@ -3298,6 +3298,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "sqlx",
  "tempfile",
  "thiserror",
  "tokio",

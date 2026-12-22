@@ -9,16 +9,53 @@ use common::{TeamDir, main_model};
 use runtime::serve::ServeConfig;
 use runtime::sessions;
 
-#[tokio::test]
-async fn conversations_survive_a_restart() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+fn database_url() -> Option<String> {
+    let url = std::env::var("TEST_DATABASE_URL").ok();
+    if url.is_none() {
         assert!(
             std::env::var("CI").is_err(),
             "CI must set TEST_DATABASE_URL"
         );
         println!("skipped: TEST_DATABASE_URL is not set");
-        return;
-    };
+    }
+    url
+}
+
+/// The replicas of a new deployment.
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_that_start_together_on_an_empty_database_all_come_up() {
+    let Some(url) = database_url() else { return };
+    let name = format!("fresh_{}", std::process::id());
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let run = |sql: String| sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin);
+    run(format!("CREATE DATABASE {name}")).await.unwrap();
+    let mut fresh = url::Url::parse(&url).unwrap();
+    fresh.set_path(&name);
+
+    let starts: Vec<_> = (0..6)
+        .map(|_| {
+            let url = fresh.to_string();
+            tokio::spawn(async move { sessions::postgres(&url).await })
+        })
+        .collect();
+    let t = TeamDir::new(&main_model("{text: hello}"));
+    for (n, start) in starts.into_iter().enumerate() {
+        let cfg = ServeConfig {
+            sessions: start.await.unwrap().unwrap(),
+            ..ServeConfig::local()
+        };
+        let s = t.start_with(cfg, Duration::ZERO).await;
+        let (status, body) = s.run_text("/run", &format!("s{n}")).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    run(format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn conversations_survive_a_restart() {
+    let Some(url) = database_url() else { return };
     let t = TeamDir::new(&main_model("{text: remembered}"));
     let id = format!("s{}", std::process::id());
     let start = || async {
