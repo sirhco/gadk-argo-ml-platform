@@ -1,16 +1,19 @@
 //! The files a team writes. Every struct rejects unknown keys.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _, Unexpected};
+use serde::{Deserialize, Deserializer};
 
 use crate::error::{Problem, Problems};
+use crate::yaml_error;
 
-/// Reads one YAML file. The error names the file and the offending field.
+/// Reads one YAML file. The error names the file, the place and, where it can, the field. It never
+/// quotes a value, which may be a secret pasted in by mistake.
 pub fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T, Problem> {
     let text = std::fs::read_to_string(path).map_err(|e| Problem::new(path, e))?;
     parse_yaml(&text).map_err(|e| Problem::new(path, e))
@@ -18,7 +21,50 @@ pub fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T, Problem> {
 
 /// Parses one YAML document.
 pub fn parse_yaml<T: DeserializeOwned>(text: &str) -> Result<T, String> {
-    serde_saphyr::from_str(text).map_err(|e| e.to_string())
+    let options = serde_saphyr::options! { with_snippet: false };
+    serde_saphyr::from_str_with_options(text, options).map_err(|e| yaml_error::describe(&e, text))
+}
+
+/// Reads a value that `ok` must accept, for files that are read without a `load` function.
+/// `expected` names the key, because serde-saphyr gives such an error the place of the whole map.
+fn checked<'de, D, T>(d: D, expected: &str, ok: impl FnOnce(&T) -> bool) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let value = T::deserialize(d)?;
+    if ok(&value) {
+        Ok(value)
+    } else {
+        Err(D::Error::invalid_value(
+            Unexpected::Other("value"),
+            &expected,
+        ))
+    }
+}
+
+fn is_blank(s: &str) -> bool {
+    s.trim().is_empty()
+}
+
+fn audience<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    checked(d, "`audience` not to be empty", |s: &String| !is_blank(s))
+}
+
+fn url_env<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    checked(d, "`url_env` not to be empty", |s: &String| !is_blank(s))
+}
+
+fn service_accounts<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    checked(
+        d,
+        "`allowed_service_accounts` to hold no empty entries",
+        |v: &Vec<String>| !v.iter().any(|s| is_blank(s)),
+    )
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 /// `models.yaml`.
@@ -144,8 +190,23 @@ impl ModelsFile {
         let mut out = Vec::new();
         for (name, m) in &self.models {
             let mut bad = |key: &str, why: &str| out.push(format!("models.{name}.{key}: {why}"));
-            if m.model.is_empty() {
-                bad("model", "must not be empty");
+            for (key, value) in [
+                ("model", Some(&m.model)),
+                ("location", m.location.as_ref()),
+                ("project", m.project.as_ref()),
+                ("api_key_env", m.api_key_env.as_ref()),
+            ] {
+                if value.is_some_and(|v| is_blank(v)) {
+                    bad(key, "must not be empty");
+                }
+            }
+            if m.base_url.as_ref().is_some_and(|u| !is_http_url(u)) {
+                bad("base_url", "must be an http or https URL");
+            }
+            for (i, reply) in m.replies.iter().enumerate() {
+                if reply.call.as_ref().is_some_and(|c| is_blank(&c.name)) {
+                    bad(&format!("replies[{i}].call.name"), "must not be empty");
+                }
             }
             if !m.provider.is_vertex() {
                 if m.location.is_some() {
@@ -178,7 +239,7 @@ impl ModelsFile {
             if let Some(f) = &m.fallback {
                 match self.models.get(f) {
                     _ if f == name => bad("fallback", "a model cannot be its own fallback"),
-                    None => bad("fallback", &format!("unknown model {f:?}")),
+                    None => bad("fallback", "no model in this file has this name"),
                     Some(b) if b.provider != m.provider => {
                         bad("fallback", "must use the same provider");
                     }
@@ -248,10 +309,7 @@ impl ToolsFile {
                     problems.push(path, format!("tools.{name}.spec: is required"));
                 }
                 (ToolType::Openapi, Some(spec)) if !dir_of(path).join(spec).is_file() => {
-                    problems.push(
-                        path,
-                        format!("tools.{name}.spec: no such file {}", spec.display()),
-                    );
+                    problems.push(path, format!("tools.{name}.spec: no such file"));
                 }
                 _ => {}
             }
@@ -259,12 +317,18 @@ impl ToolsFile {
                 ("live", Some(&t.endpoints.live)),
                 ("test", t.endpoints.test.as_ref()),
             ] {
-                if url.is_some_and(|u| !u.starts_with("http://") && !u.starts_with("https://")) {
+                if url.is_some_and(|u| !is_http_url(u)) {
                     problems.push(
                         path,
                         format!("tools.{name}.endpoints.{key}: must be an http or https URL"),
                     );
                 }
+            }
+            if t.auth.as_ref().is_some_and(|a| is_blank(&a.bearer_env)) {
+                problems.push(
+                    path,
+                    format!("tools.{name}.auth.bearer_env: must not be empty"),
+                );
             }
         }
         if problems.0.is_empty() {
@@ -320,7 +384,9 @@ pub enum AuthType {
 pub struct AuthEntry {
     #[serde(rename = "type")]
     pub kind: AuthType,
+    #[serde(deserialize_with = "audience")]
     pub audience: String,
+    #[serde(deserialize_with = "service_accounts")]
     pub allowed_service_accounts: Vec<String>,
     /// Whether a caller may name any `user_id`; otherwise only its own.
     #[serde(default)]
@@ -330,6 +396,7 @@ pub struct AuthEntry {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionsEntry {
+    #[serde(deserialize_with = "url_env")]
     pub url_env: String,
 }
 
@@ -373,11 +440,17 @@ impl Limits {
 /// gadk ends every run after this many model calls, without naming our limit.
 const MAX_MODEL_CALLS: u32 = 500;
 
+/// Far more than one process can serve, and far below where tokio's semaphore panics.
+const MAX_CONCURRENT_RUNS: usize = 10_000;
+
 impl DeployFile {
     /// The file in `agent_dir`, or the defaults when there is none.
     pub fn load(agent_dir: &Path) -> Result<Self, Problem> {
         let path = agent_dir.join("deploy.yaml");
-        if !path.exists() {
+        // A broken link or a folder that cannot be read is an error, not an absent file.
+        if let Err(e) = std::fs::symlink_metadata(&path)
+            && e.kind() == ErrorKind::NotFound
+        {
             return Ok(Self::default());
         }
         let file: Self = read_yaml(&path)?;
@@ -399,18 +472,31 @@ impl DeployFile {
                 ));
             }
         }
-        if l.max_model_calls > MAX_MODEL_CALLS {
-            return Err(Problem::new(
-                &path,
-                format!("limits.max_model_calls: must be at most {MAX_MODEL_CALLS}"),
-            ));
+        for (key, max, ok) in [
+            (
+                "max_concurrent_runs",
+                MAX_CONCURRENT_RUNS,
+                l.max_concurrent_runs <= MAX_CONCURRENT_RUNS,
+            ),
+            (
+                "max_model_calls",
+                MAX_MODEL_CALLS as usize,
+                l.max_model_calls <= MAX_MODEL_CALLS,
+            ),
+        ] {
+            if !ok {
+                return Err(Problem::new(
+                    &path,
+                    format!("limits.{key}: must be at most {max}"),
+                ));
+            }
         }
         Ok(file)
     }
 }
 
-/// One `prompts/<name>.yaml`, as gadk's `FileStore` writes it. Used only to reject unknown keys;
-/// gadk reads the file.
+/// One `prompts/<name>.yaml`, as gadk's `FileStore` writes it. Used only to report unknown keys and
+/// values gadk refuses; gadk reads the file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptDoc {
@@ -436,6 +522,7 @@ pub struct PromptDocVersion {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptDocMeta {
+    #[serde(deserialize_with = "timestamp")]
     pub created_at: String,
     #[serde(default)]
     pub author: String,
@@ -447,8 +534,77 @@ pub struct PromptDocMeta {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptDocRollout {
+    #[serde(deserialize_with = "rollout_version")]
     pub version: u32,
+    #[serde(deserialize_with = "rollout_percent")]
     pub percent: u8,
+}
+
+fn rollout_version<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    checked(d, "`version` to be 1 or more", |v| *v >= 1)
+}
+
+fn rollout_percent<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    checked(d, "`percent` to be 1 to 99", |p| (1..=99).contains(p))
+}
+
+fn timestamp<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    checked(
+        d,
+        "`created_at` to be a time such as 2026-12-21T09:30:00Z",
+        |s: &String| is_rfc3339(s).is_some(),
+    )
+}
+
+/// `Some` when `text` is an RFC 3339 time, the form gadk writes.
+fn is_rfc3339(text: &str) -> Option<()> {
+    fn digits(s: &str) -> Option<u32> {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse().ok())?
+    }
+    // 2026-12-21T09:30:00, an optional fraction, then Z or an offset.
+    let (time, rest) = text.split_at_checked(19)?;
+    let field = |from: usize, to: usize| digits(time.get(from..to)?);
+    let separators = [(4, "-"), (7, "-"), (10, "Tt "), (13, ":"), (16, ":")];
+    if !separators
+        .iter()
+        .all(|(at, any)| any.as_bytes().contains(&time.as_bytes()[*at]))
+    {
+        return None;
+    }
+    let (year, month, day) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
+    let days = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=days).contains(&day)
+        || field(11, 13)? > 23
+        || field(14, 16)? > 59
+        || field(17, 19)? > 60
+    {
+        return None;
+    }
+    let zone = match rest.strip_prefix('.') {
+        Some(fraction) => {
+            let zone = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+            if zone.len() == fraction.len() {
+                return None;
+            }
+            zone
+        }
+        None => rest,
+    };
+    if zone == "Z" || zone == "z" {
+        return Some(());
+    }
+    let (hours, minutes) = zone.strip_prefix(['+', '-'])?.split_once(':')?;
+    let ok =
+        hours.len() == 2 && minutes.len() == 2 && digits(hours)? <= 23 && digits(minutes)? <= 59;
+    ok.then_some(())
 }
 
 /// An agent's `experiments/<name>.yaml`.
@@ -492,6 +648,14 @@ impl ExperimentFile {
     pub fn load(path: &Path) -> Result<Self, Problem> {
         let file: Self = read_yaml(path)?;
         let bad = |m: &str| Err(Problem::new(path, m));
+        if file.set.as_os_str().is_empty() {
+            return bad("set: must not be empty");
+        }
+        for (key, value) in [("judge", &file.judge), ("simulator", &file.simulator)] {
+            if value.as_ref().is_some_and(|v| is_blank(v)) {
+                return bad(&format!("{key}: must not be empty"));
+            }
+        }
         if !(1..=20).contains(&file.runs) {
             return bad("runs: must be 1 to 20");
         }
@@ -504,6 +668,12 @@ impl ExperimentFile {
         for (i, v) in file.variants.iter().enumerate() {
             if v.name.is_empty() || file.variants[..i].iter().any(|o| o.name == v.name) {
                 return bad(&format!("variants[{i}].name: must be unique and not empty"));
+            }
+            let prompt = v.prompt.as_ref().and_then(|p| p.name.as_ref());
+            for (key, value) in [("model", v.model.as_ref()), ("prompt.name", prompt)] {
+                if value.is_some_and(|v| is_blank(v)) {
+                    return bad(&format!("variants[{i}].{key}: must not be empty"));
+                }
             }
         }
         Ok(file)
@@ -542,14 +712,14 @@ mod tests {
             ("provider: fake, model: f, fallback: a", "models.a.fallback"),
             (
                 "provider: fake, model: f, fallback: nope",
-                "unknown model \"nope\"",
+                "models.a.fallback: no model",
             ),
             (
                 "provider: fake, model: f, price: {input: -1, output: 1}",
                 "models.a.price",
             ),
             ("provider: fake, model: f, pirce: 1", "pirce"),
-            ("provider: other, model: f", "other"),
+            ("provider: other, model: f", "`provider`"),
         ] {
             let got = models(&format!("models:\n  a: {{{entry}}}\n")).join("\n");
             assert!(got.contains(want), "{entry}: {got}");

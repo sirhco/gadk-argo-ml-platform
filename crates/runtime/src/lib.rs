@@ -2,5 +2,6 @@
 
 pub mod config;
 pub mod error;
+mod yaml_error;
 
 pub use error::{Error, Problem, Problems};

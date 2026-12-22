@@ -1,0 +1,4 @@
+name: main
+versions:
+  - { name: main, version: 1, template: Hi., meta: { created_at: "2026-12-21T00:00:00Z", hash: a } }
+rollouts: { production: { version: 1, percent: 100 } }

@@ -32,7 +32,7 @@ data: {"error":"limit reached: max_model_calls (20)"}
 
 ## 2. Team files
 
-Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables.
+Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables. A name or URL that is set must not be empty. A parse error gives the file, line and column, but never a value.
 
 ### `models.yaml`
 
@@ -41,7 +41,7 @@ Every file rejects unknown keys. No file holds a secret: keys ending in `_env` n
 | `provider` | `gemini_vertex`, `anthropic_vertex`, `openai` or `fake` |
 | `model` | The provider's model ID |
 | `location`, `project` | Vertex providers only. `project` defaults to `GOOGLE_CLOUD_PROJECT`. They use Application Default Credentials. |
-| `base_url` | `openai` only: a compatible server, called through its Chat Completions API. Without it, OpenAI's Responses API is used. |
+| `base_url` | `openai` only: the http or https URL of a compatible server, called through its Chat Completions API. Without it, OpenAI's Responses API is used. |
 | `api_key_env` | `openai` only. Default `OPENAI_API_KEY`; required with `base_url`. |
 | `price` | `{ input, output }` in USD per million tokens. Required for a model an experiment uses. |
 | `fallback` | Another model of the same provider, used when this one fails before it answers. One level only. |
@@ -73,7 +73,7 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | File | Contents |
 |---|---|
 | `agent.yaml`, and other agent files | [ADK agent configuration](https://github.com/sirhco/gadk-rust/tree/main/crates/gadk-configurable) |
-| `prompts/<name>.yaml` | One prompt's versions and labels. Written by `lab prompt save`. All prompts together stay under 900 KiB. |
+| `prompts/<name>.yaml` | One prompt's versions and labels. Written by `lab prompt save`. All prompts together stay under 900 KiB. `created_at` is an RFC 3339 time; a rollout has a `version` of 1 or more and a `percent` of 1 to 99. |
 | `evals/<name>.yaml` | [Test conversations](https://github.com/sirhco/gadk-rust/tree/main/crates/gadk-eval#eval-set-format) |
 | `experiments/<name>.yaml` | Variants to compare |
 | `deploy.yaml` | Optional limits |
@@ -90,7 +90,7 @@ In agent files:
 
 | Key under `limits` | Default | Bounds |
 |---|---|---|
-| `max_concurrent_runs` | 16 | Active runs in one process |
+| `max_concurrent_runs` | 16 | Active runs in one process. At most 10000. |
 | `max_model_calls` | 20 | Model calls in one run, sub-agents included. At most 500, where gadk stops every run. Leave `ADK_MAX_LLM_CALLS`, which changes that, unset. |
 | `max_output_tokens_per_call` | 4096 | Output tokens requested from the model. A reply cut short is not an error. |
 | `max_total_tokens` | 200000 | Tokens in one run. Checked before each model call. |
