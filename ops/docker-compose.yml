@@ -1,43 +1,29 @@
+# A local viewer for traces and metrics, and a Postgres for tests. The agent runs outside it:
+#   docker compose -f ops/docker-compose.yml up -d
+#   OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 lab serve <agent>
+# Then open http://localhost:18888.
 services:
-  webhook-ingestor:
-    build:
-      context: ../stacks/go
-      dockerfile: Dockerfile
-      args:
-        GIT_SHA: local-compose
-        BUILD_ID: compose-1
-    ports:
-      - "8080:8080"
-    environment:
-      LISTEN_ADDR: ":8080"
-      SERVICE_NAME: "webhook-ingestor"
-      WEBHOOK_HMAC_SECRET: "${WEBHOOK_HMAC_SECRET:-local-compose-hmac-secret}"
-      WEBHOOK_REPLAY_WINDOW_SECONDS: "300"
-      WEBHOOK_WORKER_COUNT: "4"
-      WEBHOOK_QUEUE_CAPACITY: "64"
-      WEBHOOK_MAX_ATTEMPTS: "3"
-      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
-      OTEL_EXPORT_INTERVAL_SECONDS: "5"
-      GIT_SHA: "local-compose"
-      BUILD_ID: "compose-1"
-    depends_on:
-      - otel-collector
-
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.114.0
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
     volumes:
       - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
     ports:
-      - "4317:4317"
-      - "4318:4318"
+      - "127.0.0.1:4318:4318"
     depends_on:
-      - aspire-dashboard
+      - viewer
 
-  # Single lightweight OTLP UI for traces, metrics, and logs at http://localhost:18888
-  aspire-dashboard:
+  viewer:
     image: mcr.microsoft.com/dotnet/aspire-dashboard:9.1
     environment:
       DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
     ports:
-      - "18888:18888"
+      - "127.0.0.1:18888:18888"
+
+  # TEST_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres task test:integration
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:5432:5432"

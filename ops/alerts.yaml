@@ -1,69 +1,38 @@
-# Backend-neutral SLO & Alert Catalog (OTLP metric contracts).
-# Map these definitions to Azure Monitor Alerts, AWS CloudWatch Alarms, GCP Alerting Policies,
-# Datadog Monitors, or Grafana/Managed Prometheus. Every rule MUST link to a verified
-# docs/RUNBOOK.md#<anchor> enforced by `task verify-handoff`.
-
-service: webhook-ingestor
+# Alert definitions, to be created in the monitoring system you use. The queries are PromQL over
+# the OTLP metrics in docs/DATA_CONTRACTS.md. Every alert links to a runbook section, which
+# `task verify-handoff` checks. Adjust the thresholds to each agent's normal traffic.
+service: agent-runtime
 telemetry_contract: docs/DATA_CONTRACTS.md
 
 alerts:
-  - name: WebhookHighDLQDepth
+  - name: AgentHighErrorRate
     severity: critical
-    metric: webhook_dlq_depth
-    condition: "value > 10"
+    metric: agent.runs
     for: 5m
-    query_example: "webhook_dlq_depth > 10"
-    summary: "Dead-letter queue depth exceeded threshold (> 10 events)"
-    description: "More than 10 webhook events are dead-lettered and require triage and replay."
-    runbook_url: "docs/RUNBOOK.md#high-dlq-depth"
+    query_example: 'sum by (agent) (rate(agent_runs_total{outcome="error"}[5m])) / sum by (agent) (rate(agent_runs_total[5m])) > 0.05'
+    summary: "More than 5% of runs fail"
+    runbook_url: "docs/RUNBOOK.md#high-error-rate"
 
-  - name: WebhookSignatureVerificationSpike
+  - name: AgentHighLatency
     severity: warning
-    metric: webhook_signature_failures_total
-    condition: "rate(5m) > 5/s"
-    for: 3m
-    query_example: "sum(rate(webhook_signature_failures_total[5m])) > 5"
-    summary: "Elevated webhook HMAC signature or replay-window rejections"
-    description: "Inbound authentication failures exceed 5 requests/second over 5 minutes."
-    runbook_url: "docs/RUNBOOK.md#signature-verification-spikes"
+    metric: agent.run.duration
+    for: 10m
+    query_example: 'histogram_quantile(0.95, sum by (agent, le) (rate(agent_run_duration_seconds_bucket[5m]))) > 60'
+    summary: "The slowest 5% of runs take over 60 seconds"
+    runbook_url: "docs/RUNBOOK.md#high-latency"
 
-  - name: WebhookUpstreamDBDegradation
+  - name: AgentSheddingRequests
     severity: critical
-    metric: webhook_store_errors_total
-    condition: "rate(5m) > 1/s"
-    for: 2m
-    query_example: "sum(rate(webhook_store_errors_total[5m])) > 1"
-    summary: "Idempotency store errors detected"
-    description: "Store read/write/transition errors exceed 1/s over 5 minutes."
-    runbook_url: "docs/RUNBOOK.md#upstream-db-degradation"
-
-  - name: WebhookSecretRotationMismatch
-    severity: critical
-    metric: webhook_signature_failures_total
-    filter: 'reason="mismatch"'
-    condition: "rate(5m) > 1/s"
-    for: 2m
-    query_example: 'rate(webhook_signature_failures_total{reason="mismatch"}[5m]) > 1'
-    summary: "HMAC signature mismatches indicate secret rotation drift"
-    description: "Sustained signature mismatches detected; initiate dual-secret rotation checks."
-    runbook_url: "docs/RUNBOOK.md#zero-downtime-secret-rotation"
-
-  - name: WebhookElevatedProcessingLatency
-    severity: warning
-    metric: webhook_processing_duration_seconds
-    condition: "p99(5m) > 2s"
+    metric: agent.requests.shed
     for: 5m
-    query_example: "histogram_quantile(0.99, sum(rate(webhook_processing_duration_seconds_bucket[5m])) by (le)) > 2"
-    summary: "Webhook handler p99 latency above 2 seconds"
-    description: "Processing latency breached SLO; evaluate recent deployments for rollback."
-    runbook_url: "docs/RUNBOOK.md#azure-devops-pipeline-rollbacks"
+    query_example: 'sum by (agent) (rate(agent_requests_shed_total[5m])) > 0'
+    summary: "Runs are refused because every slot is in use"
+    runbook_url: "docs/RUNBOOK.md#shedding-requests"
 
-  - name: WebhookWorkerQueueSaturation
+  - name: AgentHighTokenUse
     severity: warning
-    metric: webhook_worker_queue_depth
-    condition: "webhook_worker_queue_depth / webhook_worker_queue_capacity > 0.85"
-    for: 3m
-    query_example: "(webhook_worker_queue_depth / clamp_min(webhook_worker_queue_capacity, 1)) > 0.85"
-    summary: "Bounded worker pool queue exceeds 85% capacity"
-    description: "Ingress is nearing or actively returning 503 backpressure responses."
-    runbook_url: "docs/RUNBOOK.md#worker-pool-saturation"
+    metric: gen_ai.client.token.usage
+    for: 15m
+    query_example: 'sum by (agent) (rate(gen_ai_client_token_usage_sum[15m])) > 3 * sum by (agent) (rate(gen_ai_client_token_usage_sum[1d]))'
+    summary: "Token use is over three times the daily average"
+    runbook_url: "docs/RUNBOOK.md#high-token-use"

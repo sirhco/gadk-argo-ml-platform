@@ -1,94 +1,138 @@
-# Data Contracts & Canonical Wire Protocols
+# Contracts
 
-This document defines the immutable wire contracts shared across all polyglot stacks (`go`, `rust`, `dotnet`, `python`, `typescript`), backend-neutral alert rules (`ops/alerts.yaml`), and dashboards (`ops/dashboard.json`). Any change to these contracts must update `api/openapi.yaml` and pass contract tests in the same pull request.
+What other systems and people rely on: the HTTP API, the files a team writes, and the telemetry. Change this document in the same pull request as the behavior.
 
-## 1. Webhook Authentication & Replay Protection
+## 1. HTTP API
 
-Every request to `POST /v1/webhooks/events` must supply:
+[api/openapi.yaml](../api/openapi.yaml) lists the routes. The names of request fields follow the ADK API, so ADK clients work.
 
-| Header | Format | Constraints |
-|---|---|---|
-| `X-Webhook-Signature` | `v1=<64-lowercase-hex>` | HMAC-SHA256 digest using active primary or secondary shared secret |
-| `X-Webhook-Timestamp` | Base-10 Unix epoch seconds | Must satisfy `abs(server_now - timestamp) <= WEBHOOK_REPLAY_WINDOW_SECONDS` (default `300`) |
-| `Idempotency-Key` | ASCII `[A-Za-z0-9._:-]` | Length `1..=128`; scopes deduplication and state transitions |
-| `traceparent` | `00-<32hex>-<16hex>-<2hex>` | Optional W3C TraceContext; generated automatically when absent |
+- `appName` is the `name` in the root agent's `agent.yaml`, not the folder's name.
+- **Create a session before a run.** A run in a session that does not exist gets 404.
+- **Credentials:** `Authorization: Bearer <Google ID token>` for the `audience` in `platform.yaml`, from a service account it allows. In local mode there are none.
+- **Who may act for whom:** a caller may use only its own identity as `userId`, unless `act_as_users` is true.
 
-### Canonical Signing Payload
+| Status | Meaning |
+|---|---|
+| 400 | The body is not valid |
+| 401 | No valid credentials; the body was not read |
+| 403 | The caller may not act as this user, or the browser origin is not allowed |
+| 404 | No such session, or live sessions are off |
+| 500 | The run failed; the body says why |
+| 503 | Every run slot is in use; retry after the seconds in `Retry-After`. On `/run_live`, every live session is in use, without that header. |
+| 504 | The run reached `run_timeout_seconds` |
 
-The exact byte sequence signed with HMAC-SHA256 is:
+`/run_sse` answers 200 once the run starts, and sends each event as `data: <JSON>`. A run that fails later ends with this frame:
 
 ```text
-<X-Webhook-Timestamp>.<raw-utf8-request-body-bytes>
+event: error
+data: {"error":"limit reached: max_model_calls (20)"}
 ```
 
-Comparison **must** use constant-time equality against `WEBHOOK_HMAC_SECRET` first, and if configured, against `WEBHOOK_HMAC_SECRET_SECONDARY` to support zero-downtime key rotation (see `docs/RUNBOOK.md#zero-downtime-secret-rotation`).
+`/healthz` answers 200 while the process runs. `/readyz` answers 200 when it accepts traffic, else 503.
 
-## 2. Canonical Webhook JSON Envelope
+## 2. Team files
 
-```json
-{
-  "event_id": "evt_01J9X2K8A3M7V2Q9R4T6W8Y0Z1",
-  "event_type": "invoice.paid",
-  "source": "billing-engine",
-  "payload": {
-    "invoice_id": "inv_99482",
-    "amount_cents": 12500,
-    "currency": "USD"
-  }
-}
-```
+Every file rejects unknown keys. No file holds a secret: keys ending in `_env` name environment variables.
 
-Validation rules:
-- Request body size ceiling: `1 MiB` (`1048576` bytes).
-- `event_id`, `event_type`, `source`: required non-empty strings, max 128 characters, trimmed of leading/trailing whitespace.
-- `payload`: required JSON object (non-null).
-- `payload_hash`: lowercase hex SHA-256 of the raw request body bytes, persisted on initial ingestion to detect key reuse conflicts (`409 Conflict`).
+### `models.yaml`
 
-## 3. Deterministic Idempotency State Machine
+| Key under `models.<name>` | Meaning |
+|---|---|
+| `provider` | `gemini_vertex`, `anthropic_vertex`, `openai` or `fake` |
+| `model` | The provider's model ID |
+| `location`, `project` | Vertex providers only. `project` defaults to `GOOGLE_CLOUD_PROJECT`. They use Application Default Credentials. |
+| `base_url` | `openai` only: a compatible server, called through its Chat Completions API. Without it, OpenAI's Responses API is used. |
+| `api_key_env` | `openai` only. Default `OPENAI_API_KEY`; required with `base_url`. |
+| `price` | `{ input, output }` in USD per million tokens. Required for a model an experiment uses. |
+| `fallback` | Another model of the same provider, used when this one fails before it answers. One level only. |
+| `replies` | `fake` only: what it answers, in order. The last reply repeats. |
 
-| From State | To State | Trigger | Guarantees |
-|---|---|---|---|
-| *(none)* | `Received` | First valid `POST /v1/webhooks/events` | Atomic insert keyed by `Idempotency-Key` with `payload_hash` |
-| `Received` | `Processing` | Worker claims queued item | Increments `attempts` by 1 |
-| `Processing` | `Succeeded` | Domain handler returns nil/Ok | Terminal success state; future duplicates return `200 OK` |
-| `Processing` | `Received` | Retryable handler failure with `attempts < max_attempts` | Scheduled after exponential backoff + jitter |
-| `Processing` | `DeadLettered` | Handler failure with `attempts >= max_attempts` | Captures `last_error`; visible in `GET /v1/dlq` |
-| `DeadLettered` | `Received` | `POST /v1/dlq/{idempotency_key}/replay` | Resets `attempts` to `0`, increments `replay_count`, clears `last_error` |
+A `fake` model answers from its script and is refused outside local mode. A reply can set `text`, `echo_instruction`, `delay_ms`, `hang`, `tokens: { input, output }`, `no_tokens`, `error: { code, message }` or `call: { name, args }`.
 
-All other state transitions are rejected with `ErrInvalidTransition`.
+### `tools.yaml`
 
-## 4. Telemetry Contracts
+| Key under `tools.<name>` | Meaning |
+|---|---|
+| `type` | `mcp` or `openapi` |
+| `endpoints` | `{ live, test }`, as http or https URLs. Experiments need `test`. |
+| `spec` | `openapi` only: the OpenAPI document, relative to `tools.yaml` |
+| `auth` | Optional: `{ bearer_env }` |
 
-### Structured JSON Log Fields
+### `platform.yaml`
 
-Every application log entry is emitted as single-line JSON to `stdout` with:
-- `time` (RFC3339Nano UTC)
-- `level` (`INFO`, `WARN`, `ERROR`)
-- `msg` (human-readable event summary)
-- `service` (`webhook-ingestor`)
-- `git_sha` (immutable commit SHA from build metadata)
-- `build_id` (Azure Pipelines `Build.BuildId`, GitHub Actions `github.run_id`, or `local`)
-- `trace_id` (32-hex W3C trace identifier)
-- `span_id` (16-hex W3C span identifier)
-- `event_id` (empty string outside event scope)
-- `idempotency_key` (empty string outside event scope)
+| Key | Meaning |
+|---|---|
+| `listen` | Default `0.0.0.0:8080` |
+| `auth` | Required: `type: google_oidc`, `audience`, `allowed_service_accounts`, and `act_as_users` (default false) |
+| `sessions` | Required: `{ url_env }`, naming the variable with the `postgres://` URL |
+| `drain_delay_seconds` | Default 5 |
+| `drain_timeout_seconds` | Default 300 |
 
-### OTLP Metrics & Local `/metrics` Exposition
+### Agent folder
 
-Primary reference services push standard OTLP/HTTP JSON payloads (`/v1/traces` and `/v1/metrics`) to `OTEL_EXPORTER_OTLP_ENDPOINT` every `OTEL_EXPORT_INTERVAL_SECONDS` (default `15`s) and during graceful `SIGTERM`/`SIGINT` drain. The same metric names and labels are also rendered on `GET /metrics` (OpenMetrics/Prometheus text format) for lightweight local `curl` triage:
+| File | Contents |
+|---|---|
+| `agent.yaml`, and other agent files | [ADK agent configuration](https://github.com/sirhco/gadk-rust/tree/main/crates/gadk-configurable) |
+| `prompts/<name>.yaml` | One prompt's versions and labels. Written by `lab prompt save`. All prompts together stay under 900 KiB. |
+| `evals/<name>.yaml` | [Test conversations](https://github.com/sirhco/gadk-rust/tree/main/crates/gadk-eval#eval-set-format) |
+| `experiments/<name>.yaml` | Variants to compare |
+| `deploy.yaml` | Optional limits |
 
-| Metric | Type | Labels | Purpose |
-|---|---|---|---|
-| `webhook_events_received_total` | Counter | `status` | Ingress outcomes (`accepted`, `duplicate`, `conflict`, `rejected_signature`, `rejected_replay`, `rejected_overloaded`, `invalid_payload`) |
-| `webhook_events_processed_total` | Counter | `outcome` | Worker outcomes (`succeeded`, `retried`, `dead_lettered`, `replayed`) |
-| `webhook_signature_failures_total` | Counter | `reason` | Auth failures (`missing_header`, `invalid_format`, `mismatch`, `expired_timestamp`, `future_timestamp`) |
-| `webhook_dlq_depth` | Gauge | *(none)* | Current count of records in `DeadLettered` state |
-| `webhook_worker_queue_depth` | Gauge | *(none)* | Current number of items queued in bounded worker channel |
-| `webhook_worker_queue_capacity` | Gauge | *(none)* | Configured maximum capacity of bounded worker channel |
-| `webhook_store_errors_total` | Counter | `operation` | Persistence layer errors (`get`, `put`, `transition`) |
-| `webhook_processing_duration_seconds` | Histogram | *(none)* | End-to-end handler execution latency in seconds |
+In agent files:
 
-## 5. Schema Evolution & Compatibility Policy
+- `model` is a name in `models.yaml`.
+- `instruction_prompt` names a prompt and uses its `production` version. It replaces `instruction`.
+- A remote tool is `- { name: RemoteTool, args: { endpoint: <name in tools.yaml>, tools: [<optional filter>] } }`.
+- The built-in tools are `exit_loop`, `google_search`, `url_context`, `google_maps_grounding` and `ExampleTool`. `McpToolset`, `AgentTool` and `LongRunningFunctionTool` are refused; use `RemoteTool` and `sub_agents`.
+- Keys inside `generate_content_config` are lowercase without separators, such as `maxoutputtokens`.
 
-- Additive optional fields on `WebhookEventRequest.payload` are backwards-compatible under `/v1/`.
-- Breaking changes (removing fields, changing signature format, changing state enum names) require a new path prefix (`/v2/`) running concurrently for at least one full release cycle.
+### `deploy.yaml`
+
+| Key under `limits` | Default | Bounds |
+|---|---|---|
+| `max_concurrent_runs` | 16 | Active runs in one process |
+| `max_model_calls` | 20 | Model calls in one run, sub-agents included. At most 500, where gadk stops every run. Leave `ADK_MAX_LLM_CALLS`, which changes that, unset. |
+| `max_output_tokens_per_call` | 4096 | Output tokens requested from the model. A reply cut short is not an error. |
+| `max_total_tokens` | 200000 | Tokens in one run. Checked before each model call. |
+| `run_timeout_seconds` | 300 | Time of one run. In an experiment, times the number of turns in the longest conversation. |
+| `max_live_sessions` | 0 | WebSocket sessions on `/run_live`. 0 turns them off. Other limits do not bound them. |
+
+### Experiment
+
+| Key | Meaning |
+|---|---|
+| `set` | The eval set, relative to this file |
+| `runs` | Runs of each conversation, 1 to 20, default 1 |
+| `max_cost_usd` | Required. No model call starts once this is spent. |
+| `judge` | The model that grades. Default: the first variant's root model. |
+| `simulator` | The model that plays the user. Default: the judge. |
+| `variants` | 2 to 10; the first is the baseline |
+
+A variant has a `name` and any of `model` (the root agent's), `prompt: { version, name }` (default: the root agent's prompt) and `agent` (another agent file).
+
+## 3. Experiment output
+
+Reports go to `.lab/reports`, which Git ignores, or to `--out`:
+
+- `experiments/<report>.json` is gadk's report. Browse it with `gadk-console --reports <folder>`.
+- `runs/<report>.json` records the inputs: `inputs_sha256`, `git_commit`, `git_dirty`, `runner_version`, `total_cost_usd`, `cost_cap_reached`, and for each variant its `agent_file`, `prompts` and `models`.
+
+`inputs_sha256` covers the agent folder, `models.yaml`, `tools.yaml` and the OpenAPI documents it names.
+
+## 4. Telemetry
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event records over OTLP/HTTP.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `agent.runs` | Counter | `agent`, `outcome` |
+| `agent.run.duration` | Histogram, seconds | `agent`, `outcome` |
+| `agent.requests.shed` | Counter | `agent` |
+| `agent.limit.hits` | Counter | `agent`, `limit` |
+| `gen_ai.client.token.usage` | Histogram, tokens | `agent`, `gen_ai.token.type` (`input`, `output`) |
+
+`outcome` is `ok`, `error`, `rejected` (the request was not valid) or `cancelled` (the client left).
+
+Logs are JSON lines on stdout, at level INFO and above. Each has `timestamp`, `level`, `target`, `message`, `agent`, `git_sha` and `build_id`; lines about a run also have `trace_id`. The last two come from the environment variables `GIT_SHA` and `BUILD_ID`, which the image sets.
+
+Message content, tool arguments and credentials are not logged. The error text of a failed model or tool call can quote them, so it is only in the trace. gadk adds message content to exported records only when `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` is set.

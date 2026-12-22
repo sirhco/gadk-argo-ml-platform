@@ -1,68 +1,32 @@
-# OpenTelemetry Collector routing configuration.
-# Production topology guidance (see docs/ARCHITECTURE.md):
-#   - Kubernetes (AKS/EKS/GKE): deploy as a node-level DaemonSet + optional Gateway (not per-pod sidecar).
-#   - Managed PaaS (Azure Container Apps, Cloud Run): point OTEL_EXPORTER_OTLP_ENDPOINT at the platform OTLP agent or vendor OTLP/HTTPS endpoint.
-#   - Local development: docker compose -f ops/docker-compose.yml up --build -> Aspire Dashboard at http://localhost:18888.
-
+# Receives OTLP from agents and forwards it. To use another backend, change only `exporters`
+# and the pipelines below; the agents stay the same. On GKE, use the `googlecloud` exporter.
 receivers:
   otlp:
     protocols:
-      grpc:
-        endpoint: 0.0.0.0:4317
       http:
         endpoint: 0.0.0.0:4318
 
 processors:
   batch:
     timeout: 2s
-    send_batch_size: 256
 
 exporters:
-  # Local development viewer: OpenTelemetry Aspire Dashboard (traces + metrics + logs)
-  otlp/aspire:
-    endpoint: aspire-dashboard:18889
+  otlp/viewer:
+    endpoint: viewer:18889
     tls:
       insecure: true
-
-  # Cloud & SaaS backend examples (swap exporter in `service.pipelines` below; zero app code changes):
-  #
-  # 1. Azure Monitor / Application Insights:
-  # azuremonitor:
-  #   connection_string: "${env:APPLICATIONINSIGHTS_CONNECTION_STRING}"
-  #
-  # 2. AWS CloudWatch & X-Ray (OTLP/HTTP with SigV4 auth extension):
-  # otlphttp/aws:
-  #   endpoint: "https://xray.${env:AWS_REGION}.amazonaws.com"
-  #   auth:
-  #     authenticator: sigv4auth
-  #
-  # 3. Google Cloud Operations (Cloud Trace + Cloud Monitoring):
-  # googlecloud:
-  #   project: "${env:GOOGLE_CLOUD_PROJECT}"
-  #
-  # 4. Datadog:
-  # datadog:
-  #   api:
-  #     key: "${env:DD_API_KEY}"
-  #     site: "datadoghq.com"
-  #
-  # 5. Generic OTLP SaaS (Honeycomb, Grafana Cloud, New Relic, Dynatrace):
-  # otlphttp/vendor:
-  #   endpoint: "${env:VENDOR_OTLP_ENDPOINT}"
-  #   headers:
-  #     Authorization: "Bearer ${env:VENDOR_OTLP_TOKEN}"
 
 service:
   pipelines:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [otlp/aspire]
+      exporters: [otlp/viewer]
     metrics:
       receivers: [otlp]
       processors: [batch]
-      exporters: [otlp/aspire]
+      exporters: [otlp/viewer]
     logs:
       receivers: [otlp]
       processors: [batch]
-      exporters: [otlp/aspire]
+      exporters: [otlp/viewer]
