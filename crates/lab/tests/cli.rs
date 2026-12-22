@@ -500,6 +500,17 @@ fn names_on_the_command_line_do_not_lead_out_of_their_folder() {
     assert_eq!(tree(p), before);
 }
 
+/// A stdout whose reader has left: every write fails with a broken pipe. Dropping the reader of a
+/// pipe is not enough: on macOS a process that another test starts at that moment can inherit it
+/// and keep it open. This socket refuses writes whoever holds a copy of its other end.
+#[cfg(unix)]
+fn stdout_without_reader() -> Stdio {
+    let (_reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    std::os::fd::OwnedFd::from(writer).into()
+}
+
+#[cfg(unix)]
 #[test]
 fn a_reader_that_has_left_is_not_an_error() {
     let dir = new_team();
@@ -508,10 +519,8 @@ fn a_reader_that_has_left_is_not_an_error() {
         &["run", "my-bot", "hello"],
         &["new", "other"],
     ] {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
         let out = command(dir.path(), args)
-            .stdout(writer)
+            .stdout(stdout_without_reader())
             .stderr(Stdio::piped())
             .output()
             .unwrap();
@@ -728,16 +737,15 @@ fn piped_lines_stop_at_the_first_error() {
     assert!(r.err.contains("broken"), "{}", r.err);
 }
 
+#[cfg(unix)]
 #[test]
 fn run_stops_when_the_reader_has_left() {
     let dir = new_team();
     // Without stopping, the second message would hang.
     set_replies(dir.path(), "{text: one}, {hang: true}");
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
     let mut child = command(dir.path(), &["run", "my-bot"])
         .stdin(Stdio::piped())
-        .stdout(writer)
+        .stdout(stdout_without_reader())
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(b"a\nb\nc\n").unwrap();
