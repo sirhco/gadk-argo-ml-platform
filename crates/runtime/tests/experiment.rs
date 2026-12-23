@@ -10,8 +10,9 @@ use std::time::Duration;
 use common::{TeamDir, main_model};
 use gadk_eval_monitor::ReportStore;
 use runtime::Error;
-use runtime::agent::Team;
+use runtime::agent::{AgentBundle, LoadOptions, Team};
 use runtime::experiment::{ExperimentPlan, Outcome};
+use runtime::tools::EndpointKind;
 use tokio_util::sync::CancellationToken;
 
 const SET: &str = "name: s\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n";
@@ -582,6 +583,95 @@ async fn an_experiment_that_needs_a_hidden_file_is_refused() {
         "tools:\n  orders: {type: openapi, spec: specs/.orders.yaml, endpoints: {live: 'http://localhost', test: 'http://localhost'}}\n",
     );
     refused(&t, "tools.orders.spec: a hidden file").await;
+}
+
+#[tokio::test]
+async fn an_agent_file_that_refers_to_a_hidden_file_is_refused() {
+    let with_sub = |name: &str, sub: &str| {
+        format!("agent_class: LoopAgent\nname: {name}\nsub_agents: [{{config_path: {sub}}}]\n")
+    };
+    let workflow = "agent_class: Workflow\nname: bot\nedges: [[START, .sub.yaml]]\n".to_owned();
+    let leaf = "name: leaf\nmodel: main\ninstruction: Hi.\n".to_owned();
+    let bot = common::AGENT.to_owned();
+    // The files beside `agent.yaml`, and the message.
+    for (files, want) in [
+        (
+            vec![
+                ("agent.yaml", with_sub("bot", ".sub.yaml")),
+                (".sub.yaml", leaf.clone()),
+            ],
+            "variants[0] (a): {dir}/agent.yaml: agent file \".sub.yaml\": a hidden file",
+        ),
+        (
+            vec![
+                ("agent.yaml", with_sub("bot", "subs/mid.yaml")),
+                ("subs/mid.yaml", with_sub("mid", ".deep/leaf.yaml")),
+                ("subs/.deep/leaf.yaml", leaf.clone()),
+            ],
+            "/subs/mid.yaml: agent file \".deep/leaf.yaml\": a hidden file",
+        ),
+        (
+            vec![
+                ("agent.yaml", bot),
+                ("alt.yaml", with_sub("bot", ".sub.yaml")),
+                (".sub.yaml", leaf.clone()),
+            ],
+            "variants[1] (b): {dir}/alt.yaml: agent file \".sub.yaml\": a hidden file",
+        ),
+        (
+            vec![("agent.yaml", workflow), (".sub.yaml", leaf.clone())],
+            "variants[0] (a): {dir}/agent.yaml: agent file \".sub.yaml\": a hidden file",
+        ),
+    ] {
+        let alt = files.iter().any(|(name, _)| *name == "alt.yaml");
+        let b = if alt {
+            "{name: b, agent: alt.yaml}"
+        } else {
+            "{name: b}"
+        };
+        let t = team(
+            &main_model(""),
+            &format!("judge: main\nmax_cost_usd: 1\nvariants: [{{name: a}}, {b}]\n"),
+        );
+        for (name, text) in &files {
+            t.write(&format!("agents/bot/{name}"), text);
+        }
+        let want = want.replace("{dir}", t.agent_dir().to_str().unwrap());
+        let e = plan(&t).await.err().expect(&want);
+        assert_eq!(e.exit_code(), 1);
+        assert!(e.to_string().contains(&want), "{want}: {e}");
+        // Only an experiment refuses it.
+        let options = LoadOptions::new(EndpointKind::Test);
+        let served = AgentBundle::load(&t.agent_dir(), &t.team(), &options).await;
+        assert!(served.is_ok(), "{:?}", served.err());
+    }
+}
+
+/// A Kubernetes ConfigMap volume: each file is a link through the hidden `..data`.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_visible_link_to_a_hidden_file_is_an_input() {
+    use std::os::unix::fs::symlink;
+    let t = team(
+        &main_model(""),
+        "judge: main\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    t.write(
+        "agents/bot/..data/agent.yaml",
+        "agent_class: LoopAgent\nname: bot\nsub_agents: [{config_path: sub.yaml}]\n",
+    );
+    t.write(
+        "agents/bot/..data/sub.yaml",
+        "name: sub\nmodel: main\ninstruction: Linked.\n",
+    );
+    std::fs::remove_file(t.agent_dir().join("agent.yaml")).unwrap();
+    for name in ["agent.yaml", "sub.yaml"] {
+        symlink(format!("..data/{name}"), t.agent_dir().join(name)).unwrap();
+    }
+    let inputs = plan(&t).await.unwrap().inputs(&t.team(), &[]).unwrap();
+    let copy: serde_json::Value = serde_json::from_str(&inputs.to_json()).unwrap();
+    let sub = copy["files"]["agent/sub.yaml"]["text"].as_str().unwrap();
+    assert!(sub.contains("Linked."), "{copy}");
 }
 
 #[tokio::test]

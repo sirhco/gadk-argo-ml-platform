@@ -134,7 +134,7 @@ In agent files:
 
 A variant has a `name` and any of `model` (the root agent's), `prompt: { version, name }` (default: the root agent's prompt) and `agent` (another agent file, relative to the agent folder and inside it: no absolute path, no `..`, no link that leads out).
 
-`set`, a variant's `agent` and the `spec` of a tool may not name a hidden file, one with a part that starts with `.` (`.` and `..` themselves do not count).
+`set`, a variant's `agent`, the `spec` of a tool, and the sub-agents and workflow nodes that an agent file names, at any depth, may not be a hidden file, one with a part that starts with `.` (`.` and `..` themselves do not count). The rule looks at names: a link with a visible name is followed, wherever it leads, so its content is part of the experiment.
 
 In an experiment every prompt, sub-agents' included, stays at the version its `production` label has at the start, or the version the variant sets. Rollouts do not apply.
 

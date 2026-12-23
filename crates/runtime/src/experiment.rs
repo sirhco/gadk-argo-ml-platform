@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use gadk_agent::Agent;
+use gadk_configurable::config::unmarshal;
 use gadk_engine::runner::PluginConfig;
 use gadk_eval::{
     CaseRun, EvalCase, EvalReport, EvalSet, Evaluator, MeasuredReport, RunMetrics, RunTranscript,
@@ -16,6 +17,7 @@ use gadk_eval::{
 };
 use gadk_eval_monitor::{ExperimentReport, ReportStore};
 use gadk_guard::ModelPrice;
+use gadk_platform::safe_subpath;
 use gadk_prompts::Selector;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ use crate::inputs::{HIDDEN, Inputs, is_hidden};
 use crate::limits;
 use crate::models::ModelOptions;
 use crate::tools::EndpointKind;
+use crate::validate::referred_files;
 
 /// How many conversations run at the same time.
 const CONCURRENCY: usize = 4;
@@ -132,6 +135,9 @@ impl ExperimentPlan {
             };
             match AgentBundle::load(agent_dir, team, &options).await {
                 Ok(b) => {
+                    if let Err(e) = refuse_hidden_files(&agent_file(agent_dir, &options.file)?) {
+                        problems.push(path, at(&e));
+                    }
                     used.extend(b.models);
                     variants.push(options);
                 }
@@ -536,6 +542,30 @@ fn variant_options(agent_dir: &Path, v: &VariantEntry) -> Result<LoadOptions, Pr
         options.prompt = Some((name, p.version));
     }
     Ok(options)
+}
+
+/// Refuses an agent file that refers to a hidden file, directly or through others. gadk has loaded
+/// them all, so they can be read and form no cycle.
+fn refuse_hidden_files(root: &Path) -> Result<(), Problem> {
+    let mut open = vec![root.to_path_buf()];
+    let mut seen = BTreeSet::new();
+    while let Some(path) = open.pop() {
+        let data = std::fs::read(&path).map_err(|e| Problem::new(&path, e))?;
+        let config = unmarshal(&data).map_err(|e| Problem::new(&path, e))?;
+        for file in referred_files(&config) {
+            if is_hidden(Path::new(&file)) {
+                let message = format!("agent file {file:?}: {HIDDEN}");
+                return Err(Problem::new(&path, message));
+            }
+            // The path gadk opens: a reference is relative to where a link leads.
+            let (target, _) =
+                safe_subpath(dir_of(&path), &file).map_err(|e| Problem::new(&path, e))?;
+            if seen.insert(target.clone()) {
+                open.push(target);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn model_records<'a>(
