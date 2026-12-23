@@ -6,6 +6,7 @@ use std::fmt;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use jiff::{SignedDuration, Timestamp};
+use runtime::Error;
 use runtime::config::ClusterFile;
 use serde_json::{Map, Value, json};
 
@@ -15,6 +16,9 @@ pub const CONTAINER: &str = "runner";
 const AGENT: &str = "lab/agent";
 const EXPERIMENT: &str = "lab/experiment";
 const SUBMITTED_BY: &str = "lab/submitted-by";
+const MARK: &str = "lab/submission";
+/// The variable that names the file with Google's credentials.
+const GOOGLE_CREDENTIALS: &str = "GOOGLE_APPLICATION_CREDENTIALS";
 /// Kubernetes sets it on a Job's pods.
 pub const JOB_NAME: &str = "batch.kubernetes.io/job-name";
 
@@ -30,6 +34,8 @@ pub struct Submission<'a> {
     pub experiment: &'a str,
     /// Who sends it, for people. It must not reach the pod.
     pub user: &'a str,
+    /// A random text, by which `lab` knows its own Job when the answer to its creation was lost.
+    pub mark: &'a str,
     /// The commit of the checkout, and whether it had uncommitted changes.
     pub git: Option<(&'a str, bool)>,
     /// The keys the pod needs from the Secret.
@@ -84,7 +90,7 @@ impl Submission<'_> {
                 .push(json!({"name": "google", "secret": {"secretName": secret, "items": items}}));
             mounts.push(json!({"name": "google", "mountPath": "/google", "readOnly": true}));
             let path = "/google/credentials.json";
-            env.push(json!({"name": "GOOGLE_APPLICATION_CREDENTIALS", "value": path}));
+            env.push(json!({"name": GOOGLE_CREDENTIALS, "value": path}));
         }
         let size = json!({"cpu": c.cpu, "memory": c.memory});
         let container = unexpanded(json!({
@@ -110,6 +116,7 @@ impl Submission<'_> {
                     AGENT: self.agent,
                     EXPERIMENT: self.experiment,
                     SUBMITTED_BY: self.user,
+                    MARK: self.mark,
                 },
             },
             "spec": {
@@ -157,6 +164,45 @@ impl Submission<'_> {
             "binaryData": data,
         })
     }
+}
+
+/// Whether the Job comes from the submission with this mark.
+pub fn has_mark(job: &Value, mark: &str) -> bool {
+    job["metadata"]["annotations"][MARK] == mark
+}
+
+/// Refuses a variable that the pod would get twice. Kubernetes takes the last value, so a plain
+/// setting would win over a key.
+pub fn check_env(cluster: &ClusterFile, env_names: &BTreeSet<String>) -> Result<(), Error> {
+    let mut twice = Vec::new();
+    let credentials = GOOGLE_CREDENTIALS.to_owned();
+    let has_credentials = cluster.google_credentials_secret.is_some();
+    let all: BTreeSet<&String> = env_names
+        .iter()
+        .chain(cluster.env.keys())
+        .chain([&credentials])
+        .collect();
+    for name in all {
+        let places = [
+            (
+                env_names.contains(name),
+                "as a key in models.yaml or tools.yaml",
+            ),
+            (cluster.env.contains_key(name), "in `env` in cluster.yaml"),
+            (
+                has_credentials && *name == credentials,
+                "by `google_credentials_secret` in cluster.yaml",
+            ),
+        ];
+        let places: Vec<_> = places.iter().filter(|(is, _)| *is).map(|p| p.1).collect();
+        if places.len() > 1 {
+            twice.push(format!("{name} is set twice: {}", places.join(" and ")));
+        }
+    }
+    if twice.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Setup(twice.join("\n")))
 }
 
 /// The container with every string that Kubernetes expands taken literally. In those, `$(NAME)`
@@ -524,6 +570,7 @@ mod tests {
             agent: "bot",
             experiment: "x",
             user: "ada@example.com",
+            mark: "m1",
             git: Some(("abc", true)),
             env_names: &env_names.iter().map(|s| (*s).to_owned()).collect(),
             files: &files.map(|(k, v)| (k.to_owned(), v.to_vec())).into(),
@@ -610,10 +657,43 @@ mod tests {
             ])
         );
         assert!(!template.to_string().contains("ada@"), "{template}");
+        assert!(has_mark(&job, "m1") && !has_mark(&job, "m2") && !has_mark(&json!({}), ""));
         assert_eq!(
             job["metadata"]["annotations"][SUBMITTED_BY],
             "ada@example.com"
         );
+    }
+
+    #[test]
+    fn a_variable_has_one_source() {
+        let names = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect();
+        let env = "env: {GOOGLE_CLOUD_PROJECT: s3cret}\n";
+        let secret = "google_credentials_secret: s3cret\n";
+        let both = format!("{env}{secret}");
+        check_env(&cluster(&both), &names(&["A_KEY"])).unwrap();
+        check_env(&cluster(env), &names(&[GOOGLE_CREDENTIALS])).unwrap();
+        let mut in_env = cluster(secret);
+        let value = "s3cret".to_owned();
+        in_env.env.insert(GOOGLE_CREDENTIALS.to_owned(), value);
+        for (file, keys, name) in [
+            (
+                cluster(env),
+                names(&["GOOGLE_CLOUD_PROJECT"]),
+                "GOOGLE_CLOUD_PROJECT",
+            ),
+            (
+                cluster(secret),
+                names(&[GOOGLE_CREDENTIALS]),
+                GOOGLE_CREDENTIALS,
+            ),
+            (in_env, names(&[]), GOOGLE_CREDENTIALS),
+        ] {
+            let e = check_env(&file, &keys).unwrap_err();
+            assert_eq!(e.exit_code(), 1);
+            let e = e.to_string();
+            assert!(e.starts_with(name) && e.contains("cluster.yaml"), "{e}");
+            assert!(!e.contains("s3cret"), "{e}");
+        }
     }
 
     #[test]

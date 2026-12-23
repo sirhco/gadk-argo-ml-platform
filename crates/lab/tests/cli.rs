@@ -976,6 +976,7 @@ fn help_explains_every_argument() {
         &["run"],
         &["serve"],
         &["experiment"],
+        &["submit"],
         &["logs"],
         &["stop"],
         &["prompt", "save"],

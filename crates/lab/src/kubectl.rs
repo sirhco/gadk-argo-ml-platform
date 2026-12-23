@@ -29,6 +29,27 @@ impl Failure {
         let answers = ["(NotFound)", "(Forbidden)", "(Unauthorized)"];
         !self.started || answers.iter().any(|a| self.message.contains(a))
     }
+
+    /// Whether the cluster said no, so that nothing was created. Any other failure, such as a broken
+    /// connection, leaves that open.
+    pub fn is_refusal(&self) -> bool {
+        const REASONS: [&str; 5] = [
+            "AlreadyExists",
+            "BadRequest",
+            "Forbidden",
+            "NotFound",
+            "Unauthorized",
+        ];
+        let is_refusal = |line: &str| {
+            let line = line.strip_prefix("kubectl: ").unwrap_or(line);
+            let reason = line.strip_prefix("Error from server (");
+            reason.is_some_and(|r| REASONS.iter().any(|known| r.starts_with(known)))
+                || line.ends_with("(Unauthorized)")
+                // kubectl's own words for the reason `Invalid`.
+                || (line.starts_with("The ") && line.contains(" is invalid"))
+        };
+        !self.started || self.message.lines().any(is_refusal)
+    }
 }
 
 impl From<Failure> for Error {
@@ -70,8 +91,6 @@ impl Kubectl {
         self.request(args, None).await
     }
 
-    // Used from the next commit on.
-    #[allow(dead_code)]
     /// Creates `object` and returns it as the cluster has it. Not `apply`, which would copy the whole
     /// object into an annotation.
     pub async fn create(&self, object: &Value) -> Result<Value, Failure> {
@@ -329,5 +348,35 @@ impl Patience {
             self.limit.as_secs(),
             f.message
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_answer_is_a_refusal() {
+        for (said, want) in [
+            ("Error from server (Forbidden): exceeded quota: x", true),
+            ("Warning: old\nError from server (AlreadyExists): x", true),
+            ("The Job \"x\" is invalid: spec: Required value", true),
+            (
+                "error: You must be logged in to the server (Unauthorized)",
+                true,
+            ),
+            ("Error from server (Timeout): x", false),
+            ("Error from server (InternalError): (Forbidden)", false),
+            ("Error from server: etcdserver: request timed out", false),
+            ("Unable to connect to the server: EOF", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                refused(said.as_bytes(), "exit status: 1").is_refusal(),
+                want,
+                "{said}"
+            );
+        }
+        assert!(not_started(&ErrorKind::NotFound.into()).is_refusal());
     }
 }

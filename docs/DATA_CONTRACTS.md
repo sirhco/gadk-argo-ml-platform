@@ -200,6 +200,33 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 
 `inputs_sha256` covers the experiment file and its eval set, wherever they are, every file in the agent folder except entries whose name starts with `.`, `models.yaml`, `tools.yaml` and the OpenAPI documents it names. It does not depend on where the checkout is. It leaves out `experiments/` and `runs/` in the output folder, also when that is in the agent folder.
 
+### On a cluster
+
+`lab submit <agent> <experiment>` sends the files that `inputs_sha256` covers, at most 1,000,000 bytes and all inside the team folder, as a ConfigMap to one Kubernetes Job, which stores its output in the bucket of `cluster.yaml`. The paths of the files, with 100 bytes more for each file, may also take at most 1,000,000 bytes, which is enough for some thousands of files. The hash is the same as for a local run. The Job and the ConfigMap are removed 24 hours after the end; the files in the bucket stay.
+
+`lab submit`, `lab logs <job>` and `lab stop <job>` print the job's output and end with the exit code of the experiment, as above. Besides:
+
+| Code | Meaning |
+|---|---|
+| 1 | The files or the setup are wrong, `kubectl` or the cluster refused, the job could not be created, or `lab stop` found a job that had already ended |
+| 2 | The job was lost, could not start or was deleted before it started, or the cluster was out of reach for 5 minutes. A job that is out of reach goes on. |
+| 130 | Ctrl-C ended `lab`; the job goes on, unless `lab submit` had not printed its name yet |
+
+`lab stop` exits 0 when the job had not started. `lab submit --detach` exits 0 once the job exists, and `lab submit` deletes a job that cannot start. It also deletes a job whose files could not be sent, and one whose creation was not confirmed. When it cannot, it names the job, and `lab stop` deletes it.
+
+A variable may not be both a key that the experiment needs and a setting in `cluster.yaml`: `lab submit` refuses that with exit code 1.
+
+Kubernetes joins a container's stdout and stderr. `lab` prints log lines, which are JSON, to stderr and everything else to stdout, so the runner's notes are on stdout, unlike in a local run.
+
+| State | Meaning |
+|---|---|
+| `done`, `failed`, `over budget`, `stopped` | The experiment ended with 0, with 1 or 2, with 3, with 4 |
+| `lost` | It was killed or its pod is gone; the results are lost |
+| `stopping`, `running`, `starting` | |
+| `waiting for room` | The namespace has as many unfinished jobs as it may have |
+| `waiting for a node` | No node has room yet; the cluster may be adding one |
+| `cannot start` | A cause that has lasted 2 minutes, such as a missing key or image |
+
 ## 4. Telemetry
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event records over OTLP/HTTP. Experiments export them too, without the metrics below. This variable, and those for a single signal such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, must be an http or https URL with a host, or the process ends with exit code 1. At exit, sending what is left takes at most 5 seconds; what the collector has not taken by then is lost, and a warning says so.

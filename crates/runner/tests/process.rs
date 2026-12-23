@@ -1219,3 +1219,37 @@ fn an_experiment_stores_its_output_in_a_bucket() {
         );
     }
 }
+
+#[test]
+fn hidden_files_are_refused() {
+    let spec = "openapi: 3.0.0\ninfo: {title: O, version: '1'}\npaths: {/x: {get: {operationId: x, responses: {}}}}\n";
+    for hidden in ["set", "agent", "spec"] {
+        let dir = experiment("{text: hi}", "1");
+        let bot = dir.path().join("bot");
+        let file = bot.join("experiments/x.yaml");
+        let before = std::fs::read_to_string(&file).unwrap();
+        match hidden {
+            "set" => {
+                std::fs::copy(bot.join("evals/s.yaml"), bot.join("evals/.s.yaml")).unwrap();
+                std::fs::write(&file, before.replace("/s.yaml", "/.s.yaml")).unwrap();
+            }
+            "agent" => {
+                std::fs::copy(bot.join("agent.yaml"), bot.join(".alt.yaml")).unwrap();
+                std::fs::write(
+                    &file,
+                    before.replace("{name: b}", "{name: b, agent: .alt.yaml}"),
+                )
+                .unwrap();
+            }
+            _ => {
+                std::fs::write(dir.path().join(".spec.yaml"), spec).unwrap();
+                let tools = "tools:\n  o: {type: openapi, spec: .spec.yaml, endpoints: {live: 'http://x', test: 'http://x'}}\n";
+                std::fs::write(dir.path().join("tools.yaml"), tools).unwrap();
+            }
+        }
+        let ran = output(run_experiment(dir.path(), "x"));
+        let stderr = text(ran.stderr);
+        assert_eq!(ran.status.code(), Some(1), "{hidden}: {stderr}");
+        assert!(stderr.contains("hidden file"), "{hidden}: {stderr}");
+    }
+}

@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -288,14 +288,18 @@ fn interrupt(child: &Child) {
     assert!(sent.unwrap().success());
 }
 
-/// Sends SIGINT once the file `name` is there.
-fn interrupted(c: &Cluster, args: &[&str], name: &str) -> Ran {
-    let child = c.command(args).spawn().unwrap();
+fn wait_for(c: &Cluster, name: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !c.0.path().join(name).exists() {
         assert!(Instant::now() < deadline, "no {name}: {}", c.read("calls"));
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Sends SIGINT once the file `name` is there.
+fn interrupted(c: &Cluster, args: &[&str], name: &str) -> Ran {
+    let child = c.command(args).spawn().unwrap();
+    wait_for(c, name);
     interrupt(&child);
     c.finish(child)
 }
@@ -1372,4 +1376,460 @@ fn ctrl_c_while_a_job_without_its_pod_is_asked_again() {
     let r = interrupted(&c, &["logs", "j"], "here");
     assert_eq!(r.code, Some(130), "{}", r.err);
     assert!(r.err.contains("job j or its pod was deleted"), "{}", r.err);
+}
+
+const SUBMIT: [&str; 5] = ["submit", "my-bot", "first", "--give-up-after", "4"];
+
+#[test]
+fn submitting_creates_the_job_and_then_its_files() {
+    let c = Cluster::new("");
+    std::fs::write(c.team().join("agents/my-bot/.env"), "KEY=secret").unwrap();
+    let r = c.run(&["submit", "my-bot", "first", "--detach"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    let name = r.out.trim_end();
+    assert!(
+        name.starts_with("my-bot-first-") && !name.contains('\n'),
+        "{name}"
+    );
+    assert_eq!(c.calls("get"), 0);
+    let object = |n: u8| serde_json::from_str::<Value>(&c.read(&format!("created-{n}"))).unwrap();
+    let (job, map) = (object(1), object(2));
+    assert_eq!(
+        (&job["kind"], &map["kind"]),
+        (&json!("Job"), &json!("ConfigMap"))
+    );
+    assert_eq!(map["metadata"]["ownerReferences"][0]["uid"], "uid-1");
+    assert_eq!(
+        (&job["metadata"]["name"], &map["metadata"]["name"]),
+        (&json!(name), &json!(name))
+    );
+    assert_eq!(
+        job["metadata"]["annotations"]["lab/submitted-by"],
+        "ada@example.com"
+    );
+    let items = &job["spec"]["template"]["spec"]["volumes"][0]["configMap"]["items"];
+    let places: Vec<_> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["path"].as_str().unwrap())
+        .collect();
+    for place in [
+        "agents/my-bot/agent.yaml",
+        "agents/my-bot/evals/smoke.yaml",
+        "agents/my-bot/experiments/first.yaml",
+        "agents/my-bot/prompts/main.yaml",
+        "models.yaml",
+        "tools.yaml",
+    ] {
+        assert!(places.contains(&place), "{place}: {places:?}");
+    }
+    assert!(!places.iter().any(|p| p.contains("/.")), "{places:?}");
+    assert_eq!(map["binaryData"].as_object().unwrap().len(), places.len());
+}
+
+#[test]
+fn submitting_follows_the_job() {
+    let c = Cluster::new("");
+    c.write("job", job()).write("pod", ended(3, "Error"));
+    c.write("logs", "2026-01-01T00:00:01Z 2 runs\n");
+    let r = c.run(&SUBMIT);
+    assert_eq!(r.code, Some(3), "{}", r.err);
+    assert!(
+        r.out.starts_with("my-bot-first-") && r.out.ends_with("\n2 runs\n"),
+        "{}",
+        r.out
+    );
+}
+
+#[test]
+fn submitting_deletes_a_job_that_cannot_start() {
+    let c = Cluster::new("");
+    without_image(&c);
+    let r = c.run(&SUBMIT);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert_eq!(c.calls("delete job my-bot-first-"), 1);
+}
+
+#[test]
+fn ctrl_c_removes_half_a_job_and_leaves_a_whole_one() {
+    let c = Cluster::new(
+        r#"case " $* " in *" create "*) if [ "$(count n)" = 2 ]; then touch here; exec sleep 60; fi ;; esac"#,
+    );
+    let r = interrupted(&c, &SUBMIT, "here");
+    assert_eq!((r.code, r.out.as_str()), (Some(130), ""), "{}", r.err);
+    assert_eq!(c.calls("delete job my-bot-first-"), 1);
+
+    let c = Cluster::new(r#"case " $* " in *" logs "*) touch here; exec sleep 60 ;; esac"#);
+    c.write("job", job()).write("pod", running());
+    let r = interrupted(&c, &SUBMIT, "here");
+    assert_eq!(r.code, Some(130), "{}", r.err);
+    assert!(r.err.contains("lab stop my-bot-first-"), "{}", r.err);
+    assert_eq!(c.calls("delete"), 0);
+}
+
+#[test]
+fn a_config_map_that_is_refused_takes_the_job_with_it() {
+    let c = Cluster::new(
+        r#"case " $* " in *" create "*)
+  if [ "$(count refuse)" = 2 ]; then echo "Error from server (Forbidden): configmaps is forbidden" >&2; exit 1; fi ;;
+esac"#,
+    );
+    let r = c.run(&SUBMIT);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+    assert!(r.err.contains("configmaps is forbidden"), "{}", r.err);
+    assert_eq!(c.calls("delete job my-bot-first-"), 1);
+}
+
+#[test]
+fn a_full_quota_is_explained() {
+    let c = Cluster::new(
+        r#"case " $* " in *" create "*) echo "Error from server (Forbidden): exceeded quota: experiments" >&2; exit 1 ;; esac"#,
+    );
+    let r = c.run(&SUBMIT);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains("ask the operator"), "{}", r.err);
+    assert_eq!(c.calls("delete"), 0);
+}
+
+/// What `lab submit` says of a team that it must not send. It contacts nothing.
+fn refused(change: impl Fn(&Path)) -> String {
+    let c = Cluster::new("");
+    change(&c.team());
+    let r = c.run(&SUBMIT);
+    assert_eq!(
+        (r.code, r.out.as_str(), c.calls("")),
+        (Some(1), "", 0),
+        "{}",
+        r.err
+    );
+    r.err
+}
+
+const TWO: &str = "max_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n";
+
+#[test]
+fn files_that_are_too_large_are_not_sent() {
+    let err = refused(|team| {
+        for i in 1..=6 {
+            let path = team.join(format!("agents/my-bot/notes-{i}.txt"));
+            std::fs::write(path, "x".repeat(i * 100_000)).unwrap();
+        }
+    });
+    assert!(err.contains("1000000"), "{err}");
+    assert!(err.contains("600000  agents/my-bot/notes-6.txt"), "{err}");
+    assert!(
+        err.contains("notes-2.txt") && !err.contains("notes-1.txt"),
+        "{err}"
+    );
+}
+
+#[test]
+fn files_outside_the_team_folder_are_not_sent() {
+    let set = "name: s\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n";
+    let experiment = "agents/my-bot/experiments/first.yaml";
+    for absolute in [false, true] {
+        let err = refused(|team| {
+            std::fs::write(team.join("../set.yaml"), set).unwrap();
+            let path = match absolute {
+                false => "../../../../set.yaml".to_owned(),
+                // Inside the folder, but in the pod it is somewhere else.
+                true => team
+                    .join("agents/my-bot/evals/smoke.yaml")
+                    .display()
+                    .to_string(),
+            };
+            std::fs::write(team.join(experiment), format!("set: {path}\n{TWO}")).unwrap();
+        });
+        assert!(err.contains("outside the team folder"), "{absolute}: {err}");
+    }
+    let err = refused(|team| {
+        let spec = "openapi: 3.0.0\ninfo: {title: O, version: '1'}\npaths: {/x: {get: {operationId: x, responses: {}}}}\n";
+        std::fs::write(team.join("../spec.yaml"), spec).unwrap();
+        let tools = "tools:\n  o: {type: openapi, spec: ../spec.yaml, endpoints: {live: 'http://x', test: 'http://x'}}\n";
+        std::fs::write(team.join("tools.yaml"), tools).unwrap();
+    });
+    assert!(
+        err.contains("outside the team folder") && err.contains("spec.yaml"),
+        "{err}"
+    );
+}
+
+#[test]
+fn hidden_files_are_refused_by_every_command() {
+    let set = std::include_str!("../templates/smoke.yaml");
+    let spec = "openapi: 3.0.0\ninfo: {title: O, version: '1'}\npaths: {/x: {get: {operationId: x, responses: {}}}}\n";
+    for hidden in ["set", "agent", "spec"] {
+        let c = Cluster::new("");
+        let agent = c.team().join("agents/my-bot");
+        let experiment = match hidden {
+            "set" => {
+                std::fs::write(agent.join("evals/.smoke.yaml"), set).unwrap();
+                format!("set: ../evals/.smoke.yaml\n{TWO}")
+            }
+            "agent" => {
+                std::fs::copy(agent.join("agent.yaml"), agent.join(".alt.yaml")).unwrap();
+                "set: ../evals/smoke.yaml\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b, agent: .alt.yaml}]\n".to_owned()
+            }
+            _ => {
+                std::fs::write(c.team().join(".spec.yaml"), spec).unwrap();
+                let tools = "tools:\n  o: {type: openapi, spec: .spec.yaml, endpoints: {live: 'http://x', test: 'http://x'}}\n";
+                std::fs::write(c.team().join("tools.yaml"), tools).unwrap();
+                format!("set: ../evals/smoke.yaml\n{TWO}")
+            }
+        };
+        std::fs::write(agent.join("experiments/first.yaml"), experiment).unwrap();
+        for args in [
+            &["validate"][..],
+            &["experiment", "my-bot", "first"],
+            &SUBMIT,
+        ] {
+            let r = c.run(args);
+            assert_eq!(
+                (r.code, c.calls("")),
+                (Some(1), 0),
+                "{hidden} {args:?}: {}",
+                r.err
+            );
+            assert!(
+                r.err.contains("hidden file"),
+                "{hidden} {args:?}: {}",
+                r.err
+            );
+        }
+    }
+}
+
+#[test]
+fn a_variable_that_is_set_twice_is_refused() {
+    let model = |key: &str| {
+        format!(
+            "models:\n  demo: {{provider: openai, model: m, base_url: 'http://x', api_key_env: {key}, price: {{input: 1, output: 1}}}}\n"
+        )
+    };
+    for (key, more) in [
+        (
+            "GOOGLE_CLOUD_PROJECT",
+            "env: {GOOGLE_CLOUD_PROJECT: s3cret}\n",
+        ),
+        (
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "google_credentials_secret: s3cret\n",
+        ),
+    ] {
+        let err = refused(|team| {
+            std::fs::write(team.join("models.yaml"), model(key)).unwrap();
+            let path = team.join("cluster.yaml");
+            let before = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, before + more).unwrap();
+        });
+        for part in [key, "models.yaml", "tools.yaml", "cluster.yaml"] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+}
+
+#[test]
+fn too_many_files_are_not_sent() {
+    let err = refused(|team| {
+        let notes = team.join("agents/my-bot").join("n".repeat(200));
+        std::fs::create_dir(&notes).unwrap();
+        for i in 0..3500 {
+            std::fs::write(notes.join(i.to_string()), "").unwrap();
+        }
+    });
+    assert!(err.contains("350") && err.contains("too many"), "{err}");
+}
+
+#[test]
+fn a_job_without_a_known_user_is_submitted() {
+    let c = Cluster::new("");
+    let script = c.read("kubectl");
+    let whoami = script.lines().find(|l| l.contains("auth whoami")).unwrap();
+    c.write(
+        "kubectl",
+        script.replace(whoami, r#"*" auth whoami "*) offline ;;"#),
+    );
+    let r = c.run(&["submit", "my-bot", "first", "--detach"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(
+        c.read("created-1")
+            .contains(r#""lab/submitted-by":"unknown""#),
+        "{}",
+        c.read("created-1")
+    );
+}
+
+/// Shell code for the creation of a Job whose answer is lost, after `first`.
+fn lost_answer(first: &str) -> String {
+    format!(r#"case " $* " in *" create "*) {first}; offline ;; esac"#)
+}
+
+#[test]
+fn a_job_whose_creation_was_not_confirmed_is_deleted() {
+    // Unlike the answer, the Job arrived.
+    let c = Cluster::new(&lost_answer("cat > job"));
+    let r = c.run(&SUBMIT);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+    assert!(r.err.contains("i/o timeout"), "{}", r.err);
+    assert!(r.err.contains("job my-bot-first-"), "{}", r.err);
+    assert!(r.err.contains(" is deleted"), "{}", r.err);
+    assert_eq!(c.calls("delete job my-bot-first-"), 1);
+
+    // An answer that is not the Job is no confirmation either.
+    let c = Cluster::new(r#"case " $* " in *" create "*) cat > job; echo created; exit ;; esac"#);
+    let r = c.run(&SUBMIT);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+    assert_eq!(c.calls("delete job my-bot-first-"), 1);
+}
+
+#[test]
+fn a_job_that_arrives_after_its_creation_failed_is_deleted() {
+    let own = lost_answer("cat > late").replace(
+        "esac",
+        r#"*" get job "*) if [ "$(count get)" = 1 ]; then missing job; fi; cp late job ;; esac"#,
+    );
+    let c = Cluster::new(&own);
+    let r = c.run(&SUBMIT);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert_eq!(c.calls("delete job my-bot-first-"), 1, "{}", r.err);
+}
+
+#[test]
+fn a_job_that_was_not_created_is_not_deleted() {
+    let c = Cluster::new(&lost_answer("true"));
+    let r = c.run(&SUBMIT);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+    assert!(r.err.contains("no job my-bot-first-"), "{}", r.err);
+    assert_eq!(c.calls("delete"), 0);
+}
+
+#[test]
+fn a_job_of_others_with_the_same_name_is_not_deleted() {
+    // One that was there before, also when the answer that says so is lost.
+    let exists = r#"case " $* " in *" create "*) echo 'Error from server (AlreadyExists): jobs.batch "x" already exists' >&2; exit 1 ;; esac"#;
+    for (own, asks) in [(exists.to_owned(), 0), (lost_answer("true"), 1)] {
+        let c = Cluster::new(&own);
+        c.write("job", job());
+        let r = c.run(&SUBMIT);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+        assert_eq!((c.calls("delete"), c.calls("get")), (0, asks), "{}", r.err);
+    }
+}
+
+#[test]
+fn a_job_that_may_be_left_is_named() {
+    // Nobody answers any more, or the delete is refused.
+    let gone = r#"case " $* " in *" create "*|*" get "*) offline ;; esac"#;
+    let refused = r#"case " $* " in
+  *" create "*) if [ "$(count refuse)" = 2 ]; then offline; fi ;;
+  *" delete "*) echo "Error from server (Forbidden): no delete" >&2; exit 1 ;;
+esac"#;
+    for (own, says, deletes) in [(gone, "i/o timeout", 0), (refused, "no delete", 1)] {
+        let c = Cluster::new(own);
+        let r = c.run(&SUBMIT);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+        assert!(r.err.contains("`lab stop my-bot-first-"), "{}", r.err);
+        assert!(r.err.contains(says), "{}", r.err);
+        assert_eq!(c.calls("delete"), deletes, "{}", r.err);
+    }
+}
+
+#[test]
+fn a_delete_after_a_failed_submit_is_tried_again() {
+    let c = Cluster::new(
+        r#"case " $* " in
+  *" create "*) if [ "$(count refuse)" = 2 ]; then offline; fi ;;
+  *" delete "*) if [ "$(count delete)" = 1 ]; then offline; fi ;;
+esac"#,
+    );
+    let r = c.run(&SUBMIT);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains(" is deleted"), "{}", r.err);
+    assert_eq!(c.calls("delete"), 2);
+}
+
+#[test]
+fn ctrl_c_before_there_is_a_job() {
+    let c = Cluster::new("");
+    let script = c.read("kubectl");
+    let slow = script.replace(
+        r#"*" auth whoami "*)"#,
+        r#"*" auth whoami "*) touch here; exec sleep 60;"#,
+    );
+    assert_ne!(script, slow);
+    c.write("kubectl", slow);
+    let r = interrupted(&c, &SUBMIT, "here");
+    assert_eq!((r.code, r.out.as_str()), (Some(130), ""), "{}", r.err);
+    assert_eq!((c.calls("create"), c.calls("delete")), (0, 0));
+
+    // While it is created.
+    let c = Cluster::new(
+        r#"case " $* " in *" create "*) cat > job; touch here; exec sleep 60 ;; esac"#,
+    );
+    let r = interrupted(&c, &SUBMIT, "here");
+    assert_eq!((r.code, r.out.as_str()), (Some(130), ""), "{}", r.err);
+    assert_eq!((c.calls("create"), c.calls("delete job")), (1, 1));
+}
+
+#[test]
+fn a_second_ctrl_c_ends_a_delete_that_hangs() {
+    let c = Cluster::new(
+        r#"case " $* " in
+  *" create "*) if [ "$(count n)" = 2 ]; then touch here; exec sleep 60; fi ;;
+  *" delete "*) touch there; exec sleep 60 ;;
+esac"#,
+    );
+    let child = c.command(&SUBMIT).spawn().unwrap();
+    for name in ["here", "there"] {
+        wait_for(&c, name);
+        interrupt(&child);
+    }
+    let r = c.finish(child);
+    assert_eq!((r.code, r.out.as_str()), (Some(130), ""), "{}", r.err);
+    assert!(r.err.contains("`lab stop my-bot-first-"), "{}", r.err);
+}
+
+#[test]
+fn ctrl_c_between_the_creation_and_the_following_counts() {
+    use std::io::{Read as _, Write as _};
+    let c = Cluster::new(r#"case " $* " in *" logs "*) exec sleep 60 ;; esac"#);
+    c.write("job", job()).write("pod", running());
+    // `lab` cannot print the job's name while the pipe is full, so it stays between the two.
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    let stdout = writer.try_clone().unwrap();
+    let filler = std::thread::spawn(move || writer.write_all(&vec![b'\n'; 1 << 20]).unwrap());
+    std::thread::sleep(Duration::from_millis(200));
+    let child = c.command(&SUBMIT).stdout(stdout).spawn().unwrap();
+    wait_for(&c, "created-2");
+    std::thread::sleep(Duration::from_millis(500));
+    interrupt(&child);
+    std::thread::sleep(Duration::from_millis(100));
+    let reading = std::thread::spawn(move || {
+        let mut out = String::new();
+        reader.read_to_string(&mut out).unwrap();
+        out
+    });
+    let r = c.finish(child);
+    filler.join().unwrap();
+    let out = reading.join().unwrap();
+    assert_eq!(r.code, Some(130), "{}", r.err);
+    // On a slow machine it can come before the ConfigMap is confirmed.
+    if c.calls("delete") == 0 {
+        assert!(out.contains("my-bot-first-"));
+        assert!(r.err.contains("goes on"), "{}", r.err);
+        assert!(r.err.contains("`lab stop my-bot-first-"), "{}", r.err);
+        assert!(r.err.contains("`lab logs my-bot-first-"), "{}", r.err);
+    }
+}
+
+#[test]
+fn a_new_job_that_someone_else_deletes_is_not_a_wrong_name() {
+    // `get job` finds nothing, although it was there.
+    let c = Cluster::new("");
+    let r = c.run(&SUBMIT);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(r.err.contains("deleted"), "{}", r.err);
+    assert_eq!(c.calls("delete"), 0);
 }

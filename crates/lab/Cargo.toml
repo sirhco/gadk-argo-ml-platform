@@ -16,8 +16,6 @@ clap.workspace = true
 granit-parser.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 gadk-prompts.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

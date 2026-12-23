@@ -44,8 +44,31 @@ impl Follower<'_> {
     /// over or Ctrl-C comes, which this handles itself. With `stop`, deletes the Job first, unless it
     /// has ended. An error says what is known of the Job.
     pub async fn run(&self, stop: bool) -> Result<End, Error> {
-        let interrupt = shutdown_signal();
-        let facts = Facts::default();
+        self.run_from(Known::default(), stop, shutdown_signal())
+            .await
+    }
+
+    /// The same for `job`, which the caller has just created. `interrupt` is the caller's own, so that
+    /// no Ctrl-C is lost in between.
+    pub async fn run_created(
+        &self,
+        job: Value,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<End, Error> {
+        let known = Known {
+            job: Some(job),
+            ..Known::default()
+        };
+        self.run_from(known, false, interrupt).await
+    }
+
+    async fn run_from(
+        &self,
+        known: Known,
+        stop: bool,
+        interrupt: impl Future<Output = ()>,
+    ) -> Result<End, Error> {
+        let facts = Facts::new(known);
         let task = Task {
             job: self.job,
             namespace: &self.kube.namespace,

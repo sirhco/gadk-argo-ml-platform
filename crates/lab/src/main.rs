@@ -2,9 +2,8 @@
 
 mod chat;
 mod cluster;
+mod files;
 mod follow;
-// Used from the next commits on.
-#[allow(dead_code)]
 mod job;
 mod known;
 mod kubectl;
@@ -20,13 +19,16 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use runtime::agent::{AgentBundle, LoadOptions};
 use runtime::chat::Chat;
-use runtime::commands::{ExperimentRun, print_note, print_result, there_are};
+use runtime::commands::{ExperimentRun, print_note, print_result, shutdown_signal, there_are};
 use runtime::config::{ClusterFile, read_yaml};
+use runtime::experiment::git_state;
+use runtime::output::random_hex;
 use runtime::tools::EndpointKind;
 use runtime::validate::validate;
 use runtime::{Error, commands};
 use tokio::io::BufReader;
 
+use crate::job::Submission;
 use crate::kubectl::Kubectl;
 
 #[derive(Parser)]
@@ -79,6 +81,19 @@ enum Command {
         /// Where to store the report: a folder or gs://<bucket>[/<prefix>] [default: .lab/reports in the team folder].
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Run an experiment on the cluster, with the files as they are now, and follow it. Ctrl-C ends
+    /// only the following.
+    Submit {
+        /// The agent's folder in agents/.
+        agent: String,
+        /// A file in the agent's experiments/, without .yaml.
+        name: String,
+        /// Print the job's name and do not follow it.
+        #[arg(long)]
+        detach: bool,
+        #[command(flatten)]
+        cluster: ClusterArgs,
     },
     /// List the jobs on the cluster.
     Jobs {
@@ -239,6 +254,39 @@ async fn run(command: Command) -> Result<u8, Error> {
                 git: None,
             })
             .await
+        }
+        Command::Submit {
+            agent,
+            name,
+            detach,
+            cluster,
+        } => {
+            let dir = agent_dir(&root, &agent)?;
+            let file = cluster_file(&root)?;
+            let sent = files::collect(&root, &agent, &name).await?;
+            job::check_env(&file, &sent.env_names)?;
+            // The image has no Git, and the pod no checkout.
+            let (git, warnings) = git_state("git", &dir);
+            warnings.iter().for_each(print_note);
+            let kube = connect(&file, &cluster).await?;
+            // One listener from here to the end, so that no Ctrl-C is lost.
+            let mut interrupt = std::pin::pin!(shutdown_signal());
+            let Some(user) = cluster::user(&kube, interrupt.as_mut()).await else {
+                return Ok(cluster::INTERRUPTED);
+            };
+            let submission = Submission {
+                cluster: &file,
+                agent: &agent,
+                experiment: &name,
+                user: &user,
+                mark: &random_hex(),
+                git: git.commit.as_deref().zip(git.dirty),
+                env_names: &sent.env_names,
+                files: &sent.files,
+            };
+            let job = job::job_name(&agent, &name, &random_hex()[..6]);
+            let limit = cluster.limit();
+            cluster::submit(&kube, &submission, &job, limit, !detach, interrupt).await
         }
         Command::Jobs { cluster } => {
             cluster::jobs(&connect(&cluster_file(&root)?, &cluster).await?).await

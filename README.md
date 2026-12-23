@@ -54,6 +54,10 @@ agents/my-bot/
 | `lab validate [agent]` | Check one agent or all, without calling anything |
 | `lab run <agent> [message] [--live-tools]` | Send one message, or chat |
 | `lab experiment <agent> <name> [--out <folder or gs:// URL>]` | Compare variants and store a report. Ctrl-C stops it and keeps what has finished. |
+| `lab submit <agent> <name> [--detach]` | Run the experiment on a cluster and follow it. Ctrl-C ends only the following. |
+| `lab jobs` | List the jobs on the cluster |
+| `lab logs <job>` | Print a job's output and follow it |
+| `lab stop <job>` | Stop a job, which keeps what has finished |
 | `lab prompt save <agent> <prompt> --file <path> [--label production]` | Add a prompt version |
 | `lab serve <agent> [--live-tools] [--listen <address>]` | Serve on this machine |
 
