@@ -63,7 +63,7 @@ enum Command {
         /// The experiment: a file name in `experiments/`, without `.yaml`.
         #[arg(long)]
         name: String,
-        /// Where to store the report.
+        /// Where to store the report: a folder or gs://<bucket>[/<prefix>].
         #[arg(long)]
         out: PathBuf,
         /// Stop after this many seconds, with a partial report.

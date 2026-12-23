@@ -21,6 +21,7 @@ use crate::config::{AuthType, PlatformFile, Provider, read_yaml};
 use crate::cost::{COST_CAP_REACHED, INTERRUPTED};
 use crate::error::Error;
 use crate::experiment::{ExperimentPlan, GitState, Outcome, RunOptions};
+use crate::output::Output;
 use crate::serve::{ServeConfig, serve};
 use crate::telemetry::LogOutput;
 use crate::tools::EndpointKind;
@@ -246,7 +247,10 @@ pub async fn experiment(run: ExperimentRun<'_>) -> Result<u8, Error> {
         grace: INTERRUPT_GRACE,
         git: run.git,
     };
-    let done = run_experiment(&plan, &team, run.out, &stop, &options, &stored).await;
+    let done = match Output::open(run.out, &ProcessEnv) {
+        Ok(output) => run_experiment(&plan, &team, &output, &stop, &options, &stored).await,
+        Err(e) => Err(e),
+    };
     telemetry::shutdown(&providers).await;
     done
 }
@@ -317,7 +321,7 @@ pub fn there_are(mut names: Vec<String>) -> String {
 async fn run_experiment(
     plan: &ExperimentPlan,
     team: &Team,
-    out: &Path,
+    output: &Output,
     stop: &CancellationToken,
     options: &RunOptions,
     stored: &CancellationToken,
@@ -327,7 +331,7 @@ async fn run_experiment(
         plan.runs(),
         plan.max_cost_usd()
     ))?;
-    let ran = plan.run_until(team, out, stop, options).await;
+    let ran = plan.run_until(team, output, stop, options).await;
     stored.cancel();
     let Outcome {
         report,
@@ -358,8 +362,7 @@ async fn run_experiment(
         "cost: ${:.4}{estimate}",
         record.total_cost_usd
     ))?;
-    let stored = out.join("experiments").join(&record.report);
-    print_result(format_args!("report: {}", stored.display()))?;
+    print_result(format_args!("report: {}", output.address(&record.report)))?;
     Ok(if record.interrupted {
         EXIT_INTERRUPTED
     } else if record.cost_cap_reached {

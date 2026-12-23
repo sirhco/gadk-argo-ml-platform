@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use common::{TeamDir, main_model};
 use gadk_eval_monitor::ReportStore;
+use gadk_platform::env::MapEnv;
 use runtime::Error;
 use runtime::agent::{AgentBundle, LoadOptions, Team};
 use runtime::experiment::{ExperimentPlan, Outcome, RunOptions};
+use runtime::output::Output;
 use runtime::tools::EndpointKind;
 use tokio_util::sync::CancellationToken;
 
@@ -746,7 +748,6 @@ async fn an_output_that_cannot_be_written_is_refused_before_any_call() {
     for (out, want) in [
         (format!("{root}/file"), "file"),
         (format!("{root}/half"), "runs"),
-        ("gs://bucket/reports".to_owned(), "must be a folder"),
         (format!("file://{root}/x"), "must be a folder"),
     ] {
         let team = t.team();
@@ -857,10 +858,11 @@ async fn nothing_starts_after_an_interruption() {
             .await
             .unwrap();
         let out = t.dir.path().join("out");
+        let output = Output::open(&out, &MapEnv::default()).unwrap();
         let stop = CancellationToken::new();
         stop.cancel();
         let options = RunOptions::default();
-        let done = plan.run_until(&team, &out, &stop, &options);
+        let done = plan.run_until(&team, &output, &stop, &options);
         let o = done.await.unwrap();
         assert!(o.record.interrupted);
         assert_eq!(calls(&team, "main"), 0);
@@ -882,6 +884,7 @@ async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
         .await
         .unwrap();
     let out = t.dir.path().join("out");
+    let output = Output::open(&out, &MapEnv::default()).unwrap();
     let main = team.models.fake("main").unwrap();
     let stop = CancellationToken::new();
     let busy = async {
@@ -894,7 +897,7 @@ async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
         grace: Duration::from_millis(100),
         ..Default::default()
     };
-    let run = plan.run_until(&team, &out, &stop, &options);
+    let run = plan.run_until(&team, &output, &stop, &options);
     let done = async { tokio::join!(run, busy).0 };
     let o = tokio::time::timeout(Duration::from_secs(30), done)
         .await

@@ -76,7 +76,7 @@ enum Command {
         agent: String,
         /// A file in the agent's experiments/, without .yaml.
         name: String,
-        /// Where to store the report [default: .lab/reports in the team folder].
+        /// Where to store the report: a folder or gs://<bucket>[/<prefix>] [default: .lab/reports in the team folder].
         #[arg(long)]
         out: Option<PathBuf>,
     },

@@ -13,6 +13,7 @@ pub mod inputs;
 pub mod limits;
 pub mod metrics;
 pub mod models;
+pub mod output;
 mod run;
 pub mod serve;
 pub mod sessions;

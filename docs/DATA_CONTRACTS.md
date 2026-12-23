@@ -161,7 +161,15 @@ Reports go to `.lab/reports`, which Git ignores, or to `--out`:
 - `experiments/<report>.json` is gadk's report. Browse it with `gadk-console --reports <folder>`.
 - `runs/<report>.json` records what ran and what it cost.
 
-The output must be a folder, not a URL. An experiment that cannot write there fails before its first model call.
+`--out` takes a folder or `gs://<bucket>[/<prefix>]`, with Google's default credentials. An experiment that cannot write there fails with exit code 1 before its first model call.
+
+A bucket also gets `inputs/<experiment>-<time>-<random>.json`, a copy of the inputs, before the first model call. It has `inputs_sha256` and `files`: for each name that the hash covers, `text`, or `base64` for a file that is not UTF-8. Whoever can read the bucket can read these prompts and conversations. To get a file back:
+
+    gcloud storage cat gs://<bucket>/<prefix>/inputs/<name> | jq -j '.files["agent/agent.yaml"].text'
+
+To check the hash: for each name in byte order, hash the length of the name as 8 bytes, big-endian, the name, the length of the content in the same way, and the content, all in one SHA-256.
+
+Uploads to a bucket are tried for up to 30 seconds, once for the inputs and once for the report with its run record. When the results cannot be stored, the exit code is 2, and the message says whether the report or only its run record is missing. The account needs only the permission to create objects. When an answer is lost, a report can be stored a few times under different names.
 
 Results go to stdout, and warnings to stderr. For each variant with failed runs, a warning gives the number and the kind of the first error. It never quotes the error's text, which can hold message content and is only in the report. The exit code is:
 
@@ -174,12 +182,13 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 | 4 | A signal or the time limit stopped it; the partial report is stored |
 | 130 | A second signal ended it at once; what was not stored yet is lost. A first signal that comes after the report is stored does not change the exit code, and a second one still ends the sending of telemetry. |
 
-**Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 15 seconds, for these and for sending telemetry; the default in Kubernetes is 30. `runner experiment --time-limit <seconds>` does the same when the time is over, counted from the start of the program. A signal that comes while the files are loading also counts: every run is then `interrupted`.
+**Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 15 seconds, for these and for sending telemetry; the default in Kubernetes is 30. With a bucket, storing the results can take 30 seconds more, and so can storing the inputs when the signal comes before that is done. `runner experiment --time-limit <seconds>` does the same when the time is over, counted from the start of the program. A signal that comes while the files are loading also counts: every run is then `interrupted`.
 
 | Key in `runs/<report>.json` | Meaning |
 |---|---|
 | `report`, `experiment`, `agent` | The report's file name, the experiment's name and the first variant's root agent |
 | `inputs_sha256` | Hash of the inputs, see below |
+| `inputs` | The copy of the inputs in `inputs/`; `null` for a folder |
 | `git_commit`, `git_dirty` | `null` when Git cannot say, for example outside a checkout. `runner experiment --git-commit <sha> --git-dirty <bool>` sets both, for files that are not in a checkout. |
 | `runner_version` | The version of the platform |
 | `total_cost_usd` | The cost of all model calls at the prices in `models.yaml` |

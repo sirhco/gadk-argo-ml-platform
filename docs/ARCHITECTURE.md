@@ -31,6 +31,8 @@ flowchart LR
 | `connection` | Connections, their time limits and the drain |
 | `chat` | A conversation without a server |
 | `experiment` | Compares variants and records what was compared |
+| `inputs` | The files an experiment depends on, and their hash |
+| `output` | Stores reports, run records and inputs in a folder or a bucket |
 | `sessions`, `telemetry`, `metrics` | Stored conversations; logs, traces and metrics |
 | `commands` | What `runner` and `lab` share |
 

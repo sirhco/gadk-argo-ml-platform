@@ -53,7 +53,7 @@ agents/my-bot/
 | `lab new <agent>` | Create an agent folder |
 | `lab validate [agent]` | Check one agent or all, without calling anything |
 | `lab run <agent> [message] [--live-tools]` | Send one message, or chat |
-| `lab experiment <agent> <name> [--out <folder>]` | Compare variants and store a report. Ctrl-C stops it and keeps what has finished. |
+| `lab experiment <agent> <name> [--out <folder or gs:// URL>]` | Compare variants and store a report. Ctrl-C stops it and keeps what has finished. |
 | `lab prompt save <agent> <prompt> --file <path> [--label production]` | Add a prompt version |
 | `lab serve <agent> [--live-tools] [--listen <address>]` | Serve on this machine |
 

@@ -15,8 +15,9 @@ use gadk_eval::{
     CaseRun, EvalCase, EvalReport, EvalSet, Evaluator, MeasuredReport, RunMetrics, RunTranscript,
     Variant, VariantReport,
 };
-use gadk_eval_monitor::{ExperimentReport, ReportStore};
+use gadk_eval_monitor::ExperimentReport;
 use gadk_guard::ModelPrice;
+use gadk_platform::env::ProcessEnv;
 use gadk_platform::{go_path_clean, safe_subpath};
 use gadk_prompts::Selector;
 use jiff::Timestamp;
@@ -30,6 +31,7 @@ use crate::error::{Error, Problem, Problems};
 use crate::inputs::{HIDDEN, Inputs, folder_files, is_hidden, real_paths};
 use crate::limits;
 use crate::models::ModelOptions;
+use crate::output::Output;
 use crate::tools::EndpointKind;
 use crate::validate::referred_files;
 
@@ -62,6 +64,8 @@ pub struct RunRecord {
     /// SHA-256 of the agent folder, the experiment, its eval set, `models.yaml`, `tools.yaml` and
     /// the OpenAPI specs.
     pub inputs_sha256: String,
+    /// The copy of the inputs in the bucket's `inputs/`; `null` for a folder.
+    pub inputs: Option<String>,
     pub git_commit: Option<String>,
     pub git_dirty: Option<bool>,
     pub runner_version: String,
@@ -246,10 +250,11 @@ impl ExperimentPlan {
         models.chain(tools).map(str::to_owned).collect()
     }
 
-    /// Runs every variant and stores the report and its run record in `out`.
+    /// Runs every variant and stores the report and its run record in the folder or bucket `out`.
     pub async fn run(&self, team: &Team, out: &Path) -> Result<Outcome, Error> {
+        let output = Output::open(out, &ProcessEnv)?;
         let never = CancellationToken::new();
-        self.run_until(team, out, &never, &RunOptions::default())
+        self.run_until(team, &output, &never, &RunOptions::default())
             .await
     }
 
@@ -260,11 +265,10 @@ impl ExperimentPlan {
     pub async fn run_until(
         &self,
         team: &Team,
-        out: &Path,
+        output: &Output,
         stop: &CancellationToken,
         options: &RunOptions,
     ) -> Result<Outcome, Error> {
-        let (store, written) = open_output(out)?;
         let meter = Arc::new(CostMeter::new(
             self.file.max_cost_usd,
             self.prices.clone(),
@@ -274,7 +278,7 @@ impl ExperimentPlan {
             Some(git) => (git.clone(), Vec::new()),
             None => git_state("git", &self.agent_dir),
         };
-        let inputs_sha256 = self.inputs(team, &written)?.sha256();
+        let inputs = self.inputs(team, output.written())?;
 
         // Every variant has these limits: they are the folder's.
         let mut limits = Limits::default();
@@ -317,6 +321,8 @@ impl ExperimentPlan {
         };
         let judge = build("judge", &self.judge).await?;
         let simulator = build("simulator", &self.simulator).await?;
+        // Before the first model call: this also shows that the bucket can be written.
+        let stored_inputs = output.put_inputs(&self.name, &inputs).await?;
         let turns = self.set.cases.iter().map(|c| match &c.simulation {
             Some(s) => s.max_turns,
             None => u32::try_from(c.turns.len()).unwrap_or(u32::MAX),
@@ -357,18 +363,15 @@ impl ExperimentPlan {
             done = jobs.run_all(&self.set, self.file.runs) => done?,
             never = interruption => match never {},
         };
-        let report = ExperimentReport::new(&self.name, Timestamp::now(), &variants, report);
+        let mut report = ExperimentReport::new(&self.name, Timestamp::now(), &variants, report);
         meter.close();
 
-        let stored = store
-            .put_experiment(&report)
-            .await
-            .map_err(Error::runtime)?;
-        let record = RunRecord {
-            report: stored.clone(),
+        let mut record = RunRecord {
+            report: String::new(),
             experiment: self.name.clone(),
             agent,
-            inputs_sha256,
+            inputs_sha256: inputs.sha256(),
+            inputs: stored_inputs,
             git_commit: git.commit,
             git_dirty: git.dirty,
             runner_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -380,8 +383,7 @@ impl ExperimentPlan {
             simulator: model_records(team, [self.simulator.as_str()]),
             variants: records,
         };
-        let text = serde_json::to_string_pretty(&record).map_err(Error::runtime)?;
-        std::fs::write(out.join(RUNS).join(&stored), text).map_err(Error::runtime)?;
+        output.put(&mut report, &mut record).await?;
         Ok(Outcome {
             report,
             record,
@@ -507,36 +509,6 @@ impl Jobs<'_> {
             .ok_or_else(|| Error::Runtime(format!("case {:?} was not run", case.id)))?;
         Ok((CaseRun { run, ..done }, Some(metrics)))
     }
-}
-
-/// The folders in the output: gadk's reports, and the run records.
-const REPORTS: &str = "experiments";
-const RUNS: &str = "runs";
-
-/// Opens the output folder and checks that it can be written, before anything is paid for.
-/// Returns the folders that get written.
-fn open_output(out: &Path) -> Result<(ReportStore, Vec<PathBuf>), Error> {
-    let setup = |path: &Path, e: &dyn std::fmt::Display| {
-        Error::Setup(format!("output {}: {e}", path.display()))
-    };
-    // gadk would take a URL, but the run records are files.
-    let url = out
-        .to_str()
-        .filter(|s| !s.contains("://"))
-        .ok_or_else(|| setup(out, &"must be a folder with a UTF-8 path, not a URL"))?;
-    let mut written = Vec::new();
-    for name in [REPORTS, RUNS] {
-        let dir = out.join(name);
-        let probe = dir.join(format!(".write-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&probe, "test"))
-            .and_then(|()| std::fs::remove_file(&probe))
-            .and_then(|()| dir.canonicalize())
-            .map(|dir| written.push(dir))
-            .map_err(|e| setup(&dir, &e))?;
-    }
-    let store = ReportStore::open(url).map_err(|e| setup(out, &e))?;
-    Ok((store, written))
 }
 
 /// The experiment's name, which is its file's.

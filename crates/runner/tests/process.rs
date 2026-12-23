@@ -1191,3 +1191,31 @@ fn a_second_signal_while_the_files_are_loading_ends_the_process() {
     };
     assert_eq!(status.code(), Some(130));
 }
+
+#[test]
+fn an_experiment_stores_its_output_in_a_bucket() {
+    let dir = experiment("{text: hi}", "1");
+    let (host, uploads) = collector();
+    let mut c = command(
+        dir.path(),
+        "experiment",
+        &["--name", "x", "--out", "gs://evals/lab"],
+    );
+    c.env("STORAGE_EMULATOR_HOST", host);
+    let ran = output(c);
+    let (stdout, stderr) = (text(ran.stdout), text(ran.stderr));
+    assert_eq!(ran.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("\nreport: gs://evals/lab/experiments/x-"),
+        "{stdout}"
+    );
+    let paths: Vec<_> = uploads.try_iter().map(|(path, _)| path).collect();
+    let folders = ["inputs", "experiments", "runs"];
+    assert_eq!(paths.len(), folders.len(), "{paths:?}");
+    for (path, folder) in paths.iter().zip(folders) {
+        assert!(
+            path.contains(&format!("name=lab%2f{folder}%2fx-")),
+            "{paths:?}"
+        );
+    }
+}
