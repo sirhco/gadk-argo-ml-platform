@@ -269,9 +269,10 @@ async fn run(command: Command) -> Result<u8, Error> {
             let (git, warnings) = git_state("git", &dir);
             warnings.iter().for_each(print_note);
             let kube = connect(&file, &cluster).await?;
+            let job = job::job_name(&agent, &name, &random_hex()[..6]);
             // One listener from here to the end, so that no Ctrl-C is lost.
             let mut interrupt = std::pin::pin!(shutdown_signal());
-            let Some(user) = cluster::user(&kube, interrupt.as_mut()).await else {
+            let Some(user) = cluster::user(&kube, &job, interrupt.as_mut()).await? else {
                 return Ok(cluster::INTERRUPTED);
             };
             let submission = Submission {
@@ -284,7 +285,6 @@ async fn run(command: Command) -> Result<u8, Error> {
                 env_names: &sent.env_names,
                 files: &sent.files,
             };
-            let job = job::job_name(&agent, &name, &random_hex()[..6]);
             let limit = cluster.limit();
             cluster::submit(&kube, &submission, &job, limit, !detach, interrupt).await
         }

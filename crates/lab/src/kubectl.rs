@@ -30,6 +30,16 @@ impl Failure {
         !self.started || answers.iter().any(|a| self.message.contains(a))
     }
 
+    /// Whether a server answered that takes the user for someone. Without that, a request cannot have
+    /// done anything.
+    pub fn is_answer(&self) -> bool {
+        let is_answer = |line: &str| {
+            let line = line.strip_prefix("kubectl: ").unwrap_or(line);
+            line.starts_with("Error from server") && !line.contains("(Unauthorized)")
+        };
+        self.message.lines().any(is_answer)
+    }
+
     /// Whether the cluster said no, so that nothing was created. Any other failure, such as a broken
     /// connection, leaves that open.
     pub fn is_refusal(&self) -> bool {
@@ -378,5 +388,26 @@ mod tests {
             );
         }
         assert!(not_started(&ErrorKind::NotFound.into()).is_refusal());
+    }
+
+    #[test]
+    fn a_server_that_was_reached_has_answered() {
+        for (said, want) in [
+            (
+                "Error from server (NotFound): jobs.batch \"x\" not found",
+                true,
+            ),
+            ("Error from server (Forbidden): x", true),
+            ("Error from server (Unauthorized): x", false),
+            (
+                "error: You must be logged in to the server (Unauthorized)",
+                false,
+            ),
+            ("Unable to connect to the server: EOF", false),
+            ("error: context \"x\" does not exist", false),
+        ] {
+            let f = refused(said.as_bytes(), "exit status: 1");
+            assert_eq!(f.is_answer(), want, "{said}");
+        }
     }
 }

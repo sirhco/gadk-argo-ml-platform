@@ -1833,3 +1833,237 @@ fn a_new_job_that_someone_else_deletes_is_not_a_wrong_name() {
     assert!(r.err.contains("deleted"), "{}", r.err);
     assert_eq!(c.calls("delete"), 0);
 }
+
+fn link(target: &str, at: impl AsRef<Path>) {
+    std::os::unix::fs::symlink(target, at).unwrap();
+}
+
+/// The hash of the inputs of a local run in `team`.
+fn local_hash(c: &Cluster, team: &Path) -> String {
+    let out = c
+        .command(&["experiment", "my-bot", "first"])
+        .current_dir(team)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut runs = std::fs::read_dir(team.join(".lab/reports/runs")).unwrap();
+    let run = std::fs::read_to_string(runs.next().unwrap().unwrap().path()).unwrap();
+    let run: Value = serde_json::from_str(&run).unwrap();
+    run["inputs_sha256"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn what_is_sent_has_the_hash_of_a_local_run() {
+    use base64::Engine as _;
+    let c = Cluster::new("");
+    // Links to visible files and folders of the team are sent as what they lead to, also in a team
+    // folder that is hidden and reached by a link.
+    let team = c.0.path().join(".teams/a");
+    std::fs::create_dir(c.0.path().join(".teams")).unwrap();
+    std::fs::rename(c.team(), &team).unwrap();
+    link(".teams/a", c.team());
+    std::fs::create_dir(team.join("shared")).unwrap();
+    std::fs::write(team.join("shared/notes.txt"), "notes").unwrap();
+    link("../../shared", team.join("agents/my-bot/more"));
+    link("smoke.yaml", team.join("agents/my-bot/evals/again.yaml"));
+    let r = c.run(&["submit", "my-bot", "first", "--detach"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+
+    let object = |n: u8| serde_json::from_str::<Value>(&c.read(&format!("created-{n}"))).unwrap();
+    let (job, map) = (object(1), object(2));
+    let pod = c.0.path().join("pod-files");
+    let items = &job["spec"]["template"]["spec"]["volumes"][0]["configMap"]["items"];
+    for item in items.as_array().unwrap() {
+        let path = pod.join(item["path"].as_str().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let content = map["binaryData"][item["key"].as_str().unwrap()]
+            .as_str()
+            .unwrap();
+        let content = base64::engine::general_purpose::STANDARD.decode(content);
+        std::fs::write(path, content.unwrap()).unwrap();
+    }
+    assert!(pod.join("agents/my-bot/more/notes.txt").is_file());
+    assert_eq!(local_hash(&c, &pod), local_hash(&c, &team));
+}
+
+#[test]
+fn a_name_that_leads_elsewhere_through_a_link_is_not_sent() {
+    for has_own_set in [false, true] {
+        let err = refused(|team| {
+            let agent = team.join("agents/my-bot");
+            let shared = team.join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            for folder in ["experiments", "evals"] {
+                std::fs::rename(agent.join(folder), shared.join(folder)).unwrap();
+            }
+            link("../../shared/experiments", agent.join("experiments"));
+            if has_own_set {
+                std::fs::create_dir(agent.join("evals")).unwrap();
+                let set = "name: other\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n";
+                std::fs::write(agent.join("evals/smoke.yaml"), set).unwrap();
+            }
+        });
+        assert!(!err.contains("changed"), "{has_own_set}: {err}");
+        assert!(
+            err.contains("smoke.yaml") && err.contains("link"),
+            "{has_own_set}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_name_in_another_case_is_not_said_to_have_changed() {
+    let err = refused(|team| {
+        let experiment = format!("set: ../evals/Smoke.yaml\n{TWO}");
+        std::fs::write(
+            team.join("agents/my-bot/experiments/first.yaml"),
+            experiment,
+        )
+        .unwrap();
+    });
+    // Where case counts, there is no such file.
+    assert!(
+        err.contains("Smoke.yaml") && !err.contains("changed"),
+        "{err}"
+    );
+}
+
+#[test]
+fn links_do_not_take_other_files_along() {
+    let set = "name: s3cret\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n";
+    for (name, target, leads_to, why) in [
+        (
+            "notes.txt",
+            "../../../outside.txt",
+            "outside.txt",
+            "outside the team folder",
+        ),
+        ("env.txt", ".env", "agents/my-bot/.env", "hidden"),
+        ("more", ".private", ".private/x", "hidden"),
+        (
+            "evals/smoke.yaml",
+            "../../../../outside.txt",
+            "outside.txt",
+            "outside the team folder",
+        ),
+        (
+            "evals/smoke.yaml",
+            "../.env",
+            "agents/my-bot/.env",
+            "hidden",
+        ),
+    ] {
+        let err = refused(|team| {
+            let agent = team.join("agents/my-bot");
+            std::fs::create_dir(agent.join(".private")).unwrap();
+            for file in [
+                team.join("../outside.txt"),
+                agent.join(".env"),
+                agent.join(".private/x"),
+            ] {
+                std::fs::write(file, set).unwrap();
+            }
+            let _ = std::fs::remove_file(agent.join(name));
+            link(target, agent.join(name));
+        });
+        for part in [name, leads_to, why] {
+            assert!(err.contains(part), "{name}: no {part}: {err}");
+        }
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+}
+
+/// The script with another answer to `auth whoami`.
+fn with_whoami(c: &Cluster, answer: &str) {
+    let script = c.read("kubectl");
+    let whoami = script.lines().find(|l| l.contains("auth whoami")).unwrap();
+    let other = script.replace(whoami, &format!(r#"*" auth whoami "*) {answer} ;;"#));
+    c.write("kubectl", other);
+}
+
+#[test]
+fn a_cluster_that_is_never_reached_ends_a_submit_at_once() {
+    for said in [
+        "error: context \"x\" does not exist",
+        "Unable to connect to the server: getting credentials: exec: executable x not found",
+        "error: You must be logged in to the server (Unauthorized)",
+    ] {
+        let fails = format!("echo '{said}' >&2; exit 1");
+        let c = Cluster::new(&fails);
+        with_whoami(&c, &fails);
+        let started = Instant::now();
+        let r = c.run(&["submit", "my-bot", "first"]);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+        assert!(r.err.contains(said), "{}", r.err);
+        assert!(!r.err.contains("may still be there"), "{}", r.err);
+        assert_eq!((c.calls("create"), c.calls("delete")), (0, 0));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+}
+
+#[test]
+fn a_cluster_that_does_not_say_who_the_user_is_takes_jobs() {
+    let no_get = r#"case " $* " in *" get job "*) echo 'Error from server (Forbidden): no get' >&2; exit 1 ;; esac"#;
+    for (said, own) in [
+        ("error: unknown command \"whoami\" for \"kubectl auth\"", ""),
+        ("Error from server (Forbidden): no whoami", no_get),
+    ] {
+        let c = Cluster::new(own);
+        with_whoami(&c, &format!("echo '{said}' >&2; exit 1"));
+        let r = c.run(&["submit", "my-bot", "first", "--detach"]);
+        assert_eq!(r.code, Some(0), "{said}: {}", r.err);
+        assert!(
+            c.read("created-1")
+                .contains(r#""lab/submitted-by":"unknown""#)
+        );
+    }
+}
+
+#[test]
+fn a_job_that_starts_before_it_is_deleted_goes_on() {
+    // The first delete does not arrive.
+    for (later, deletes, says) in [
+        (running(), 1, "goes on"),
+        (ended(0, "Completed"), 1, "has ended: done"),
+        (waiting(), 2, " is deleted"),
+    ] {
+        let c = Cluster::new(
+            r#"case " $* " in *" delete "*) if [ "$(count delete)" = 1 ]; then cp later pod; offline; fi ;; esac"#,
+        );
+        without_image(&c);
+        c.write("later", later);
+        let r = c.run(&SUBMIT);
+        assert_eq!(r.code, Some(2), "{}", r.err);
+        assert_eq!(c.calls("delete"), deletes, "{says}: {}", r.err);
+        assert!(r.err.contains(says), "{says}: {}", r.err);
+        if deletes == 1 {
+            assert!(r.err.contains("`lab logs my-bot-first-"), "{}", r.err);
+        }
+    }
+}
+
+#[test]
+fn ctrl_c_during_a_cleanup_after_a_failure_counts() {
+    let hangs = r#"*" delete "*) touch here; exec sleep 60 ;; esac"#;
+    let no_map = format!(
+        r#"case " $* " in *" create "*) if [ "$(count n)" = 2 ]; then offline; fi ;; {hangs}"#
+    );
+    let lost = format!(r#"case " $* " in *" create "*) cat > job; offline ;; {hangs}"#);
+    let cannot_start = format!(r#"case " $* " in {hangs}"#);
+    for (own, says) in [
+        (no_map, "i/o timeout"),
+        (lost, "i/o timeout"),
+        (cannot_start, "cannot start"),
+    ] {
+        let c = Cluster::new(&own);
+        without_image(&c);
+        let r = interrupted(&c, &["submit", "my-bot", "first"], "here");
+        assert_eq!(r.code, Some(130), "{says}: {}", r.err);
+        assert!(r.err.contains(says), "{}", r.err);
+        assert!(r.err.contains("`lab stop my-bot-first-"), "{}", r.err);
+    }
+}

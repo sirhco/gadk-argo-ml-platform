@@ -2,10 +2,12 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Component, Path};
 
 use runtime::Error;
 use runtime::commands::{experiment_path, load_team};
+use runtime::error::Problem;
 use runtime::experiment::ExperimentPlan;
 
 /// A ConfigMap holds 1 MiB of contents.
@@ -23,9 +25,10 @@ pub struct TeamFiles {
 }
 
 /// Checks an experiment and collects its files. Loading it again from a copy with the same layout
-/// proves that nothing is missing, and that the pod will read what was checked here.
+/// proves that nothing is missing, that the pod will read what was checked here, and that its hash
+/// is that of a local run.
 pub async fn collect(root: &Path, agent: &str, experiment: &str) -> Result<TeamFiles, Error> {
-    let sent = read(root, agent, experiment).await?;
+    let (sent, hash) = read(root, agent, experiment).await?;
     check_size(&sent.files)?;
     let copy = tempfile::tempdir().map_err(Error::runtime)?;
     for (place, content) in &sent.files {
@@ -35,47 +38,105 @@ pub async fn collect(root: &Path, agent: &str, experiment: &str) -> Result<TeamF
         }
         std::fs::write(&path, content).map_err(Error::runtime)?;
     }
-    let again = read(copy.path(), agent, experiment)
+    let elsewhere = "the files do not work in another folder";
+    let (again, hash_again) = read(copy.path(), agent, experiment)
         .await
-        .map_err(|e| Error::Setup(format!("the files do not work in another folder: {e}")))?;
-    if again.files != sent.files {
-        return Err(Error::Setup(
-            "the files changed while they were read; try again".to_owned(),
-        ));
+        .map_err(|e| Error::Setup(format!("{elsewhere}: {e}")))?;
+    if hash_again == hash && again.files == sent.files {
+        return Ok(again);
     }
-    Ok(sent)
+    let (_, hash_now) = read(root, agent, experiment).await?;
+    Err(Error::Setup(if hash_now == hash {
+        format!("{elsewhere}: a copy of them gives another experiment, perhaps because of a link")
+    } else {
+        "the files changed while they were read; try again".to_owned()
+    }))
 }
 
-async fn read(root: &Path, agent: &str, experiment: &str) -> Result<TeamFiles, Error> {
+/// The files and their hash. Refuses those that must not be sent, or would be other files in the pod.
+async fn read(root: &Path, agent: &str, experiment: &str) -> Result<(TeamFiles, String), Error> {
     let dir = root.join("agents").join(agent);
     let team = load_team(&root.join("models.yaml"), &root.join("tools.yaml"))?;
     let path = experiment_path(&dir, experiment)?;
     let plan = ExperimentPlan::load(&dir, &team, &path).await?;
+    let inputs = plan.inputs(&team, &[])?;
+    let real_root = root.canonicalize().map_err(|e| Problem::new(root, e))?;
     let mut files = BTreeMap::new();
-    let mut outside = BTreeSet::new();
-    for input in plan.inputs(&team, &[])?.files() {
-        let Some(place) = place(root, &input.path) else {
-            outside.insert(input.path.display().to_string());
-            continue;
+    let mut names: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    let mut refused = BTreeSet::new();
+    for input in inputs.files() {
+        let path = &input.path;
+        let failed = |e| Problem::new(path, e);
+        let real = path.canonicalize().map_err(failed)?;
+        let place = match allowed_place(root, &real_root, path, &real) {
+            Ok(place) => place,
+            Err(why) => {
+                refused.insert(format!("{}: {why}", path.display()));
+                continue;
+            }
         };
-        let before = files.insert(place, input.content.clone());
-        if before.is_some_and(|b| b != input.content) {
-            let path = input.path.display();
-            return Err(Error::Setup(format!(
-                "{path} changed while it was read; try again"
-            )));
+        // The link may have led elsewhere when the content was read. What is sent is what the path
+        // that was checked has.
+        let is_same = std::fs::read(&real).map_err(failed)? == input.content;
+        let before = files.insert(place.clone(), input.content.clone());
+        if !is_same || before.is_some_and(|b| b != input.content) {
+            return Err(Problem::new(path, "changed while it was read; try again").into());
+        }
+        names.entry(real).or_default().insert(place);
+    }
+    // On a disk that ignores case, one file can have two names. In the pod it would be two files.
+    for place in names.values().filter(|n| n.len() > 1).flatten() {
+        if !is_exact(root, place) {
+            refused.insert(format!(
+                "{}: the file's own name is written in another way, such as in another case; use that one",
+                root.join(place).display()
+            ));
         }
     }
-    if !outside.is_empty() {
-        let list = outside.into_iter().collect::<Vec<_>>().join(", ");
+    if !refused.is_empty() {
+        let list = refused.into_iter().collect::<Vec<_>>().join("\n");
         return Err(Error::Setup(format!(
-            "outside the team folder {}, so it cannot be sent: {list}",
-            root.display()
+            "not to be sent to a cluster:\n{list}"
         )));
     }
-    Ok(TeamFiles {
-        files,
-        env_names: plan.env_names(&team),
+    let env_names = plan.env_names(&team);
+    Ok((TeamFiles { files, env_names }, inputs.sha256()))
+}
+
+/// The place of the file `path`, which leads to `real`, or why it is not sent.
+fn allowed_place(
+    root: &Path,
+    real_root: &Path,
+    path: &Path,
+    real: &Path,
+) -> Result<String, String> {
+    let to = real.display();
+    let Ok(below) = real.strip_prefix(real_root) else {
+        let root = real_root.display();
+        return Err(format!("leads to {to}, outside the team folder {root}"));
+    };
+    let is_hidden = |part: &OsStr| part.as_encoded_bytes().starts_with(b".");
+    if below.iter().any(is_hidden) {
+        return Err(format!("leads to {to}, which is hidden"));
+    }
+    let place = place(root, path).ok_or("by its name, it is outside the team folder")?;
+    // `..` after a link leads to another folder than the name says.
+    if root.join(&place).canonicalize().ok().as_deref() != Some(real) {
+        return Err(format!(
+            "leads through a link to {to}, and in the pod, which has no links, it would not"
+        ));
+    }
+    Ok(place)
+}
+
+/// Whether the folders have each part of `place` just as it is written.
+fn is_exact(root: &Path, place: &str) -> bool {
+    let mut folder = root.to_path_buf();
+    place.split('/').all(|part| {
+        let mut entries = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+        let is_there = entries.any(|e| e.file_name() == part);
+        folder.push(part);
+        is_there
     })
 }
 

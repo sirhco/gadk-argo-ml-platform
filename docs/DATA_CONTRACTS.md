@@ -202,7 +202,11 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 
 ### On a cluster
 
-`lab submit <agent> <experiment>` sends the files that `inputs_sha256` covers, at most 1,000,000 bytes and all inside the team folder, as a ConfigMap to one Kubernetes Job, which stores its output in the bucket of `cluster.yaml`. The paths of the files, with 100 bytes more for each file, may also take at most 1,000,000 bytes, which is enough for some thousands of files. The hash is the same as for a local run. The Job and the ConfigMap are removed 24 hours after the end; the files in the bucket stay.
+`lab submit <agent> <experiment>` sends the files that `inputs_sha256` covers, at most 1,000,000 bytes and all inside the team folder, as a ConfigMap to one Kubernetes Job, which stores its output in the bucket of `cluster.yaml`. The paths of the files, with 100 bytes more for each file, may also take at most 1,000,000 bytes, which is enough for some thousands of files. The hash is the same as for a local run.
+
+A local run follows a link with a visible name wherever it leads. `lab submit` refuses, with exit code 1, a file that a link takes from outside the team folder or from a hidden file or folder in it, so that neither leaves the laptop unseen. It also refuses a path whose `..` leads elsewhere through a link, and a file that is named in two ways, such as `Smoke.yaml` for `smoke.yaml`: in the pod, which has no links, these would be other files.
+
+The Job and the ConfigMap are removed 24 hours after the end; the files in the bucket stay.
 
 `lab submit`, `lab logs <job>` and `lab stop <job>` print the job's output and end with the exit code of the experiment, as above. Besides:
 
@@ -210,9 +214,9 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 |---|---|
 | 1 | The files or the setup are wrong, `kubectl` or the cluster refused, the job could not be created, or `lab stop` found a job that had already ended |
 | 2 | The job was lost, could not start or was deleted before it started, or the cluster was out of reach for 5 minutes. A job that is out of reach goes on. |
-| 130 | Ctrl-C ended `lab`; the job goes on, unless `lab submit` had not printed its name yet |
+| 130 | Ctrl-C ended `lab`; the job goes on, unless `lab submit` had not printed its name yet or was deleting it. `lab` says what is known. |
 
-`lab stop` exits 0 when the job had not started. `lab submit --detach` exits 0 once the job exists, and `lab submit` deletes a job that cannot start. It also deletes a job whose files could not be sent, and one whose creation was not confirmed. When it cannot, it names the job, and `lab stop` deletes it.
+`lab stop` exits 0 when the job had not started. `lab submit --detach` exits 0 once the job exists, and `lab submit` deletes a job that cannot start, unless it starts after all. It also deletes a job whose files could not be sent, and one whose creation was not confirmed. When it cannot, it names the job, and `lab stop` deletes it.
 
 A variable may not be both a key that the experiment needs and a setting in `cluster.yaml`: `lab submit` refuses that with exit code 1.
 

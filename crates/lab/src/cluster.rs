@@ -77,14 +77,28 @@ pub async fn stop(kube: &Kubectl, name: &str, limit: Duration) -> Result<u8, Err
     Ok(exit_code(&end))
 }
 
-/// Who the cluster takes the user for; `None` when `interrupt` came first.
-pub async fn user(kube: &Kubectl, interrupt: Pin<&mut impl Future<Output = ()>>) -> Option<String> {
-    let answer = tokio::select! {
-        answer = kube.json(&["auth", "whoami"]) => answer.unwrap_or_default(),
-        () = interrupt => return None,
+/// Who the cluster takes the user for; `None` when `interrupt` came first. A cluster that does not
+/// say so is asked for the Job `name`: any answer will do, but without one, nothing is created.
+pub async fn user(
+    kube: &Kubectl,
+    name: &str,
+    interrupt: Pin<&mut impl Future<Output = ()>>,
+) -> Result<Option<String>, Error> {
+    let ask = async {
+        let Ok(answer) = kube.json(&["auth", "whoami"]).await else {
+            return match kube.json(&["get", "job", name]).await {
+                Err(f) if !f.is_answer() => Err(Error::from(f)),
+                _ => Ok(Value::Null),
+            };
+        };
+        Ok(answer)
     };
-    let name = answer["status"]["userInfo"]["username"].as_str();
-    Some(name.unwrap_or("unknown").to_owned())
+    let answer = tokio::select! {
+        answer = ask => answer?,
+        () = interrupt => return Ok(None),
+    };
+    let user = answer["status"]["userInfo"]["username"].as_str();
+    Ok(Some(user.unwrap_or("unknown").to_owned()))
 }
 
 /// Creates the Job `name` and its ConfigMap, and with `follow` prints its output to the end. When
@@ -98,6 +112,7 @@ pub async fn submit(
     interrupt: impl Future<Output = ()>,
 ) -> Result<u8, Error> {
     let mut interrupt = pin!(interrupt);
+    let unconfirmed = Unwanted::Unconfirmed(submission.mark);
     let object = submission.job(name);
     let created = tokio::select! {
         biased;
@@ -115,11 +130,10 @@ pub async fn submit(
         Some(Err(f)) if f.is_refusal() => return Err(f.into()),
         // The Job may exist, and its pod would wait for the files and take up room.
         Some(Err(f)) => {
-            let left = remove(kube, name, Some(submission.mark), limit).await;
-            return Err(Error::Setup(format!("{}\n{left}", f.message)));
+            return remove(kube, name, unconfirmed, limit).await.after(&f);
         }
         None => {
-            print_note(remove(kube, name, Some(submission.mark), limit).await);
+            print_note(remove(kube, name, unconfirmed, limit).await.text);
             return Ok(INTERRUPTED);
         }
     };
@@ -133,11 +147,12 @@ pub async fn submit(
     match created {
         Some(Ok(_)) => {}
         Some(Err(f)) => {
-            let left = remove(kube, name, None, limit).await;
-            return Err(Error::Setup(format!("{}\n{left}", f.message)));
+            let removal = remove(kube, name, Unwanted::WithoutFiles, limit).await;
+            return removal.after(&f);
         }
         None => {
-            print_note(remove(kube, name, None, limit).await);
+            let removal = remove(kube, name, Unwanted::WithoutFiles, limit).await;
+            print_note(removal.text);
             return Ok(INTERRUPTED);
         }
     }
@@ -153,78 +168,141 @@ pub async fn submit(
     let end = follower.run_created(job, interrupt).await?;
     if matches!(&end, End::State(s) if s.state == State::CannotStart) {
         // Otherwise it could start later, with nobody watching.
-        print_note(remove(kube, name, None, limit).await);
+        let removal = remove(kube, name, Unwanted::CannotStart, limit).await;
+        print_note(removal.text);
+        if removal.interrupted {
+            return Ok(INTERRUPTED);
+        }
     }
     Ok(exit_code(&end))
 }
 
-/// Deletes the Job `name` of this command, and returns what is known of it then. With `mark`, it may
-/// not have been created, and another with its name is left alone. Ctrl-C ends this.
-async fn remove(kube: &Kubectl, name: &str, mark: Option<&str>, limit: Duration) -> String {
-    let mut problem = None;
-    let known = tokio::select! {
-        biased;
-        () = shutdown_signal() => None,
-        known = timeout(limit.min(REMOVAL), try_to_remove(kube, name, mark, &mut problem)) => {
-            known.ok().flatten()
-        }
-    };
-    known.unwrap_or_else(|| {
-        let why = problem.map(|p| format!(": {p}")).unwrap_or_default();
-        format!("job {name} may still be there; `lab stop {name}` deletes it{why}")
-    })
+/// Why a Job of this command must not stay.
+#[derive(Clone, Copy)]
+enum Unwanted<'a> {
+    /// It may not have been created. Another Job with its name lacks this mark, and is left alone.
+    Unconfirmed(&'a str),
+    WithoutFiles,
+    /// It is left alone once it has started after all.
+    CannotStart,
 }
 
-/// `None` when that was refused. `problem` is why the last call failed.
+/// What became of a Job that must not stay.
+struct Removal {
+    text: String,
+    /// Ctrl-C ended it.
+    interrupted: bool,
+}
+
+impl Removal {
+    /// The result of `submit`, which failed with `problem`.
+    fn after(self, problem: &Failure) -> Result<u8, Error> {
+        let text = format!("{}\n{}", problem.message, self.text);
+        if self.interrupted {
+            print_note(text);
+            return Ok(INTERRUPTED);
+        }
+        Err(Error::Setup(text))
+    }
+}
+
+/// Deletes the Job `name` of this command, until that worked, was refused or took too long.
+async fn remove(kube: &Kubectl, name: &str, why: Unwanted<'_>, limit: Duration) -> Removal {
+    let mut problem = None;
+    let (known, interrupted) = tokio::select! {
+        biased;
+        () = shutdown_signal() => (None, true),
+        known = timeout(limit.min(REMOVAL), try_to_remove(kube, name, why, &mut problem)) => {
+            (known.ok().flatten(), false)
+        }
+    };
+    let text = known.unwrap_or_else(|| {
+        let why = problem.map(|p| format!(": {p}")).unwrap_or_default();
+        format!("job {name} may still be there; `lab stop {name}` deletes it{why}")
+    });
+    Removal { text, interrupted }
+}
+
+/// What is known of the Job at the end; `None` when a call was refused. `problem` is why the last
+/// call failed.
 async fn try_to_remove(
     kube: &Kubectl,
     name: &str,
-    mut mark: Option<&str>,
+    mut why: Unwanted<'_>,
     problem: &mut Option<String>,
 ) -> Option<String> {
     let mut was_missing = false;
     loop {
-        let failure = if let Some(m) = mark {
-            match kube.json(&["get", "job", name]).await {
-                Ok(job) if job::has_mark(&job, m) => {
-                    mark = None;
+        let done = match why {
+            Unwanted::Unconfirmed(mark) => match kube.json(&["get", "job", name]).await {
+                Ok(job) if job::has_mark(&job, mark) => {
+                    why = Unwanted::WithoutFiles;
                     continue;
                 }
-                Ok(_) => return Some(format!("job {name} is someone else's and was left alone")),
-                Err(f) if f.is_not_found() && was_missing => {
-                    return Some(format!(
-                        "there is no job {name}; if it still appears, `lab stop {name}` deletes it"
-                    ));
-                }
+                Ok(_) => Ok(Some(format!(
+                    "job {name} is someone else's and was left alone"
+                ))),
+                Err(f) if f.is_not_found() && was_missing => Ok(Some(format!(
+                    "there is no job {name}; if it still appears, `lab stop {name}` deletes it"
+                ))),
                 // The request to create it may still be on its way.
                 Err(f) if f.is_not_found() => {
                     was_missing = true;
-                    None
+                    Ok(None)
                 }
-                Err(f) => Some(f),
-            }
-        } else {
-            match kube.delete_job(name).await {
-                Err(f) if !f.is_not_found() => Some(f),
-                _ => return Some(format!("job {name} is deleted")),
-            }
+                Err(f) => Err(f),
+            },
+            // The follower has just looked, but since then time has passed.
+            Unwanted::CannotStart if problem.is_some() => match started(kube, name).await {
+                Ok(None) => delete(kube, name).await.map(Some),
+                started => started,
+            },
+            Unwanted::WithoutFiles | Unwanted::CannotStart => delete(kube, name).await.map(Some),
         };
-        if let Some(f) = failure {
-            let is_first = problem.is_none();
-            let is_final = f.is_final();
-            if is_first && !is_final {
-                print_note(format_args!(
-                    "job {name} cannot be deleted, trying again: {}",
-                    f.message
-                ));
-            }
-            *problem = Some(f.message);
-            if is_final {
-                return None;
+        match done {
+            Ok(Some(text)) => return Some(text),
+            Ok(None) => {}
+            Err(f) => {
+                let is_final = f.is_final();
+                if problem.is_none() && !is_final {
+                    print_note(format_args!(
+                        "job {name} cannot be deleted, trying again: {}",
+                        f.message
+                    ));
+                }
+                *problem = Some(f.message);
+                if is_final {
+                    return None;
+                }
             }
         }
         sleep(PAUSE).await;
     }
+}
+
+async fn delete(kube: &Kubectl, name: &str) -> Result<String, Failure> {
+    match kube.delete_job(name).await {
+        Err(f) if !f.is_not_found() => Err(f),
+        _ => Ok(format!("job {name} is deleted")),
+    }
+}
+
+/// What to say of a Job whose container has started, unless it is being deleted already.
+async fn started(kube: &Kubectl, name: &str) -> Result<Option<String>, Failure> {
+    let selector = format!("--selector={}={name}", job::JOB_NAME);
+    let pods = items(kube, &["get", "pods", &selector]).await?;
+    let Some(pod) = job::newest(pods.iter()).filter(|p| job::has_started(p)) else {
+        return Ok(None);
+    };
+    let status = job::status(&Value::Null, Some(pod), &[], Timestamp::now());
+    let now = match status.state {
+        State::Stopping => return Ok(None),
+        state if state.exit_code().is_some() => format!("has ended: {status}"),
+        _ => "goes on".to_owned(),
+    };
+    Ok(Some(format!(
+        "job {name} has started after all and {now}; `lab logs {name}` follows it"
+    )))
 }
 
 fn exit_code(end: &End) -> u8 {
