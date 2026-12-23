@@ -4,6 +4,8 @@ Define an AI agent as a folder of files, try it, compare versions of it and serv
 
 The platform is built on [gadk](https://github.com/sirhco/gadk-rust), a community Rust agent development kit. One small compiled runner loads any agent folder, so a prompt or model change never needs a rebuild.
 
+> **In active development.** Commands, file formats and setup can change between versions, and nothing has been tried on Google Cloud yet.
+>
 > Stage 2 of 4: experiments run on your machine or on a Kubernetes cluster. Later stages add GitOps delivery with Argo CD or Flux, canary releases, and Google Cloud infrastructure. See [ADR-0004](docs/adr/0004-four-stages.md).
 
 ## Try it
