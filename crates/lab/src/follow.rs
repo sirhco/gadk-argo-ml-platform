@@ -1,5 +1,6 @@
 //! Follows a Job to its end: its states, its output and how it ended.
 
+use std::pin::pin;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -16,6 +17,12 @@ use crate::kubectl::{Failure, Kubectl, Patience};
 const PAUSE: Duration = Duration::from_secs(2);
 /// How long the last status of a deleted pod may take to arrive.
 const LAST_STATUS: Duration = Duration::from_secs(5);
+/// How long a stop waits for a watch before it deletes the Job without one. The job costs money.
+const WATCH_OPENS: Duration = Duration::from_secs(10);
+/// A watch that lasted this long had worked.
+const WATCH_HELD: Duration = Duration::from_secs(10);
+/// How long the output of a run that is over may be silent or fail.
+const LAST_OUTPUT: Duration = Duration::from_secs(30);
 
 /// How following a Job ended.
 #[derive(Debug, PartialEq)]
@@ -28,14 +35,16 @@ pub enum End {
     Unknown,
 }
 
-/// What the watch has seen of the pod.
-#[derive(Debug, Clone, Default)]
+/// What is known of the pod.
+#[derive(Debug, Default)]
 struct Seen {
     pod: Option<Value>,
     /// The pod was deleted.
     gone: bool,
-    /// From now on no status is missed.
-    watching: bool,
+    /// A stop need not wait longer: no status is missed from now on, or that cannot be had.
+    ready: bool,
+    /// The pod may have had a later status than the last one seen.
+    missed: bool,
 }
 
 impl Seen {
@@ -43,8 +52,39 @@ impl Seen {
         self.pod.as_ref().is_some_and(job::has_started)
     }
 
+    /// How the run ended. Once known, it stays.
+    fn final_status(&self) -> Option<Status> {
+        self.pod.as_ref().and_then(job::final_status)
+    }
+
     fn is_over(&self) -> bool {
-        self.gone || self.pod.as_ref().and_then(job::final_status).is_some()
+        self.gone || self.final_status().is_some()
+    }
+
+    /// Takes in a pod, unless more is known already: the watch and single requests overtake each
+    /// other.
+    fn learn(&mut self, pod: Value) {
+        let is_older = self.has_started() && !job::has_started(&pod);
+        if self.final_status().is_none() && !is_older {
+            self.pod = Some(pod);
+        }
+    }
+
+    /// The pod is no longer there, and no watch has delivered its last status.
+    fn lose(&mut self) {
+        if self.pod.is_some() && !self.is_over() {
+            self.gone = true;
+            self.missed = true;
+        }
+    }
+
+    /// How a Job ended whose container was never seen to start.
+    fn end_without_start(&self) -> End {
+        if self.missed {
+            End::Unknown
+        } else {
+            End::NeverStarted
+        }
     }
 }
 
@@ -57,13 +97,72 @@ pub struct Follower<'a> {
 
 impl Follower<'_> {
     /// Prints each change of state to stderr and the output as the runner would, until the run is
-    /// over. With `stop`, deletes the Job once no status can be missed.
+    /// over. With `stop`, deletes the Job first, unless it has ended.
+    ///
+    /// The container's last status decides the end, and nothing overrides it. An error comes only
+    /// while the run is not known to be over.
     pub async fn run(&self, stop: bool) -> Result<End, Error> {
-        let (tx, rx) = watch::channel(Seen::default());
+        let seen = watch::channel(Seen::default()).0;
         // A pod that is deleted disappears right after its last status, which only a watch delivers.
-        tokio::select! {
-            e = self.watch(&tx) => Err(e),
-            end = self.read(rx, stop) => end,
+        let mut watch = pin!(self.watch(&seen, stop));
+        if stop {
+            let mut delete = pin!(self.delete(&seen));
+            tokio::select! {
+                deleted = &mut delete => deleted?,
+                e = &mut watch => {
+                    // Without a view of the pod, the job is stopped all the same.
+                    delete.await?;
+                    return Err(self.told_to_stop(&e));
+                }
+            }
+        }
+        let end = tokio::select! {
+            e = &mut watch => Err(e),
+            end = self.read(&seen) => end,
+        };
+        end.map_err(|e| if stop { self.told_to_stop(&e) } else { e })
+    }
+
+    fn told_to_stop(&self, e: &Error) -> Error {
+        let job = self.job;
+        with_note(
+            e,
+            &format!("job {job} was told to stop; `lab jobs` shows whether it has"),
+        )
+    }
+
+    /// Deletes the Job as soon as no status can be missed, or after a short wait.
+    async fn delete(&self, seen: &watch::Sender<Seen>) -> Result<(), Error> {
+        let mut rx = seen.subscribe();
+        let ready = rx.wait_for(|seen| seen.ready || seen.is_over());
+        let _ = timeout(self.limit.min(WATCH_OPENS), ready).await;
+        if let Some(status) = seen.borrow().final_status() {
+            return Err(already_ended(self.job, &status));
+        }
+        let mut patience = Patience::new(self.limit);
+        loop {
+            match self.kube.delete_job(self.job).await {
+                Ok(()) => return Ok(()),
+                Err(f) if f.is_not_found() => return Ok(()),
+                Err(f) => {
+                    let refused = f.is_final();
+                    patience.failed(f).map_err(|e| {
+                        let job = self.job;
+                        // After a broken connection, nobody knows.
+                        let note = if refused {
+                            format!("job {job} is not deleted")
+                        } else {
+                            format!("`lab jobs` shows whether job {job} is stopping")
+                        };
+                        with_note(&e, &note)
+                    })?;
+                }
+            }
+            sleep(PAUSE).await;
+            // It may have been this delete that ended it.
+            if seen.borrow().is_over() {
+                return Ok(());
+            }
         }
     }
 
@@ -97,43 +196,64 @@ impl Follower<'_> {
         format!("--selector={}={}", job::JOB_NAME, self.job)
     }
 
-    /// Keeps `tx` up to date until the run is over, and then waits. Kubernetes ends every watch after
-    /// a while, so this starts it again.
-    async fn watch(&self, tx: &watch::Sender<Seen>) -> Error {
-        let mut patience = Patience::new(self.limit);
+    /// Keeps `seen` up to date until the run is over, and then waits. Kubernetes ends every watch
+    /// after a while, so this starts it again. When the pod cannot be watched, that is an error, but
+    /// with `stop` only single requests go on: they can still see how the run ends.
+    async fn watch(&self, seen: &watch::Sender<Seen>, stop: bool) -> Error {
+        let mut requests = Patience::new(self.limit);
+        let mut watches = Patience::watching(self.limit);
+        let mut can_watch = true;
         loop {
             let started = Instant::now();
             match self.pod().await {
                 Ok(pod) => {
-                    patience.worked();
-                    tx.send_modify(|seen| match pod {
-                        Some(pod) => seen.pod = Some(pod),
-                        // Deleted while nothing watched, or not there yet.
+                    requests.worked();
+                    seen.send_modify(|seen| match pod {
+                        Some(pod) => seen.learn(pod),
                         None => {
-                            seen.gone = seen.pod.is_some();
-                            seen.watching = true;
+                            seen.lose();
+                            seen.ready = true;
                         }
                     });
                 }
                 Err(f) => {
-                    if let Err(e) = patience.failed(f) {
+                    if !seen.borrow().is_over()
+                        && let Err(e) = requests.failed(f)
+                    {
                         return e;
                     }
-                    sleep(PAUSE).await;
-                    continue;
                 }
             }
-            if !tx.borrow().is_over() {
-                self.watch_once(tx).await;
+            if can_watch && !requests.is_failing() && !seen.borrow().is_over() {
+                let opened = Instant::now();
+                let ended = self.watch_once(seen).await;
+                if ended.is_ok() || opened.elapsed() >= WATCH_HELD {
+                    watches.worked();
+                }
+                if let Err(f) = ended
+                    && !seen.borrow().is_over()
+                    && let Err(e) = watches.failed(f)
+                {
+                    if !stop {
+                        return e;
+                    }
+                    print_note(format_args!("{e}\nthe job's result can be missed"));
+                    can_watch = false;
+                    seen.send_modify(|seen| {
+                        seen.ready = true;
+                        seen.missed = true;
+                    });
+                }
             }
-            if tx.borrow().is_over() {
+            if seen.borrow().is_over() {
                 return std::future::pending().await;
             }
             sleep(PAUSE.saturating_sub(started.elapsed())).await;
         }
     }
 
-    async fn watch_once(&self, tx: &watch::Sender<Seen>) {
+    /// Watches the pod until the watch or the run ends.
+    async fn watch_once(&self, seen: &watch::Sender<Seen>) -> Result<(), Failure> {
         let args = [
             "get",
             "pods",
@@ -143,38 +263,77 @@ impl Follower<'_> {
             "-o",
             "json",
         ];
-        // The request before this one shows whether the cluster can be reached.
-        let Ok(mut events) = self.kube.stream(&args) else {
-            return;
-        };
+        let mut events = self.kube.stream(&args)?;
         while let Some(mut event) = events.json().await {
             let pod = event["object"].take();
             if pod["kind"] != "Pod" {
                 continue;
             }
-            tx.send_modify(|seen| {
-                seen.pod = Some(pod);
-                seen.gone = event["type"] == "DELETED";
-                seen.watching = true;
+            seen.send_modify(|seen| {
+                seen.learn(pod);
+                seen.ready = true;
+                if event["type"] == "DELETED" {
+                    seen.gone = true;
+                    // This was its last status.
+                    seen.missed = false;
+                }
             });
-            if tx.borrow().is_over() {
-                return;
+            if seen.borrow().is_over() {
+                return Ok(());
             }
         }
+        events.end().await
     }
 
-    async fn read(&self, mut rx: watch::Receiver<Seen>, stop: bool) -> Result<End, Error> {
-        if stop {
-            // The sender lives as long as this does.
-            let _ = rx.wait_for(|seen| seen.watching || seen.is_over()).await;
-            self.kube.delete_job(self.job).await?;
+    /// Asks once for the pod, for when the watch is silent.
+    async fn refresh(
+        &self,
+        seen: &watch::Sender<Seen>,
+        patience: &mut Patience,
+    ) -> Result<(), Error> {
+        match self.pod().await {
+            Ok(Some(pod)) => {
+                patience.worked();
+                seen.send_modify(|seen| seen.learn(pod));
+            }
+            Ok(None) => {
+                patience.worked();
+                let mut rx = seen.subscribe();
+                let _ = timeout(LAST_STATUS, rx.wait_for(Seen::is_over)).await;
+                seen.send_modify(Seen::lose);
+            }
+            Err(f) if !seen.borrow().is_over() => patience.failed(f)?,
+            Err(_) => {}
         }
-        if let Some(end) = self.wait_for_start(&mut rx).await? {
+        Ok(())
+    }
+
+    /// Follows the Job from its start to its end.
+    async fn read(&self, seen: &watch::Sender<Seen>) -> Result<End, Error> {
+        if let Some(end) = self.wait_for_start(seen).await? {
             return Ok(end);
         }
-        self.output(&mut rx).await?;
-        let seen = rx.borrow().clone();
-        Ok(match seen.pod.as_ref().and_then(job::final_status) {
+        let mut lines = Lines::default();
+        let mut problem = match self.output(seen, &mut lines).await {
+            Ok(problem) => problem,
+            Err(e) if seen.borrow().is_over() => Some(e.to_string()),
+            Err(e) => return Err(e),
+        };
+        let nothing_read = lines.last.is_none() && lines.rest.is_empty();
+        if let Err(e) = lines.finish() {
+            problem.get_or_insert(e.to_string());
+        }
+        if let Some(problem) = problem {
+            let what = if nothing_read {
+                "could not be read"
+            } else {
+                "may be incomplete"
+            };
+            print_note(format_args!("the output {what}: {problem}"));
+        }
+        self.wait_until_over(seen).await?;
+        let status = seen.borrow().final_status();
+        Ok(match status {
             Some(status) => {
                 print_note(format_args!("state: {status}"));
                 End::State(status)
@@ -183,8 +342,19 @@ impl Follower<'_> {
         })
     }
 
+    async fn wait_until_over(&self, seen: &watch::Sender<Seen>) -> Result<(), Error> {
+        let mut rx = seen.subscribe();
+        let mut patience = Patience::new(self.limit);
+        while !seen.borrow().is_over() {
+            self.refresh(seen, &mut patience).await?;
+            let _ = timeout(PAUSE, rx.wait_for(Seen::is_over)).await;
+        }
+        Ok(())
+    }
+
     /// Returns `None` once the container has started, or how it ended without.
-    async fn wait_for_start(&self, rx: &mut watch::Receiver<Seen>) -> Result<Option<End>, Error> {
+    async fn wait_for_start(&self, seen: &watch::Sender<Seen>) -> Result<Option<End>, Error> {
+        let mut rx = seen.subscribe();
         let mut patience = Patience::new(self.limit);
         let mut shown = None;
         let mut show = |status: &Status| {
@@ -194,82 +364,127 @@ impl Follower<'_> {
             }
         };
         loop {
-            let seen = rx.borrow_and_update().clone();
-            if seen.has_started() {
-                if !seen.is_over() {
-                    show(&Status {
-                        state: State::Running,
-                        detail: String::new(),
-                    });
+            {
+                let seen = rx.borrow_and_update();
+                if seen.has_started() {
+                    if !seen.is_over() {
+                        show(&Status {
+                            state: State::Running,
+                            detail: String::new(),
+                        });
+                    }
+                    return Ok(None);
                 }
-                return Ok(None);
-            }
-            if seen.gone {
-                return Ok(Some(End::NeverStarted));
+                if let Some(status) = seen.final_status() {
+                    show(&status);
+                    return Ok(Some(End::State(status)));
+                }
+                if seen.gone {
+                    return Ok(Some(seen.end_without_start()));
+                }
             }
             match self.look().await {
                 Ok(Some(look)) => {
                     patience.worked();
                     let status = look.status();
                     let started = look.pod.as_ref().is_some_and(job::has_started);
-                    if status.state.exit_code().is_some() && !started {
-                        show(&status);
-                        return Ok(Some(End::State(status)));
+                    if let Some(pod) = look.pod {
+                        seen.send_modify(|seen| seen.learn(pod));
                     }
-                    if !started {
-                        show(&status);
+                    if started {
+                        continue;
+                    }
+                    show(&status);
+                    if status.state.exit_code().is_some() {
+                        return Ok(Some(End::State(status)));
                     }
                 }
                 Ok(None) => {
-                    let _ = timeout(LAST_STATUS, rx.wait_for(Seen::is_over)).await;
-                    let started = rx.borrow().has_started();
-                    return Ok((!started).then_some(End::NeverStarted));
+                    let known = |seen: &Seen| seen.is_over() || seen.has_started();
+                    let _ = timeout(LAST_STATUS, rx.wait_for(known)).await;
+                    if seen.borrow().pod.is_none() {
+                        return Ok(Some(seen.borrow().end_without_start()));
+                    }
+                    // The pod can stay for a while without its Job.
+                    self.refresh(seen, &mut patience).await?;
                 }
-                Err(f) => patience.failed(f)?,
+                Err(f) => {
+                    let known = seen.borrow().is_over() || seen.borrow().has_started();
+                    if !known {
+                        patience.failed(f)?;
+                    }
+                }
             }
             let _ = timeout(PAUSE, rx.changed()).await;
         }
     }
 
-    /// Prints the output until the run is over. The end of the output alone does not mean that: the
-    /// connection can break.
-    async fn output(&self, rx: &mut watch::Receiver<Seen>) -> Result<(), Error> {
-        let mut lines = Lines::default();
+    /// Prints the output until the run is over, and returns why some of it may be missing. The end of
+    /// the output alone does not mean that the run is over: the connection can break. An output that
+    /// is refused ends this early.
+    async fn output(
+        &self,
+        seen: &watch::Sender<Seen>,
+        lines: &mut Lines,
+    ) -> Result<Option<String>, Error> {
+        let mut rx = seen.subscribe();
         let mut patience = Patience::new(self.limit);
+        let silence = self.limit.min(LAST_OUTPUT);
+        let mut over_since = None;
+        let mut had_an_end = false;
         loop {
             // Output read after the end is complete.
-            let over = rx.borrow().is_over();
-            match self.read_output(rx, &mut lines).await? {
-                Ok(()) if over => break,
-                Ok(()) => {}
-                Err(f) if f.is_not_found() => {
-                    let _ = timeout(LAST_STATUS, rx.wait_for(Seen::is_over)).await;
-                    break;
+            let over = seen.borrow().is_over();
+            let failure = match self.read_output(seen, lines, silence).await? {
+                Reading::Ended if over => return Ok(None),
+                Reading::Ended => {
+                    had_an_end = true;
+                    None
                 }
-                // Until the end, the watch notices that the cluster is out of reach.
-                Err(f) if over || f.is_final() => patience.failed(f)?,
-                Err(_) => {}
-            }
-            let _ = timeout(PAUSE, rx.wait_for(Seen::is_over)).await;
+                Reading::Silent => {
+                    let seconds = silence.as_secs();
+                    return Ok(Some(format!("no more came for {seconds} seconds")));
+                }
+                // The container's output ended, and then the pod was deleted.
+                Reading::Failed(f) if f.is_not_found() && had_an_end => return Ok(None),
+                Reading::Failed(f) if f.is_final() => return Ok(Some(f.message)),
+                Reading::Failed(f) => {
+                    had_an_end = false;
+                    Some(f)
+                }
+            };
             if over {
+                let since = *over_since.get_or_insert_with(Instant::now);
+                if let Some(f) = failure.filter(|_| since.elapsed() >= silence) {
+                    return Ok(Some(f.message));
+                }
                 sleep(PAUSE).await;
+            } else {
+                self.refresh(seen, &mut patience).await?;
+                let _ = timeout(PAUSE, rx.wait_for(Seen::is_over)).await;
             }
         }
-        lines.finish()
     }
 
-    /// Reads the output once, from where `lines` is.
+    /// Reads the output once, from where `lines` is. Once the run is over, a `silence` ends it, but
+    /// not output that still arrives.
     async fn read_output(
         &self,
-        rx: &watch::Receiver<Seen>,
+        seen: &watch::Sender<Seen>,
         lines: &mut Lines,
-    ) -> Result<Result<(), Failure>, Error> {
-        let pod = rx.borrow().pod.clone().unwrap_or_default();
-        let name = pod["metadata"]["name"].as_str().unwrap_or_default();
+        silence: Duration,
+    ) -> Result<Reading, Error> {
+        let name = match &seen.borrow().pod {
+            Some(pod) => pod["metadata"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            None => String::new(),
+        };
         let since = lines.since().map(|t| format!("--since-time={t}"));
         let mut args = vec![
             "logs",
-            name,
+            &name,
             "--container",
             job::CONTAINER,
             "--follow",
@@ -278,13 +493,58 @@ impl Follower<'_> {
         args.extend(since.as_deref());
         let mut stream = match self.kube.stream(&args) {
             Ok(stream) => stream,
-            Err(f) => return Ok(Err(f)),
+            Err(f) => return Ok(Reading::Failed(f)),
         };
         lines.start();
-        while let Some(line) = stream.line().await {
-            lines.add(&line)?;
+        let mut rx = seen.subscribe();
+        loop {
+            let had = stream.unfinished().len();
+            let silent = async {
+                // The sender lives as long as this does.
+                let _ = rx.wait_for(Seen::is_over).await;
+                sleep(silence).await;
+            };
+            let line = tokio::select! {
+                biased;
+                line = stream.line() => Some(line),
+                () = silent => None,
+            };
+            match line {
+                Some(Some(line)) => lines.add(&line)?,
+                Some(None) => break,
+                None if stream.unfinished().len() > had => {}
+                None => {
+                    lines.add(&String::from_utf8_lossy(stream.unfinished()))?;
+                    return Ok(Reading::Silent);
+                }
+            }
         }
-        Ok(stream.end().await)
+        Ok(match stream.end().await {
+            Ok(()) => Reading::Ended,
+            Err(f) => Reading::Failed(f),
+        })
+    }
+}
+
+/// How one reading of the output ended.
+enum Reading {
+    Ended,
+    /// The run is over, and nothing more came.
+    Silent,
+    Failed(Failure),
+}
+
+/// The error of a stop that comes too late.
+pub fn already_ended(name: &str, status: &Status) -> Error {
+    Error::Setup(format!("job {name} has already ended: {status}"))
+}
+
+/// The same error with another line.
+pub fn with_note(e: &Error, note: &str) -> Error {
+    let message = format!("{e}\n{note}");
+    match e.exit_code() {
+        1 => Error::Setup(message),
+        _ => Error::Runtime(message),
     }
 }
 

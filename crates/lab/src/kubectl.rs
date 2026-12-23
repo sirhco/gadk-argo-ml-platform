@@ -8,7 +8,7 @@ use runtime::Error;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use crate::job::printable;
 
@@ -110,8 +110,16 @@ impl Kubectl {
         c.stdin(Stdio::null());
         let mut child = c.spawn().map_err(|e| not_started(&e))?;
         let out = child.stdout.take().map(BufReader::new);
-        let err = child.stderr.take();
-        Ok(Stream { child, out, err })
+        let said = Said {
+            from: child.stderr.take(),
+            last: Vec::new(),
+        };
+        Ok(Stream {
+            child,
+            out,
+            line: Vec::new(),
+            said,
+        })
     }
 }
 
@@ -173,19 +181,64 @@ async fn answer(mut c: Command, input: Option<&[u8]>) -> Result<Vec<u8>, Failure
     }
 }
 
+/// How much of what a call says on stderr is kept.
+const SAID: usize = 8 * 1024;
+/// How long a call may take to end once its output has.
+const ENDS: Duration = Duration::from_secs(5);
+
 /// The running output of a call. Dropping it ends the call.
 pub struct Stream {
     child: Child,
     out: Option<BufReader<ChildStdout>>,
-    err: Option<ChildStderr>,
+    /// The start of a line whose end has not come.
+    line: Vec<u8>,
+    said: Said,
+}
+
+/// The last of what a call says on stderr.
+struct Said {
+    from: Option<ChildStderr>,
+    last: Vec<u8>,
+}
+
+impl Said {
+    /// Reads until the end. It can be dropped at any time and called again.
+    async fn read(&mut self) {
+        let mut some = [0; 4096];
+        while let Some(from) = &mut self.from {
+            match from.read(&mut some).await {
+                Ok(n) if n > 0 => {
+                    self.last.extend_from_slice(&some[..n]);
+                    let more = self.last.len().saturating_sub(SAID);
+                    self.last.drain(..more);
+                }
+                _ => self.from = None,
+            }
+        }
+    }
 }
 
 impl Stream {
-    /// The next line with its line end, or what is left at the end of the output.
+    /// The next line with its line end, or what is left at the end of the output. Dropping this loses
+    /// nothing: the next call goes on.
     pub async fn line(&mut self) -> Option<String> {
-        let mut line = Vec::new();
-        let read = self.out.as_mut()?.read_until(b'\n', &mut line).await;
+        let read = self.out.as_mut()?.read_until(b'\n', &mut self.line);
+        let said = async {
+            self.said.read().await;
+            std::future::pending::<()>().await;
+        };
+        // A call that says much would stop if nobody read it.
+        let read = tokio::select! {
+            read = read => read,
+            () = said => return None,
+        };
+        let line = std::mem::take(&mut self.line);
         (read.is_ok() && !line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned())
+    }
+
+    /// The start of a line whose end has not come.
+    pub fn unfinished(&self) -> &[u8] {
+        &self.line
     }
 
     /// The next of several JSON documents, each of which ends with its line.
@@ -204,14 +257,16 @@ impl Stream {
 
     /// How the call ended, once its output has.
     pub async fn end(mut self) -> Result<(), Failure> {
-        let mut said = Vec::new();
-        if let Some(err) = &mut self.err {
-            let _ = err.read_to_end(&mut said).await;
-        }
-        match self.child.wait().await {
-            Ok(status) if status.success() => Ok(()),
-            Ok(status) => Err(refused(&said, &status.to_string())),
-            Err(e) => Err(refused(&said, &e.to_string())),
+        // Another process can keep stderr open.
+        let _ = timeout(ENDS, async {
+            tokio::join!(self.said.read(), self.child.wait())
+        })
+        .await;
+        match self.child.try_wait() {
+            Ok(Some(status)) if status.success() => Ok(()),
+            Ok(Some(status)) => Err(refused(&self.said.last, &status.to_string())),
+            Ok(None) => Err(refused(&self.said.last, "it did not end")),
+            Err(e) => Err(refused(&self.said.last, &e.to_string())),
         }
     }
 }
@@ -220,6 +275,8 @@ impl Stream {
 pub struct Patience {
     limit: Duration,
     failing_since: Option<Instant>,
+    /// What fails, when that is not the connection.
+    what: Option<&'static str>,
 }
 
 impl Patience {
@@ -227,7 +284,20 @@ impl Patience {
         Self {
             limit,
             failing_since: None,
+            what: None,
         }
+    }
+
+    /// For the watch of a pod.
+    pub fn watching(limit: Duration) -> Self {
+        Self {
+            what: Some("the job's pod could not be watched"),
+            ..Self::new(limit)
+        }
+    }
+
+    pub fn is_failing(&self) -> bool {
+        self.failing_since.is_some()
     }
 
     pub fn worked(&mut self) {
@@ -243,8 +313,13 @@ impl Patience {
         if since.elapsed() < self.limit {
             return Ok(());
         }
+        let what = match self.what {
+            Some(what) => what,
+            None if f.message.contains("Error from server") => "the cluster answered with errors",
+            None => "no connection to the cluster",
+        };
         Err(Error::Runtime(format!(
-            "no connection to the cluster for {} seconds: {}",
+            "{what} for {} seconds: {}",
             self.limit.as_secs(),
             f.message
         )))

@@ -8,7 +8,7 @@ use runtime::Error;
 use runtime::commands::{print_note, print_result, shutdown_signal};
 use serde_json::Value;
 
-use crate::follow::{End, Follower};
+use crate::follow::{End, Follower, already_ended, with_note};
 use crate::job::{self, State};
 use crate::kubectl::{Failure, Kubectl};
 
@@ -91,9 +91,7 @@ pub async fn stop(kube: &Kubectl, name: &str, limit: Duration) -> Result<u8, Err
         .exit_code()
         .is_some_and(|_| status.state != State::CannotStart)
     {
-        return Err(Error::Setup(format!(
-            "job {name} has already ended: {status}"
-        )));
+        return Err(already_ended(name, &status));
     }
     let Some(end) = unless(&mut interrupt, follower.run(true)).await? else {
         // The request may still have been on its way.
@@ -128,11 +126,10 @@ fn left(name: &str) -> u8 {
 }
 
 fn goes_on(name: &str, e: &Error) -> Error {
-    let message = format!("{e}\njob {name} goes on; `lab logs {name}` follows it");
-    match e.exit_code() {
-        1 => Error::Setup(message),
-        _ => Error::Runtime(message),
-    }
+    with_note(
+        e,
+        &format!("job {name} goes on; `lab logs {name}` follows it"),
+    )
 }
 
 fn exit_code(end: &End) -> u8 {
@@ -144,12 +141,12 @@ fn exit_code(end: &End) -> u8 {
             status.state.exit_code().unwrap_or(2)
         }
         End::NeverStarted => {
-            print_note("the job was deleted before it started; nothing ran");
+            print_note("the job or its pod was deleted before it started; nothing ran");
             2
         }
         End::Unknown => {
             print_note(
-                "the job was deleted and its result is unknown; if it stored a report, it is in the bucket",
+                "the job's pod was deleted and its result is unknown; if it stored a report, it is in the bucket",
             );
             2
         }

@@ -102,7 +102,7 @@ impl Cluster {
 
     /// Waits for the end of `child`, whose output must fit into a pipe, and of its calls.
     fn finish(&self, mut child: Child) -> Ran {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut in_time = true;
         while child.try_wait().unwrap().is_none() {
             if in_time && Instant::now() > deadline {
@@ -532,4 +532,262 @@ fn a_broken_link_is_a_problem_with_the_file() {
     assert_eq!((r.code, c.calls("")), (Some(1), 0));
     assert!(r.err.contains("cluster.yaml"), "{}", r.err);
     assert!(!r.err.contains("docs/CLUSTER.md"), "{}", r.err);
+}
+
+const NO_OUTPUT: &str = "Error from server: Get https://10.0.0.1:10250/containerLogs: dial tcp 10.0.0.1:10250: i/o timeout";
+const NO_WATCH: &str = "Error from server (Forbidden): pods is forbidden: cannot watch";
+
+#[test]
+fn an_unreadable_output_does_not_hide_how_the_run_ended() {
+    let refused = r#"Error from server (Forbidden): pods "j-1" is forbidden: cannot get pods/log"#;
+    for (said, quick) in [(NO_OUTPUT, false), (refused, true)] {
+        let c = Cluster::new(r#"case " $* " in *" logs "*) cat said >&2; exit 1 ;; esac"#);
+        c.write("said", said);
+        c.write("job", job()).write("pod", ended(3, "Error"));
+        let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+        assert_eq!(r.code, Some(3), "{}", r.err);
+        assert!(
+            r.err
+                .contains("the output could not be read: kubectl: Error from server"),
+            "{}",
+            r.err
+        );
+        assert!(r.err.contains("state: over budget"), "{}", r.err);
+        assert!(
+            !r.err.contains("goes on") && !r.err.contains("no connection"),
+            "{}",
+            r.err
+        );
+        assert_eq!(c.calls(" logs ") == 1, quick);
+    }
+}
+
+#[test]
+fn a_run_is_followed_to_its_end_without_its_output() {
+    let c = Cluster::new(
+        r#"case " $* " in
+  *" --watch "*) event ADDED pod; until [ -f refused ]; do sleep 0.1; done; sleep 1; event MODIFIED ended; exec sleep 60 ;;
+  *" logs "*) touch refused; echo "Error from server (Forbidden): cannot get pods/log" >&2; exit 1 ;;
+esac"#,
+    );
+    c.write("job", job())
+        .write("pod", running())
+        .write("ended", ended(3, "Error"));
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(3), "{}", r.err);
+    assert!(r.err.contains("cannot get pods/log"), "{}", r.err);
+}
+
+#[test]
+fn a_job_that_cannot_be_watched_is_stopped() {
+    // The watch is refused, also after the first list as kubectl does it, or keeps failing.
+    for (first, said) in [
+        ("", NO_WATCH),
+        ("event ADDED pod;", NO_WATCH),
+        ("", "Error from server: try later"),
+    ] {
+        let c = Cluster::new(&format!(
+            r#"case " $* " in
+  *" --watch "*) {first} echo "{said}" >&2; exit 1 ;;
+  *" delete job "*) rm pod job ;;
+  *" logs "*) echo "2026-01-01T00:00:01Z one"; exit ;;
+esac"#
+        ));
+        c.write("job", job()).write("pod", running());
+        let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+        assert_eq!(c.calls("delete job j "), 1, "{}", r.err);
+        assert_eq!(r.code, Some(2), "{}", r.err);
+        assert!(r.err.contains("result is unknown"), "{}", r.err);
+        assert_eq!(
+            r.err.contains("cannot watch"),
+            said == NO_WATCH,
+            "{}",
+            r.err
+        );
+    }
+}
+
+#[test]
+fn a_waiting_job_that_cannot_be_watched_may_have_run() {
+    let c = Cluster::new(&format!(
+        r#"case " $* " in
+  *" --watch "*) echo "{NO_WATCH}" >&2; exit 1 ;;
+  *" delete job "*) rm pod job ;;
+esac"#
+    ));
+    let waiting = json!({"waiting": {"reason": "ContainerCreating"}});
+    c.write("job", job()).write("pod", pod(&waiting));
+    let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(!r.err.contains("nothing ran"), "{}", r.err);
+}
+
+#[test]
+fn a_job_that_cannot_be_watched_ends_the_following() {
+    let later = "Error from server: try later";
+    for (first, said, code) in [
+        ("", NO_WATCH, 1),
+        ("event ADDED pod;", NO_WATCH, 1),
+        ("event ADDED pod;", later, 2),
+    ] {
+        let c = Cluster::new(&format!(
+            r#"case " $* " in *" --watch "*) {first} echo "{said}" >&2; exit 1 ;; esac"#
+        ));
+        c.write("job", job()).write("pod", running());
+        let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+        assert_eq!(r.code, Some(code), "{}", r.err);
+        assert!(
+            r.err.contains(said) && r.err.contains("job j goes on"),
+            "{}",
+            r.err
+        );
+        assert!(!r.err.contains("no connection"), "{}", r.err);
+        assert_eq!(c.calls("delete"), 0);
+    }
+}
+
+#[test]
+fn a_job_that_ends_before_the_delete_is_left_alone() {
+    let c = Cluster::new(
+        r#"case " $* " in *" get pods "*) [ "$(count pods)" = 1 ] || cp ended pod ;; esac"#,
+    );
+    c.write("job", job())
+        .write("pod", running())
+        .write("ended", ended(0, "Completed"));
+    let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+    assert_eq!((r.code, c.calls("delete")), (Some(1), 0), "{}", r.err);
+    assert!(r.err.contains("already ended: done"), "{}", r.err);
+}
+
+#[test]
+fn a_delete_that_fails_is_tried_again_and_then_reported() {
+    let own = |refusal: &str| {
+        format!(
+            r#"case " $* " in *" delete job "*) if [ "$(count delete)" = 1 ]; then echo "{refusal}" >&2; exit 1; fi
+  cp ended pod ;; esac"#
+        )
+    };
+    let c = Cluster::new(&own("Error from server: try later"));
+    c.write("job", job())
+        .write("pod", running())
+        .write("ended", ended(4, "Error"));
+    // The stand-in's watch does not see the change; a look at the pod does.
+    c.write("logs", "2026-01-01T00:00:01Z one\n");
+    let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(4), "one\n"), "{}", r.err);
+    assert_eq!(c.calls("delete job"), 2);
+
+    let c = Cluster::new(&own("Error from server (Forbidden): cannot delete"));
+    c.write("job", job()).write("pod", running());
+    let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(
+        r.err.contains("cannot delete") && r.err.contains("job j is not deleted"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn much_on_stderr_blocks_nothing() {
+    let noise = "head -c 200000 /dev/zero | tr '\\0' x >&2";
+    let c = Cluster::new(&format!(
+        r#"case " $* " in
+  *" logs "*) {noise}; echo "2026-01-01T00:00:01Z one"; exit ;;
+  *" --watch "*) {noise}; event MODIFIED ended; exec sleep 60 ;;
+esac"#
+    ));
+    c.write("job", job())
+        .write("pod", running())
+        .write("ended", ended(3, "Error"));
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(3), "one\n"));
+    assert!(r.err.len() < 20_000, "{}", r.err.len());
+}
+
+#[test]
+fn an_output_that_does_not_end_is_left_after_a_silence() {
+    // Lines, and then parts of one, come for longer than the silence may last.
+    let c = Cluster::new(
+        r#"case " $* " in *" logs "*)
+  for i in 1 2 3; do echo "2026-01-01T00:00:0${i}Z $i"; sleep 1; done
+  printf "2026-01-01T00:00:04Z "; for i in 1 2 3; do printf $i; sleep 1; done; echo
+  exec sleep 60 ;; esac"#,
+    );
+    c.write("job", job()).write("pod", ended(0, "Completed"));
+    let r = c.run(&["logs", "j", "--give-up-after", "2"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (Some(0), "1\n2\n3\n123\n"),
+        "{}",
+        r.err
+    );
+    assert!(r.err.contains("the output may be incomplete"), "{}", r.err);
+    assert!(r.err.contains("state: done"), "{}", r.err);
+}
+
+#[test]
+fn a_silent_watch_does_not_hide_the_end() {
+    let c = Cluster::new(
+        r#"case " $* " in *" --watch "*) event ADDED pod; exec sleep 60 ;; *" logs "*) cp ended pod ;; esac"#,
+    );
+    c.write("job", job())
+        .write("pod", running())
+        .write("ended", ended(3, "Error"));
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(3), "{}", r.err);
+}
+
+#[test]
+fn an_output_that_went_with_the_pod_is_missed_aloud() {
+    let c = Cluster::new(
+        r#"case " $* " in
+  *" --watch "*)
+    event ADDED pod
+    until [ -f deleted ]; do sleep 0.1; done
+    rm pod job; event DELETED last; exec sleep 60 ;;
+  *" delete job "*) touch deleted; while [ -f pod ]; do sleep 0.1; done ;;
+  *" logs "*) missing pod ;;
+esac"#,
+    );
+    c.write("job", job())
+        .write("pod", running())
+        .write("last", ended(4, "Error"));
+    let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(4), ""), "{}", r.err);
+    assert!(
+        r.err.contains("the output could not be read: kubectl:"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn a_job_that_cannot_be_seen_any_more_is_stopped() {
+    let c = Cluster::new(
+        r#"case " $* " in *" get pods "*)
+  [ "$(count pods)" = 1 ] || { echo "Error from server (Forbidden): cannot list pods" >&2; exit 1; } ;; esac"#,
+    );
+    c.write("job", job()).write("pod", running());
+    let r = c.run(&["stop", "j", "--give-up-after", "2"]);
+    assert_eq!(
+        (r.code, c.calls("delete job j ")),
+        (Some(1), 1),
+        "{}",
+        r.err
+    );
+    assert!(r.err.contains("cannot list pods"), "{}", r.err);
+    assert!(r.err.contains("job j was told to stop"), "{}", r.err);
+}
+
+#[test]
+fn a_pod_that_failed_before_its_start_ends_the_following() {
+    let c = Cluster::new("");
+    let mut evicted = pod(&json!({"waiting": {"reason": "ContainerCreating"}}));
+    evicted["status"]["phase"] = json!("Failed");
+    evicted["status"]["reason"] = json!("Evicted");
+    c.write("job", job()).write("pod", evicted);
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(r.err.contains("state: lost: Evicted"), "{}", r.err);
 }
