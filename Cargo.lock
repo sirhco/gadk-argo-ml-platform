@@ -920,9 +920,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-agent"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d69b01de3b3ed87f892154083a5ea68e1d4c462deab86c15b891ae21bd58725e"
+checksum = "fe78e54f4287edb3773a620533e6ac46fe106a7c0e361569fe557a20ccc02a2c"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -946,9 +946,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-anthropic"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b3a333f4983470ef8c8ac15caefc857bb461bc04def82a1d8243f4b2b574162"
+checksum = "6f9eb861ed3804ee693838ac6fd4ec34f74ec548ad653e8c1dacde60b6ca832b"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -970,9 +970,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-artifact"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f732c2cfa9a1d5a93ed2d2ca61e262e9a22d04309e839bd8722db72e59ecfe"
+checksum = "c356820fd0ba1aac66c33db1d382db5d0d492f1aeb0e8b651ac32522414bdb0d"
 dependencies = [
  "async-trait",
  "gadk-genai",
@@ -986,9 +986,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-auth"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af6e968e1b14a9e341eb648055952519a450228ded3230082b29067a595ca6c8"
+checksum = "1ca5c43a20638a37be836851c3c958e1dfbc5c35d3e534dbe4d3f64485f60adf"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1017,9 +1017,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-cloudtrace"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60aceaa2595c14dada292b610c3fdd3003726ff4e7c3c94cba05e09b0d6a0d03"
+checksum = "f12eeb1952cf38cb322044f9554d25692dd4f528b446e028da9558d1a3671aba"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1037,9 +1037,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-configurable"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c91c81a75e53259b148e4af5f332763ca44d5d84bdcbc303881770153f83f88"
+checksum = "6a796712599982584b1d2917dbb569b024e69c8264a586f6b3504d0cd32a195e"
 dependencies = [
  "futures",
  "gadk-agent",
@@ -1060,9 +1060,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-decide"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cc6ce2093acfd8fece90c2c0acecde485a1089926a1c3e2f6db6cfd2fbb8dd7"
+checksum = "196e8815dc51b277d7f651ba23cc8f786dd3b004560771fcb8a4696ba7859c88"
 dependencies = [
  "futures",
  "gadk-agent",
@@ -1078,9 +1078,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-engine"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b83b29f9515e8beedd840177e798fb9d020a3b7fee0f6bce3d15e1a0d70254b"
+checksum = "05e85b37e763c919233a66487a677d864caaf075b137bd382af72f6e06c238eb"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1108,9 +1108,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-eval"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c451cba3d44a61a8a6ce39a7eda357c587447eae1fa5f13642ee0e287e1db00"
+checksum = "1ed7965b85898ccbe590496555f0ace9ac440d7d7560663bbbe58c07ea1681f4"
 dependencies = [
  "futures",
  "gadk-agent",
@@ -1131,9 +1131,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-eval-monitor"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c4d3576394358654967a3851ab70c614f55ae7a59fbd8197fb379737cd2b4eb"
+checksum = "d33c1f312d7a38a7d19708c75cdfb0ef8fafec5d032e1bfb8acc536beb682f97"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1164,9 +1164,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-firestore"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93b0d309af3800a36b2593b5971862853089143b9575c7e34973de2f60d0be53"
+checksum = "93749f751ffee830927ef14153aa390f78e160546a7eed312952738a5c2aebf4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1181,9 +1181,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-gemini"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c87053eec5884fb41bae9ad3a445da606236ed304f4d883d2495c8164f9f5806"
+checksum = "d6b099976d7331b13c7bf4cb0252471cd28e73927da657306b5432fa99c3e14c"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1206,9 +1206,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-genai"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "814cf830a89e650cbb20d52bf650f3db44ad6a0497835f38e60e4abdcff01c50"
+checksum = "985a3d394113c17e34795c33351cd707c74aae84739b518fcc96940b9ce0192f"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1220,9 +1220,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-goyaml"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a404333e8d6c5f7fa7cf368bc9807633fa43bccbfe810204467c3a8c0b0e385"
+checksum = "a3ce813cf43770e4018e22b510beb5a62aee92eba3f9059a3d57e0eee39a9a19"
 dependencies = [
  "base64 0.23.1",
  "gadk-platform",
@@ -1232,9 +1232,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-guard"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b20c27b553f762bb66c37d26933e31859db8f286c49278a801e3d1b6e63019bd"
+checksum = "01a10319750191e59ec8edfe23542439328d3ec338e9fcea5f324796965071ef"
 dependencies = [
  "async-trait",
  "futures",
@@ -1251,9 +1251,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-mcp"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e87d15d73f32d0da51183e91bb8dfb9a88b8180ef39916414a95b86da4786bc"
+checksum = "7cbaf2206afe350e6899b53d930ab134a6387f989ea786704fe18f670d04b05a"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1275,9 +1275,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-memory"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ff3b75be5e209d0d6b320452138b4d06b361af5437ff90eabb49a21c4f3055"
+checksum = "45ab02dd91d93587e8fb837ad6e1bc5bc678fa43e7311ac56129f5842550372a"
 dependencies = [
  "async-trait",
  "gadk-genai",
@@ -1293,9 +1293,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-model"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e07e138682928cbed489e8329efd3180fa72cd510d6695fc56a119af45228b7d"
+checksum = "56c639fd8c11532fb40063c973596b7397130edb8ae692eeff6d67d9b3d9a481"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1318,9 +1318,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-openai"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfd81263f55319e0fdc005b4d5e620ef751945d88cb055646fd1c38de32a6dd8"
+checksum = "9cb2a3b9b9b8c7a4ae50e3d0548a01fad675d44c597a0539896dd4653ab928fe"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1339,9 +1339,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-openapi"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a140dae996ef0e48c6607a84de3b0c41b5ce0b5e5a86c8ef7e80b89d0fdbd658"
+checksum = "029d650b1794702816c7eecc730be73c3299515f1f6f6236a49e43664634639d"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1360,9 +1360,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-platform"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cda9d91863d5e2ee369995521e3814d6099af071694d728960784bb2131265a"
+checksum = "80e294f7f886309ad43a44b077fb620d6f69b62461b1ef4ecc3a7f7a209dbfaf"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1377,9 +1377,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-prompts"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "062dc8ccc3d632b7850665677e1e0953b30522b3a607862af3c282ab359950f2"
+checksum = "4c36bd3f50bf85f80501985bfde236f42da1a007a4629c52d2b8325946cbefa0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1400,9 +1400,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-prompts-cli"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f2b3e44b7dfa7f6ffd56baee03ce1ccf3c5bb3d4d3a0571108fa6cb8507125f"
+checksum = "3eca0d360c75b670f51a7b7ccc7d2d1a0cfabf73364457630c280c88de1c21bb"
 dependencies = [
  "clap",
  "gadk-platform",
@@ -1416,9 +1416,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-prompts-firestore"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b423596b145434dd91bc9429b72a5d4a2487b7184a626a410db6cb3b7ba9ecc8"
+checksum = "3b833e1c4914cd1d7be2e130b69d55fabe6dcb52aad9dbcaa980f7ab3c825a0c"
 dependencies = [
  "async-trait",
  "gadk-firestore",
@@ -1432,9 +1432,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-server"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be89cff6073930b2d56fb76cdd09a113b5ef0e66a76e224e8ece3e88a4de2297"
+checksum = "f1bc6dddb2db01ebc4dcd7e5bfa1f55ed72de867ba12ddba7060cb246f9bd0da"
 dependencies = [
  "async-trait",
  "axum",
@@ -1469,9 +1469,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-session"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e39ed39ab7151dcf1eb7157751edb550a543be88799a32074f690e4b3238837"
+checksum = "74ab2ab47110314baabfdbbd24be77f046803268b9b866604786b700dddde043"
 dependencies = [
  "async-trait",
  "futures",
@@ -1489,9 +1489,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-session-database"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "577d6d721941b50e13a735074fe5f742e77b464f281dfae101ff8fbb52686213"
+checksum = "8b8a7f03d46112b75dd2376be8238af1df1a5afb855534bfee2cd5220581b0cd"
 dependencies = [
  "async-trait",
  "gadk-model",
@@ -1506,9 +1506,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-telemetry"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99aae74403e6cac322d8eb35ce4054f7d443cb1c0c009ccc40a49970d3aa15a0"
+checksum = "dc58c1fa5b5acde2de9f4259bcf270f2344a84cc568f3348a92cbe4f70d85e8f"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1534,9 +1534,9 @@ dependencies = [
 
 [[package]]
 name = "gadk-tools"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a62c19a02cd4bc44851076ab82069eb9c690812c5185211145567df1036dd1a7"
+checksum = "a2ddf956b77ae6d119e0fb64540066c00e54925dcabb3a1d496e9e147c395dda"
 dependencies = [
  "async-trait",
  "futures",
