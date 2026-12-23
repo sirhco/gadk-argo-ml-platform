@@ -1,0 +1,12 @@
+namespace: team-a
+image: ghcr.io/sirhco/gadk-ml-platform/runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+reports: gs://team-a-evals/lab
+service_account: experiment
+keys_secret: experiment-keys
+google_credentials_secret: google
+cpu: 500m
+memory: 2Gi
+time_limit_seconds: 7200
+env:
+  GOOGLE_CLOUD_PROJECT: my-project
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://collector.observability:4318

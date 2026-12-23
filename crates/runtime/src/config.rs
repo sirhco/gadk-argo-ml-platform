@@ -466,6 +466,172 @@ pub struct SessionsEntry {
     pub url_env: String,
 }
 
+/// `cluster.yaml`: where `lab submit` runs experiments.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterFile {
+    #[serde(deserialize_with = "namespace")]
+    pub namespace: String,
+    /// `<name>@sha256:<digest>`.
+    #[serde(deserialize_with = "image")]
+    pub image: String,
+    /// `gs://<bucket>[/<prefix>]`.
+    #[serde(deserialize_with = "reports")]
+    pub reports: String,
+    #[serde(
+        default = "default_service_account",
+        deserialize_with = "service_account"
+    )]
+    pub service_account: String,
+    /// The Secret whose keys are the names of environment variables.
+    #[serde(default = "default_keys_secret", deserialize_with = "keys_secret")]
+    pub keys_secret: String,
+    /// A Secret with the key `credentials.json`, for clusters without Workload Identity.
+    #[serde(default, deserialize_with = "google_credentials_secret")]
+    pub google_credentials_secret: Option<String>,
+    #[serde(default = "default_cpu", deserialize_with = "cpu")]
+    pub cpu: String,
+    #[serde(default = "default_memory", deserialize_with = "memory")]
+    pub memory: String,
+    #[serde(default = "default_time_limit", deserialize_with = "time_limit")]
+    pub time_limit_seconds: u64,
+    /// Plain settings; keys belong in the Secret.
+    #[serde(default, deserialize_with = "cluster_env")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// The settings `env` may have. A fixed list, so that no key ends up in the file.
+const CLUSTER_ENV: [&str; 4] = [
+    "GOOGLE_CLOUD_PROJECT",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "STORAGE_EMULATOR_HOST",
+];
+
+fn default_service_account() -> String {
+    "experiment".to_owned()
+}
+
+fn default_keys_secret() -> String {
+    "experiment-keys".to_owned()
+}
+
+fn default_cpu() -> String {
+    "1".to_owned()
+}
+
+fn default_memory() -> String {
+    "1Gi".to_owned()
+}
+
+fn default_time_limit() -> u64 {
+    3600
+}
+
+/// Whether Kubernetes takes `name` for a resource: lowercase letters, digits, `-` and `.`.
+fn is_resource_name(name: &str) -> bool {
+    let word = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name.len() <= 253
+        && name.split('.').all(|part| {
+            let bytes = part.as_bytes();
+            bytes.first().is_some_and(|c| word(*c))
+                && bytes.last().is_some_and(|c| word(*c))
+                && bytes.iter().all(|c| word(*c) || *c == b'-')
+        })
+}
+
+fn namespace<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let expected = "`namespace` to be lowercase letters, digits and '-', at most 63";
+    checked(d, expected, |s: &String| {
+        is_resource_name(s) && !s.contains('.') && s.len() <= 63
+    })
+}
+
+fn image<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    checked(
+        d,
+        "`image` to be <name>@sha256:<64 hexadecimal digits>",
+        |s: &String| {
+            s.split_once("@sha256:").is_some_and(|(name, digest)| {
+                let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+                !name.is_empty()
+                    && name.bytes().all(|b| b.is_ascii_graphic() && b != b'@')
+                    && digest.len() == 64
+                    && digest.bytes().all(hex)
+            })
+        },
+    )
+}
+
+fn reports<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    checked(
+        d,
+        "`reports` to be gs://<bucket>[/<prefix>]",
+        |s: &String| {
+            s.strip_prefix("gs://").is_some_and(|rest| {
+                let mut parts = rest.split('/');
+                parts.next().is_some_and(|bucket| {
+                    let ok =
+                        |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b);
+                    !bucket.is_empty() && bucket.bytes().all(ok)
+                }) && parts.all(|p| {
+                    !matches!(p, "" | "." | "..") && p.bytes().all(|b| b.is_ascii_graphic())
+                })
+            })
+        },
+    )
+}
+
+fn service_account<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let expected = "`service_account` to be a Kubernetes name";
+    checked(d, expected, |s: &String| is_resource_name(s))
+}
+
+fn keys_secret<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let expected = "`keys_secret` to be a Kubernetes name";
+    checked(d, expected, |s: &String| is_resource_name(s))
+}
+
+fn google_credentials_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let expected = "`google_credentials_secret` to be a Kubernetes name";
+    checked(d, expected, |s: &Option<String>| {
+        s.as_deref().is_none_or(is_resource_name)
+    })
+}
+
+/// Whether `s` is a number above zero followed by one of `units`.
+fn is_quantity(s: &str, units: &[&str]) -> bool {
+    let end = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (number, unit) = s.split_at(end);
+    number.starts_with(|c: char| c.is_ascii_digit())
+        && number.parse::<f64>().is_ok_and(|n| n > 0.0)
+        && units.contains(&unit)
+}
+
+fn cpu<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let expected = "`cpu` to be a number of cores, such as 2 or 500m";
+    checked(d, expected, |s: &String| is_quantity(s, &["", "m"]))
+}
+
+fn memory<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let expected = "`memory` to be a number with Mi or Gi, such as 512Mi";
+    checked(d, expected, |s: &String| is_quantity(s, &["Mi", "Gi"]))
+}
+
+fn time_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let expected = "`time_limit_seconds` to be from 60 to 86400";
+    checked(d, expected, |s| (60..=86_400).contains(s))
+}
+
+fn cluster_env<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let expected = format!("`env` to have only {}", CLUSTER_ENV.join(", "));
+    checked(d, &expected, |env: &BTreeMap<String, String>| {
+        env.keys().all(|k| CLUSTER_ENV.contains(&k.as_str()))
+    })
+}
+
 /// An agent's `deploy.yaml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -879,6 +1045,69 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             let e = ExperimentFile::load(&path).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_cluster_file_is_read_strictly() {
+        let image = format!("r.example/runner@sha256:{}", "0a".repeat(32));
+        let base = format!("namespace: team-a\nimage: '{image}'\nreports: gs://b/lab\n");
+        let read = |more: &str| parse_yaml::<ClusterFile>(&format!("{base}{more}\n"));
+        let f = read("").unwrap();
+        assert_eq!(
+            (f.namespace.as_str(), f.image, f.reports.as_str()),
+            ("team-a", image.clone(), "gs://b/lab")
+        );
+        assert_eq!(
+            (f.service_account.as_str(), f.keys_secret.as_str()),
+            ("experiment", "experiment-keys")
+        );
+        assert_eq!(
+            (f.cpu.as_str(), f.memory.as_str(), f.time_limit_seconds),
+            ("1", "1Gi", 3600)
+        );
+        assert!(f.google_credentials_secret.is_none() && f.env.is_empty());
+        for good in [
+            "cpu: 2",
+            "cpu: 0.5",
+            "cpu: 500m",
+            "memory: 512Mi",
+            "google_credentials_secret: google",
+            "env: {GOOGLE_CLOUD_PROJECT: p, STORAGE_EMULATOR_HOST: 'gcs:4443'}",
+            "time_limit_seconds: 60",
+            "time_limit_seconds: 86400",
+        ] {
+            read(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for (bad, want) in [
+            ("cpu: 0", "`cpu`"),
+            ("cpu: fast", "`cpu`"),
+            ("memory: 5", "`memory`"),
+            ("keys_secret: My_Keys", "`keys_secret`"),
+            ("service_account: ''", "`service_account`"),
+            (
+                "google_credentials_secret: a/b",
+                "`google_credentials_secret`",
+            ),
+            ("env: {OPENAI_API_KEY: k}", "`env`"),
+            ("time_limit_seconds: 59", "`time_limit_seconds`"),
+            ("time_limit_seconds: 86401", "`time_limit_seconds`"),
+            ("queue: fast", "queue"),
+        ] {
+            let e = read(bad).unwrap_err();
+            assert!(e.contains(want), "{bad}: {e}");
+        }
+        for (from, to) in [
+            ("team-a", "Team"),
+            ("team-a", "a.b"),
+            ("0a0a'", "'"),
+            ("@sha256:", ":"),
+            ("gs://b/lab", "s3://b"),
+            ("gs://b/lab", "gs://"),
+            ("gs://b/lab", "gs://b//lab"),
+        ] {
+            let text = base.replacen(from, to, 1);
+            assert!(parse_yaml::<ClusterFile>(&text).is_err(), "{text}");
         }
     }
 }

@@ -85,6 +85,22 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | `drain_delay_seconds` | Default 5, at most 86400. New requests are still served during this time. |
 | `drain_timeout_seconds` | Default 300, at most 86400. Active runs and live sessions are ended after it. |
 
+### `cluster.yaml`
+
+Optional, beside `models.yaml`. Says where `lab submit` runs experiments. `lab validate` checks it.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `namespace` | required | The team's namespace |
+| `image` | required | The runner image, `<name>@sha256:<digest>` |
+| `reports` | required | `gs://<bucket>[/<prefix>]` |
+| `service_account` | `experiment` | What the job runs as |
+| `keys_secret` | `experiment-keys` | The Secret whose keys are environment variable names |
+| `google_credentials_secret` | none | For clusters without Workload Identity: a Secret with the key `credentials.json`, mounted as a file and named in `GOOGLE_APPLICATION_CREDENTIALS` |
+| `cpu`, `memory` | `1`, `1Gi` | Request and limit |
+| `time_limit_seconds` | 3600 | 60 to 86400 |
+| `env` | none | Plain settings. Only `GOOGLE_CLOUD_PROJECT`, `STORAGE_EMULATOR_HOST`, `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_PROTOCOL` are allowed, so that no key ends up here. |
+
 ### Agent folder
 
 | File | Contents |

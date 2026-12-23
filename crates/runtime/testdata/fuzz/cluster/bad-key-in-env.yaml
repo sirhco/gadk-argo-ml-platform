@@ -1,0 +1,4 @@
+namespace: team-a
+image: ghcr.io/sirhco/gadk-ml-platform/runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+reports: gs://team-a-evals/lab
+env: { OPENAI_API_KEY: k }

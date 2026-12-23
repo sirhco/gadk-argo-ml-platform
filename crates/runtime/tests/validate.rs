@@ -632,3 +632,31 @@ async fn a_prompt_file_may_not_be_a_link_out_of_the_folder() {
     let got = problems(&t, &["bot"]).await;
     assert_eq!(got.len(), 1, "{got:#?}");
 }
+
+#[tokio::test]
+async fn a_broken_cluster_file_is_a_problem() {
+    let t = TeamDir::new(&main_model(""));
+    let check = async || {
+        let root = t.dir.path();
+        validate(
+            &root.join("models.yaml"),
+            &root.join("tools.yaml"),
+            &[t.agent_dir()],
+        )
+        .await
+    };
+    check().await.unwrap();
+    t.write("cluster.yaml", "namespace: team-a\n");
+    let e = check().await.unwrap_err().to_string();
+    assert!(e.contains("cluster.yaml") && e.contains("image"), "{e}");
+    t.write(
+        "cluster.yaml",
+        include_str!("../../../examples/team/cluster.yaml"),
+    );
+    check().await.unwrap();
+    let link = t.dir.path().join("cluster.yaml");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("gone.yaml", &link).unwrap();
+    let e = check().await.unwrap_err().to_string();
+    assert!(e.contains("cluster.yaml"), "{e}");
+}

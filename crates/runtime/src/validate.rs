@@ -25,7 +25,8 @@ use gadk_prompts::{FileStore, PromptStore as _};
 
 use crate::agent::{AgentBundle, LoadOptions, Team, agent_file, config_problem, read_prompts};
 use crate::config::{
-    DeployFile, ExperimentFile, ModelsFile, PromptDoc, ToolsFile, dir_of, parse_yaml, yaml_files,
+    ClusterFile, DeployFile, ExperimentFile, ModelsFile, PromptDoc, ToolsFile, dir_of, parse_yaml,
+    read_yaml, yaml_files,
 };
 use crate::error::{Error, Problem, Problems};
 use crate::experiment::{ExperimentPlan, experiment_name, missing_price};
@@ -50,6 +51,11 @@ pub async fn validate(models: &Path, tools: &Path, agents: &[PathBuf]) -> Result
         } else {
             problems.push(&dir, "no such folder");
         }
+    }
+    let cluster = dir_of(&absolute(models)?).join("cluster.yaml");
+    // A broken link is a problem, not an absent file.
+    if cluster.symlink_metadata().is_ok() {
+        let _: Option<ClusterFile> = problems.check(read_yaml(&cluster));
     }
     // Two agents or experiments can lead to the same problem.
     let mut seen = HashSet::new();
