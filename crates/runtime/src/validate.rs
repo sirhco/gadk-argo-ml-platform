@@ -29,6 +29,7 @@ use crate::config::{
 };
 use crate::error::{Error, Problem, Problems};
 use crate::experiment::{ExperimentPlan, experiment_name, missing_price};
+use crate::inputs::leads_back;
 use crate::models::{ModelCatalog, ModelOptions};
 use crate::tools::{ALLOWED_TOOLS, EndpointKind, ToolCatalog};
 
@@ -185,6 +186,7 @@ impl<'a> Folder<'a> {
             !["prompts", "evals", "experiments"]
                 .iter()
                 .any(|k| d.ends_with(k))
+                && !leads_back(self.dir, d)
         };
         for path in yaml_files(self.dir, &other, self.problems) {
             if !path.ends_with("deploy.yaml") {

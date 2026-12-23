@@ -954,3 +954,133 @@ fn the_first_error_of_each_variant_is_named_without_its_text() {
     assert!(!stderr.contains("variant \"a\""), "{stderr}");
     assert!(!stderr.contains("private-text") && !stdout.contains("private-text"));
 }
+
+/// Runs `name` for the agent folder `agent`, as it is written, from the folder `from`.
+fn run_from(from: &Path, name: &str, agent: &str, team: &Path) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_runner"));
+    c.current_dir(from)
+        // What a shell sets. gadk makes paths absolute with it.
+        .env("PWD", from)
+        .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .args([name, "--agent", agent])
+        .arg("--models")
+        .arg(team.join("models.yaml"))
+        .arg("--tools")
+        .arg(team.join("tools.yaml"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if name == "experiment" {
+        c.args(["--name", "x", "--out"]).arg(team.join("out"));
+    }
+    output(c)
+}
+
+/// The `inputs_sha256` of the only run record, which is then removed.
+fn take_hash(team: &Path) -> String {
+    let mut runs = std::fs::read_dir(team.join("out/runs")).unwrap();
+    let path = runs.next().unwrap().unwrap().path();
+    let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    record["inputs_sha256"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn an_experiment_takes_the_agent_folder_as_it_is_written() {
+    use std::os::unix::fs::symlink;
+
+    let dir = experiment("{text: hi}", "1");
+    let root = dir.path();
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "bot/agent.yaml",
+        "agent_class: LoopAgent\nname: bot\nmax_iterations: 1\nsub_agents: [{config_path: subs/mid.yaml}]\n",
+    );
+    write(
+        "bot/subs/mid.yaml",
+        "agent_class: SequentialAgent\nname: mid\nsub_agents: [{config_path: deep/leaf.yaml}]\n",
+    );
+    let leaf = "name: leaf\nmodel: main\ninstruction: Hi.\n";
+    write("bot/subs/deep/leaf.yaml", leaf);
+    write("bot/node.yaml", leaf);
+    write(
+        "bot/flow.yaml",
+        "agent_class: Workflow\nname: bot\nedges: [[START, node.yaml]]\n",
+    );
+    write(
+        "bot/experiments/x.yaml",
+        "set: ../evals/s.yaml\njudge: main\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b, agent: flow.yaml}]\n",
+    );
+    symlink("bot", root.join("link")).unwrap();
+    write("elsewhere/inner/file", "");
+    symlink("elsewhere/inner", root.join("inner")).unwrap();
+    symlink("../bot", root.join("elsewhere/bot")).unwrap();
+
+    let bot = root.join("bot");
+    let mut hashes = Vec::new();
+    for (from, agent) in [
+        (root, bot.to_str().unwrap()),
+        (root, "bot"),
+        (root, "./bot/"),
+        (root, "link"),
+        (root, "bot/../bot"),
+        (&bot, "."),
+        (&bot, "../bot"),
+        // The folder above is `elsewhere`, and by the name in `PWD` it is `root`.
+        (&root.join("inner"), "../bot"),
+    ] {
+        for command in ["validate", "experiment"] {
+            let ran = run_from(from, command, agent, root);
+            let err = text(ran.stderr);
+            assert_eq!(ran.status.code(), Some(0), "{command} {agent}: {err}");
+        }
+        hashes.push(take_hash(root));
+    }
+    hashes.dedup();
+    assert_eq!(hashes.len(), 1, "{hashes:?}");
+
+    // gadk drops `inner/..` from the path, while the system follows the link first. What would run
+    // is then not what is hashed.
+    std::fs::remove_file(root.join("elsewhere/bot")).unwrap();
+    for name in [
+        "evals/s.yaml",
+        "experiments/x.yaml",
+        "agent.yaml",
+        "flow.yaml",
+    ] {
+        let text = std::fs::read_to_string(bot.join(name)).unwrap();
+        write(&format!("elsewhere/bot/{name}"), &text);
+    }
+    write("elsewhere/bot/node.yaml", leaf);
+    write("elsewhere/bot/subs/mid.yaml", leaf);
+    let ran = run_from(root, "experiment", "inner/../bot", root);
+    let err = text(ran.stderr);
+    assert_eq!(ran.status.code(), Some(1), "{err}");
+    assert!(err.contains("is not among the files"), "{err}");
+}
+
+#[test]
+fn a_cycle_of_folder_links_ends_an_experiment() {
+    use std::os::unix::fs::symlink;
+
+    let dir = experiment("{text: hi}", "1");
+    let bot = dir.path().join("bot");
+    std::fs::create_dir(bot.join("sub")).unwrap();
+    // Each path has two ways on, so the walk doubles with every level.
+    symlink("..", bot.join("sub/l1")).unwrap();
+    symlink("../sub", bot.join("sub/l2")).unwrap();
+    for command in ["experiment", "validate"] {
+        let ran = run_from(dir.path(), command, "bot", dir.path());
+        let err = text(ran.stderr);
+        assert_eq!(ran.status.code(), Some(1), "{command}: {err}");
+        assert!(err.contains("/bot/sub/l"), "{command}: {err}");
+        assert!(err.contains("the link leads back"), "{command}: {err}");
+    }
+    // Only an experiment reads every folder.
+    std::fs::remove_dir_all(bot.join("experiments")).unwrap();
+    let ran = run_from(dir.path(), "validate", "bot", dir.path());
+    assert_eq!(ran.status.code(), Some(0), "{}", text(ran.stderr));
+}

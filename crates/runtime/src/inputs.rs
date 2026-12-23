@@ -79,32 +79,52 @@ impl Inputs {
 
 /// The files in `dir` and below, without the folders in `skip` and without names that start with a
 /// `.`: hidden files, and the copies `..data` and `..<timestamp>` in a Kubernetes ConfigMap volume,
-/// whose names change with every update.
+/// whose names change with every update. Links to folders are followed; one that leads back to a
+/// folder it is in is an error.
 pub(crate) fn folder_files(
     name: &str,
     dir: &Path,
     skip: &[PathBuf],
 ) -> Result<Vec<(String, PathBuf)>, Problem> {
-    let failed = |e| Problem::new(dir, e);
     let mut files = Vec::new();
-    if skip.contains(&dir.canonicalize().map_err(failed)?) {
-        return Ok(files);
-    }
-    for entry in std::fs::read_dir(dir).map_err(failed)? {
-        let path = entry.map_err(failed)?.path();
-        let file = path.file_name().and_then(|n| n.to_str());
-        let file = file.ok_or_else(|| Problem::new(&path, "the file name must be UTF-8"))?;
-        if file.starts_with('.') {
+    let mut open = vec![(name.to_owned(), dir.to_path_buf())];
+    while let Some((name, folder)) = open.pop() {
+        let failed = |e| Problem::new(&folder, e);
+        if skip.contains(&folder.canonicalize().map_err(failed)?) {
             continue;
         }
-        let name = format!("{name}/{file}");
-        if path.is_dir() {
-            files.extend(folder_files(&name, &path, skip)?);
-        } else {
-            files.push((name, path));
+        for entry in std::fs::read_dir(&folder).map_err(failed)? {
+            let path = entry.map_err(failed)?.path();
+            let file = path.file_name().and_then(|n| n.to_str());
+            let file = file.ok_or_else(|| Problem::new(&path, "the file name must be UTF-8"))?;
+            if file.starts_with('.') {
+                continue;
+            }
+            let name = format!("{name}/{file}");
+            if !path.is_dir() {
+                files.push((name, path));
+            } else if leads_back(dir, &path) {
+                let message = "the link leads back to a folder it is in, so the files have no end";
+                return Err(Problem::new(&path, message));
+            } else {
+                open.push((name, path));
+            }
         }
     }
     Ok(files)
+}
+
+/// Whether the folder `path`, found in a walk of `dir`, is one of those the walk came through.
+/// Without this check a walk ends only at the system's limit of links in a path, and with two such
+/// links it takes 2 to the power of that limit steps.
+pub(crate) fn leads_back(dir: &Path, path: &Path) -> bool {
+    let Ok(real) = path.canonicalize() else {
+        return false;
+    };
+    let above = path.ancestors().skip(1).take_while(|a| a.starts_with(dir));
+    above
+        .filter_map(|a| a.canonicalize().ok())
+        .any(|a| a == real)
 }
 
 /// Where the paths lead, without those that lead nowhere.
@@ -139,6 +159,41 @@ mod tests {
         assert_eq!(copy["inputs_sha256"], inputs.sha256());
         assert_eq!(copy["files"]["agent/a"]["text"], "é\n");
         assert_eq!(copy["files"]["agent/b"]["base64"], "/wA=");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_is_followed_unless_it_leads_back() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bot");
+        for folder in ["..v1/sub", "shared"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("a"), folder).unwrap();
+        }
+        symlink("..v1", root.join("..data")).unwrap();
+        symlink("..data/sub", root.join("sub")).unwrap();
+        // The same folder by several names is no cycle.
+        symlink("shared", root.join("again")).unwrap();
+        symlink("../../shared", root.join("..v1/sub/more")).unwrap();
+        let names = || {
+            let mut files = folder_files("agent", &root, &[])?;
+            files.sort();
+            Ok::<_, Problem>(files.into_iter().map(|(name, _)| name).collect::<Vec<_>>())
+        };
+        let want = ["again/a", "shared/a", "sub/a", "sub/more/a"].map(|n| format!("agent/{n}"));
+        assert_eq!(names().unwrap(), want);
+
+        for (target, link) in [
+            (".", "self"),
+            ("..", "shared/up"),
+            ("../..", "shared/above"),
+        ] {
+            symlink(target, root.join(link)).unwrap();
+            let e = names().unwrap_err();
+            assert!(e.message.contains("leads back"), "{link}: {e}");
+            std::fs::remove_file(root.join(link)).unwrap();
+        }
     }
 
     #[test]

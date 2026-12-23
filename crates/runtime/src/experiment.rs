@@ -17,7 +17,7 @@ use gadk_eval::{
 };
 use gadk_eval_monitor::{ExperimentReport, ReportStore};
 use gadk_guard::ModelPrice;
-use gadk_platform::safe_subpath;
+use gadk_platform::{go_path_clean, safe_subpath};
 use gadk_prompts::Selector;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,8 @@ pub struct Outcome {
 impl ExperimentPlan {
     /// Loads and checks the experiment at `path`, contacting nothing.
     pub async fn load(agent_dir: &Path, team: &Team, path: &Path) -> Result<Self, Error> {
+        // As in `validate`. gadk would make it absolute with `PWD`, where a `..` can lead elsewhere.
+        let agent_dir = &std::path::absolute(agent_dir).map_err(|e| Problem::new(agent_dir, e))?;
         let mut inputs = Inputs::default();
         inputs.add("experiment", path)?;
         inputs.add("models.yaml", &team.models_path)?;
@@ -561,12 +563,11 @@ fn check_agent_files(
     inputs: &BTreeSet<PathBuf>,
 ) -> Result<(), Problem> {
     let mut seen = BTreeSet::new();
+    let root = agent_file(agent_dir, file)?;
+    // gadk drops `x/..` from the path of the root file without following a link `x`.
+    let root = PathBuf::from(go_path_clean(&root.to_string_lossy()));
     // Each with the file or folder that names it, and the path gadk opens.
-    let mut open = vec![(
-        agent_dir.to_path_buf(),
-        file.to_path_buf(),
-        agent_file(agent_dir, file)?,
-    )];
+    let mut open = vec![(agent_dir.to_path_buf(), file.to_path_buf(), root)];
     while let Some((by, file, path)) = open.pop() {
         let refuse = |why| Problem::new(&by, format!("agent file {file:?}: {why}"));
         if is_hidden(&file) {
