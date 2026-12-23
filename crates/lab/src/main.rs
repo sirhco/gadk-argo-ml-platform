@@ -1,6 +1,9 @@
 //! `lab`: create, check, try, compare and serve agents from a team folder.
 
 mod chat;
+// Used from the next commits on.
+#[allow(dead_code)]
+mod job;
 mod new;
 mod prompt;
 

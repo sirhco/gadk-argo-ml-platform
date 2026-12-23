@@ -2350,9 +2350,11 @@ dependencies = [
 name = "lab"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
  "gadk-prompts",
  "granit-parser",
+ "jiff 1.1.1",
  "runtime",
  "serde_json",
  "tempfile",
