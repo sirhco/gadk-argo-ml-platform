@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agent runner API
-  version: 0.1.0
+  version: 0.2.0
   description: >-
     Serves one agent. Create a session, then send messages to it. The routes and field names
     follow the ADK API. Only the routes clients need are listed.
