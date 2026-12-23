@@ -40,8 +40,8 @@ impl Failure {
         self.message.lines().any(is_answer)
     }
 
-    /// Whether the cluster said no, so that nothing was created. Any other failure, such as a broken
-    /// connection, leaves that open.
+    /// Whether the cluster said no, or `kubectl` sent nothing, so that nothing was created. Any other
+    /// failure, such as a broken connection, leaves that open.
     pub fn is_refusal(&self) -> bool {
         const REASONS: [&str; 5] = [
             "AlreadyExists",
@@ -57,6 +57,8 @@ impl Failure {
                 || line.ends_with("(Unauthorized)")
                 // kubectl's own words for the reason `Invalid`.
                 || (line.starts_with("The ") && line.contains(" is invalid"))
+                // It asks the server how to check an object before it sends the object.
+                || line.starts_with("error: error validating ")
         };
         !self.started || self.message.lines().any(is_refusal)
     }
@@ -373,6 +375,11 @@ mod tests {
             ("The Job \"x\" is invalid: spec: Required value", true),
             (
                 "error: You must be logged in to the server (Unauthorized)",
+                true,
+            ),
+            // Checked before anything is sent, which needs the server too.
+            (
+                "error: error validating \"STDIN\": error validating data: the server has asked for the client to provide credentials; if you choose to ignore these errors, turn validation off with --validate=false",
                 true,
             ),
             ("Error from server (Timeout): x", false),
