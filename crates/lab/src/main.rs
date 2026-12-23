@@ -1,9 +1,12 @@
 //! `lab`: create, check, try, compare and serve agents from a team folder.
 
 mod chat;
+mod cluster;
+mod follow;
 // Used from the next commits on.
 #[allow(dead_code)]
 mod job;
+mod kubectl;
 mod new;
 mod prompt;
 
@@ -11,15 +14,19 @@ use std::io::IsTerminal as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use runtime::agent::{AgentBundle, LoadOptions};
 use runtime::chat::Chat;
 use runtime::commands::{ExperimentRun, print_note, print_result, there_are};
+use runtime::config::{ClusterFile, read_yaml};
 use runtime::tools::EndpointKind;
 use runtime::validate::validate;
 use runtime::{Error, commands};
 use tokio::io::BufReader;
+
+use crate::kubectl::Kubectl;
 
 #[derive(Parser)]
 #[command(name = "lab", version, about = "Build and compare agents")]
@@ -72,11 +79,46 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// List the jobs on the cluster.
+    Jobs {
+        #[command(flatten)]
+        cluster: ClusterArgs,
+    },
+    /// Print a job's output, and follow it to its end. Ctrl-C ends only this command.
+    Logs {
+        /// The job's name, as `lab jobs` shows it.
+        job: String,
+        #[command(flatten)]
+        cluster: ClusterArgs,
+    },
+    /// Stop a job, which stores a partial report, and print its output to the end.
+    Stop {
+        /// The job's name, as `lab jobs` shows it.
+        job: String,
+        #[command(flatten)]
+        cluster: ClusterArgs,
+    },
     /// Manage prompts.
     Prompt {
         #[command(subcommand)]
         command: PromptCommand,
     },
+}
+
+#[derive(clap::Args)]
+struct ClusterArgs {
+    /// The kubectl context to use instead of the current one.
+    #[arg(long)]
+    context: Option<String>,
+    /// How many seconds the cluster may be out of reach. Tests shorten it.
+    #[arg(long, hide = true, default_value_t = 300)]
+    give_up_after: u64,
+}
+
+impl ClusterArgs {
+    fn limit(&self) -> Duration {
+        Duration::from_secs(self.give_up_after)
+    }
 }
 
 #[derive(Subcommand)]
@@ -197,6 +239,17 @@ async fn run(command: Command) -> Result<u8, Error> {
             })
             .await
         }
+        Command::Jobs { cluster } => {
+            cluster::jobs(&connect(&cluster_file(&root)?, &cluster).await?).await
+        }
+        Command::Logs { job, cluster } => {
+            let kube = connect(&cluster_file(&root)?, &cluster).await?;
+            cluster::logs(&kube, &job, cluster.limit()).await
+        }
+        Command::Stop { job, cluster } => {
+            let kube = connect(&cluster_file(&root)?, &cluster).await?;
+            cluster::stop(&kube, &job, cluster.limit()).await
+        }
         Command::Prompt {
             command:
                 PromptCommand::Save {
@@ -219,6 +272,29 @@ fn endpoints(live: bool) -> EndpointKind {
     } else {
         EndpointKind::Test
     }
+}
+
+fn cluster_file(root: &Path) -> Result<ClusterFile, Error> {
+    let path = root.join("cluster.yaml");
+    // A broken link is a problem with the file, not an absent one.
+    if path.symlink_metadata().is_err() {
+        return Err(Error::Setup(format!(
+            "no {}, which says where experiments run; docs/CLUSTER.md in the platform's repository explains it",
+            path.display()
+        )));
+    }
+    Ok(read_yaml(&path)?)
+}
+
+/// Says which cluster is about to be used, before it is.
+async fn connect(file: &ClusterFile, args: &ClusterArgs) -> Result<Kubectl, Error> {
+    let kube = Kubectl::new(args.context.clone(), file.namespace.clone()).await?;
+    print_note(format_args!(
+        "context {}, namespace {}",
+        job::printable(&kube.context),
+        kube.namespace
+    ));
+    Ok(kube)
 }
 
 /// The nearest folder, upward, with a `models.yaml`.

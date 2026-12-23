@@ -976,6 +976,8 @@ fn help_explains_every_argument() {
         &["run"],
         &["serve"],
         &["experiment"],
+        &["logs"],
+        &["stop"],
         &["prompt", "save"],
     ] {
         let out = ok(dir.path(), &[args, &["--help"]].concat());

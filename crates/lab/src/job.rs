@@ -330,7 +330,7 @@ pub fn final_status(pod: &Value) -> Option<Status> {
 /// Whether the pod's container ever existed. For one that did not, Kubernetes can still report an
 /// exit code when the pod is deleted.
 pub fn has_started(pod: &Value) -> bool {
-    let id = &pod["status"]["containerStatuses"][0]["containerID"];
+    let id = &container_status(pod)["containerID"];
     let started = !container_state(pod, "terminated")["startedAt"].is_null();
     started || !container_state(pod, "running").is_null() || !text(id).is_empty()
 }
@@ -372,9 +372,16 @@ fn is_being_deleted(object: &Value) -> bool {
     !object["metadata"]["deletionTimestamp"].is_null()
 }
 
-/// `running`, `waiting` or `terminated` of the pod's only container.
+/// The status of the runner's container. A cluster can add other containers to a pod.
+fn container_status(pod: &Value) -> &Value {
+    let all = pod["status"]["containerStatuses"].as_array();
+    let own = all.and_then(|all| all.iter().find(|c| c["name"] == CONTAINER));
+    own.unwrap_or(&Value::Null)
+}
+
+/// `running`, `waiting` or `terminated` of the runner's container.
 fn container_state<'a>(pod: &'a Value, state: &str) -> &'a Value {
-    &pod["status"]["containerStatuses"][0]["state"][state]
+    &container_status(pod)["state"][state]
 }
 
 /// When an event last happened. Which field has it depends on who wrote the event.
@@ -403,6 +410,13 @@ fn line(value: &Value) -> String {
     let shown = text(value).chars().filter(|c| !is_hidden(*c));
     let shown: String = shown.collect();
     shown.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Text from the cluster that has a layout, such as output, made safe to show. Of the control
+/// characters, only tabs and line ends stay.
+pub fn printable(text: &str) -> String {
+    let may_stay = |c: &char| matches!(c, '\t' | '\n') || !(c.is_control() || is_hidden(*c));
+    text.chars().filter(may_stay).collect()
 }
 
 /// Whether a character can control a terminal, or changes how text is shown without being seen.
@@ -693,7 +707,7 @@ mod tests {
             "status": {
                 "phase": "Pending",
                 "conditions": [{"type": "PodScheduled", "status": "True", "lastTransitionTime": scheduled}],
-                "containerStatuses": [{"state": state}],
+                "containerStatuses": [{"name": CONTAINER, "state": state}],
             },
         })
     }
@@ -911,6 +925,35 @@ mod tests {
         }
         let names = "Zoë Łukasz 李小龍 محمد שרה नेहा 🙂";
         assert_eq!(line(&names.into()), names);
+    }
+
+    #[test]
+    fn printable_text_keeps_its_layout() {
+        assert_eq!(
+            printable("a\t b  c\n\u{1b}[1md\r\u{b}\u{c}\u{85}\u{202e}e"),
+            "a\t b  c\n[1mde"
+        );
+    }
+
+    #[test]
+    fn other_containers_of_the_pod_do_not_count() {
+        let other = |state: Value| json!({"name": "a-proxy", "containerID": "x", "state": state});
+        let running = json!({"running": {"startedAt": OLD}});
+        let ended = |code: i64| json!({"terminated": {"exitCode": code, "startedAt": OLD}});
+        let beside = |other: Value, mut pod: Value| {
+            if let Some(all) = pod["status"]["containerStatuses"].as_array_mut() {
+                all.insert(0, other);
+            }
+            pod
+        };
+        let waiting = pod(OLD, &json!({"waiting": {"reason": "PodInitializing"}}));
+        let p = beside(other(running.clone()), waiting);
+        assert!(!has_started(&p));
+        let p = beside(other(ended(0)), pod(OLD, &running));
+        assert!(has_started(&p));
+        assert_eq!(final_status(&p), None);
+        let p = beside(other(running), pod(OLD, &ended(3)));
+        assert_eq!(final_status(&p).unwrap().state, State::OverBudget);
     }
 
     #[test]

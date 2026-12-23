@@ -12,7 +12,7 @@ use gadk_eval_monitor::ExperimentReport;
 use gadk_platform::env::{EnvProvider, ProcessEnv};
 use gadk_prompts::DEFAULT_REFRESH_INTERVAL;
 use gadk_server::authn::{GoogleOidcConfig, google_oidc};
-use gadk_server::lifecycle::shutdown_signal;
+pub use gadk_server::lifecycle::shutdown_signal;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
