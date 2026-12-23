@@ -4,7 +4,7 @@
 
 The cluster needs Kubernetes 1.28 or later, and nothing has to be installed in it. Operators and researchers need `kubectl` 1.28 or later.
 
-The project tests these steps on a local cluster with a stand-in for Cloud Storage, not on GKE or with a real bucket. Run a small experiment with a `fake` model first.
+What is tested, on a local cluster with a stand-in for Cloud Storage: the files in `deploy/experiments` from a local copy, the role `researcher`, and the `lab` commands with `fake` models. **Not tested:** fetching those files from GitHub, access for a group, the key file, a model called with a stored key, the pull secret, the Google credentials Secret, GKE and a real bucket. So try your setup with a small experiment first, once with a `fake` model and once with a real one.
 
 ## Set up a team
 
@@ -88,7 +88,14 @@ These roles belong to the names, not to one cluster: a service account `experime
 
 For another kind of cluster, see [Without Workload Identity](#without-workload-identity).
 
-Researchers who read the reports need `roles/storage.objectViewer` on the bucket. Whoever has it can read the prompts and conversations of every experiment, because a copy of the inputs is stored there too.
+Researchers who read the reports need `roles/storage.objectViewer` on the bucket. Whoever can read the bucket can read the prompts and conversations of every experiment, because a copy of the inputs is stored there too.
+
+By default, that includes everyone with the basic role Viewer, Editor or Owner on the project, through the bucket's `legacy` roles for `projectViewer`, `projectEditor` and `projectOwner`. Roles granted on the project, or on a folder or organization above it, count too. These commands show both:
+
+```bash
+gcloud storage buckets get-iam-policy gs://team-a-evals
+gcloud projects get-ancestors-iam-policy PROJECT_ID
+```
 
 ### 5. Give the team its `cluster.yaml`
 
@@ -107,22 +114,28 @@ env: { GOOGLE_CLOUD_PROJECT: my-project }                # the project for Verte
 
 ### The image
 
-Take the image and `lab` from the same release. The cluster must be able to pull the image. If the package on ghcr.io is not public, add a pull secret, with a GitHub user `USER` and a file `token` that holds a token of that user with the scope `read:packages`:
+Take the image and `lab` from the same release. The cluster must be able to pull the image. If the package on ghcr.io is not public, add a pull secret. The token needs only the scope `read:packages`. In an editor, write a file `ghcr.json` outside the team folder, with your GitHub user and the token:
+
+```json
+{ "auths": { "ghcr.io": { "username": "USER", "password": "TOKEN" } } }
+```
 
 ```bash
-kubectl -n team-a create secret docker-registry ghcr --docker-server=ghcr.io --docker-username=USER --docker-password="$(cat token)"
+kubectl -n team-a create secret generic ghcr --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=ghcr.json
 kubectl -n team-a patch serviceaccount experiment -p '{"imagePullSecrets":[{"name":"ghcr"}]}'
 ```
 
+Then delete the file.
+
 ### Without Workload Identity
 
-On a cluster outside GKE, give the jobs the key of a Google service account that has only the roles of step 4. The file must be named `credentials.json`:
+On a cluster outside GKE, give the jobs the key of a Google service account that has only the roles of step 4. Keep the file outside the team folder. It must be named `credentials.json`:
 
 ```bash
 kubectl -n team-a create secret generic google --from-file=credentials.json
 ```
 
-Then add `google_credentials_secret: google` to `cluster.yaml`.
+Then delete the file, and add `google_credentials_secret: google` to `cluster.yaml`.
 
 Such a key works until you delete it, so replace it regularly. The configuration file that Google describes for Workload Identity Federation with other Kubernetes clusters does not work here: it needs a token file in the pod, and the job has none.
 
@@ -151,6 +164,8 @@ To browse the reports, install [gadk-console](https://github.com/sirhco/gadk-rus
 ```bash
 gadk-console --project my-project --reports gs://team-a-evals/lab
 ```
+
+Its pages for traces and logs also need `roles/cloudtrace.user` and `roles/logging.viewer` on that project, and the Cloud Trace and Cloud Logging APIs enabled there.
 
 ### What is sent
 
