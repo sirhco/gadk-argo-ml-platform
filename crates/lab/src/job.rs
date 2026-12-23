@@ -397,9 +397,30 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
-/// A message on one line.
+/// Text from the cluster, made safe to show: on one line, without hidden characters. Others can
+/// write it, so all of it that leaves this module goes through here.
 fn line(value: &Value) -> String {
-    text(value).split_whitespace().collect::<Vec<_>>().join(" ")
+    let shown = text(value).chars().filter(|c| !is_hidden(*c));
+    let shown: String = shown.collect();
+    shown.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a character can control a terminal, or changes how text is shown without being seen.
+/// White space is neither.
+fn is_hidden(c: char) -> bool {
+    let is_format = matches!(c,
+        '\u{ad}' // soft hyphen
+        | '\u{34f}' // grapheme joiner
+        | '\u{61c}' // Arabic letter mark
+        | '\u{180e}' // Mongolian vowel separator
+        | '\u{200b}'..='\u{200f}' // zero-width characters, direction marks
+        | '\u{202a}'..='\u{202e}' // embeddings and overrides
+        | '\u{2060}'..='\u{206f}' // word joiner, isolates
+        | '\u{feff}' // zero-width no-break space
+        | '\u{fff9}'..='\u{fffb}' // annotations
+        | '\u{e0000}'..='\u{e007f}' // tags
+    );
+    is_format || (c.is_control() && !c.is_whitespace())
 }
 
 /// The table of `lab jobs`, newest first. `pods` and `events` are those of the namespace.
@@ -822,6 +843,74 @@ mod tests {
             seen(&j, None, &[full(RECENT), refused(NOW)]).0,
             State::Starting
         );
+    }
+
+    /// What a cluster could send to a terminal, and what may be left of it.
+    const HOSTILE: &str =
+        "Zoë\u{1b}[2J\u{1b}]0;x\u{7}\n\u{202e}李\u{7f}\u{9b}1m\u{200b}\u{2066}\u{feff}é";
+    const HARMLESS: &str = "Zoë[2J]0;x 李1mé";
+
+    #[test]
+    fn a_status_has_no_control_characters_from_the_cluster() {
+        let j = job(&json!({}));
+        let detail = |pod: Option<&Value>, events: &[Value]| seen(&j, pod, events).1;
+        let both = format!("{HARMLESS}: {HARMLESS}");
+
+        let ended = json!({"terminated": {
+            "exitCode": 137, "reason": HOSTILE, "message": HOSTILE, "startedAt": OLD
+        }});
+        let mut lost = pod(OLD, &ended);
+        assert_eq!(detail(Some(&lost), &[]), both);
+        merge(&mut lost, &json!({"status": {"reason": HOSTILE}}));
+        assert_eq!(detail(Some(&lost), &[]), format!("{both}; {HARMLESS}"));
+        let evicted = json!({"status": {"phase": "Failed", "reason": HOSTILE, "message": HOSTILE}});
+        assert_eq!(detail(Some(&evicted), &[]), both);
+
+        let waiting = json!({"waiting": {"reason": "ErrImagePull", "message": HOSTILE}});
+        assert_eq!(
+            detail(Some(&pod(OLD, &waiting)), &[]),
+            format!("ErrImagePull: {HARMLESS}")
+        );
+        let creating = pod(OLD, &json!({"waiting": {"reason": "ContainerCreating"}}));
+        let mount = event("FailedMount", HOSTILE, OLD);
+        assert_eq!(detail(Some(&creating), &[mount]), HARMLESS);
+        let refused = event("FailedCreate", HOSTILE, OLD);
+        assert_eq!(detail(None, &[refused]), HARMLESS);
+    }
+
+    #[test]
+    fn the_table_has_no_control_characters_from_the_cluster() {
+        let annotations = json!({AGENT: HOSTILE, EXPERIMENT: HOSTILE, SUBMITTED_BY: HOSTILE});
+        let one = job(&json!({"metadata": {"name": HOSTILE, "annotations": annotations}}));
+        let mut refused = event("FailedCreate", HOSTILE, OLD);
+        merge(&mut refused, &json!({"involvedObject": {"uid": "u"}}));
+        let h = HARMLESS;
+        assert_eq!(
+            table(&[one], &[], &[refused], NOW.parse().unwrap()),
+            // As wide as what is shown.
+            format!(
+                "{:<15}  {:<15}  {:<15}  {:<15}  AGE  STATE\n\
+                 {h}  {h}  {h}  {h}  2m   cannot start: {h}",
+                "NAME", "AGENT", "EXPERIMENT", "BY"
+            )
+        );
+    }
+
+    #[test]
+    fn every_hidden_character_is_removed_and_others_stay() {
+        let hidden = ('\0'..='\u{1f}')
+            .chain('\u{7f}'..='\u{9f}')
+            .chain('\u{200b}'..='\u{200f}')
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{2060}'..='\u{206f}')
+            .chain(['\u{ad}', '\u{61c}', '\u{180e}', '\u{feff}', '\u{e0041}']);
+        for c in hidden {
+            let shown = line(&format!("a{c}b").into());
+            let want = if c.is_whitespace() { "a b" } else { "ab" };
+            assert_eq!(shown, want, "{c:?}");
+        }
+        let names = "Zoë Łukasz 李小龍 محمد שרה नेहा 🙂";
+        assert_eq!(line(&names.into()), names);
     }
 
     #[test]
