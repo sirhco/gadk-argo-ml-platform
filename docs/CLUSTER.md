@@ -4,7 +4,7 @@
 
 The cluster needs Kubernetes 1.28 or later, and nothing has to be installed in it. Operators and researchers need `kubectl` 1.28 or later.
 
-What is tested, on a local cluster with a stand-in for Cloud Storage: the files in `deploy/experiments` from a local copy, the role `researcher`, and the `lab` commands with `fake` models. **Not tested:** fetching those files from GitHub, access for a group, the key file, a model called with a stored key, the pull secret, the Google credentials Secret, GKE and a real bucket. So try your setup with a small experiment first, once with a `fake` model and once with a real one.
+What is tested, on a local cluster with a stand-in for Cloud Storage: the files in `deploy/experiments` from a local copy, the role `researcher`, the `lab` commands with `fake` models, and a job that gets a key from the Secret. **Not tested:** fetching those files from GitHub, access for a group, the key file, a real model, the effect of the network policy, the pull secret, the Google credentials Secret, GKE and a real bucket. So try your setup with a small experiment first, once with a `fake` model and once with a real one.
 
 ## Set up a team
 
@@ -114,7 +114,7 @@ env: { GOOGLE_CLOUD_PROJECT: my-project }                # the project for Verte
 
 ### The image
 
-Take the image and `lab` from the same release. The image is for `linux/amd64` only, so the cluster needs nodes of that kind. The cluster must be able to pull the image. If the package on ghcr.io is not public, add a pull secret. The token needs only the scope `read:packages`. In an editor, write a file `ghcr.json` outside the team folder, with your GitHub user and the token:
+Take the image and `lab` from the same release. The image is for `linux/amd64` only, so the cluster needs nodes of that kind. The cluster must be able to pull the image. If the package on ghcr.io is not public, add a pull secret. The token must be a personal access token (classic) with only the scope `read:packages`; ghcr.io takes no fine-grained one. In an editor, write a file `ghcr.json` outside the team folder, with your GitHub user and the token:
 
 ```json
 { "auths": { "ghcr.io": { "username": "USER", "password": "TOKEN" } } }
@@ -170,6 +170,8 @@ Its pages for traces and logs also need `roles/cloudtrace.user` and `roles/loggi
 ### What is sent
 
 `lab submit` sends the experiment and its eval set, `models.yaml`, `tools.yaml` and the OpenAPI documents it names, and **every file of the agent folder** whose path has no part that starts with `.`. A copy goes to the bucket. Keep keys out of all these files.
+
+Keep reports out of the agent folder too. Those that `lab experiment --out` stored there are sent as well, with their conversations, and they change the hash of the inputs. The default place, `.lab/reports` in the team folder, is fine.
 
 It refuses:
 

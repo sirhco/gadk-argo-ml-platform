@@ -217,7 +217,7 @@ The Job and the ConfigMap are removed 24 hours after the end; the files in the b
 | Code | Meaning |
 |---|---|
 | 1 | The files or the setup are wrong, `kubectl` or the cluster refused, the job could not be created, or `lab stop` found a job that had already ended |
-| 2 | The job was lost, could not start or was deleted before it started, or the cluster was out of reach for 5 minutes. A job that is out of reach goes on. |
+| 2 | The job was lost, could not start or was deleted before it started, the cluster was out of reach for 5 minutes, or the result is unknown and may be in the bucket. A job that is out of reach goes on. |
 | 130 | Ctrl-C ended `lab`; the job goes on, unless `lab submit` had not printed its name yet or was deleting it. `lab` says what is known. |
 
 A call of `kubectl` that has no answer after 45 seconds, for example because it waits for a login, counts as one without a connection.
