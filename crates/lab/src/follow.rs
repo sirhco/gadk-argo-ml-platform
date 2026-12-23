@@ -137,7 +137,7 @@ impl Follower<'_> {
     async fn look(&self, facts: &Facts, stop: bool) {
         let mut rx = facts.subscribe();
         let mut patience = Patience::new(self.limit);
-        while !facts.borrow().is_over() {
+        while !facts.borrow().is_settled() {
             let started = Instant::now();
             if let Err(problem) = self.look_once(facts, started, stop).await {
                 let is_new = !patience.is_failing();
@@ -147,7 +147,7 @@ impl Follower<'_> {
                     Problem::NotYet(f) => patience.failed_for_now(f),
                 }
                 .err();
-                if is_new && given_up.is_none() && !facts.borrow().is_over() {
+                if is_new && given_up.is_none() && !facts.borrow().is_settled() {
                     print_note(format_args!(
                         "job {} cannot be read, trying again: {message}",
                         self.job
@@ -155,7 +155,6 @@ impl Follower<'_> {
                 }
                 let stays = given_up.is_none();
                 facts.send_modify(|k| {
-                    k.is_certain = false;
                     k.outages += usize::from(is_new);
                     k.cannot_look = given_up;
                 });
@@ -166,21 +165,21 @@ impl Follower<'_> {
                 patience.worked();
             }
             sleep_until(started + PAUSE).await;
-            let needed = |k: &Known| !k.is_watching() || k.output != Output::Open;
+            let needed = |k: &Known| !k.is_watching() || k.output != Output::Open || k.must_ask_job;
             let _ = rx.wait_for(needed).await;
         }
     }
 
     /// With `stop`, a pod without the label counts only once the Job is known.
     async fn look_once(&self, facts: &Facts, started: Instant, stop: bool) -> Result<(), Problem> {
-        let (knew_job, knew_pod) = {
+        let (knew_job, knew_pod, must_ask_job) = {
             let known = facts.borrow();
-            (known.job.is_some(), known.pod.is_some())
+            (known.job.is_some(), known.pod.is_some(), known.must_ask_job)
         };
         let pod = self.pod().await;
         let runs = matches!(&pod, Ok(Some(pod)) if job::has_started(pod));
         // A stop needs the Job even when its pod cannot be read.
-        let job = if knew_job && (runs || pod.is_err()) {
+        let job = if knew_job && !must_ask_job && (runs || pod.is_err()) {
             None
         } else {
             Some(self.kube.json(&["get", "job", self.job]).await)
@@ -196,18 +195,19 @@ impl Follower<'_> {
         };
         // The pod says enough without its Job.
         let is_proof = matches!(&pod, Some(Some(pod)) if is_of_lab(pod));
-        let job_failed = job_failed.filter(|_| !is_proof);
+        let job_failed = job_failed.filter(|_| !is_proof || must_ask_job);
+        let pod_gone = knew_pod && matches!(pod, Some(None));
+        let must_ask_job = job_failed.is_some() && (must_ask_job || pod_gone);
         let both = [&job_failed, &pod_failed].map(|f| f.as_ref().is_some_and(Failure::is_final));
         let all_refused = both == [true, true];
         let problem = pod_failed.or(job_failed);
         let found = pod.as_ref().and_then(Option::as_ref);
-        let events = if runs {
+        let events = if runs || (job.is_none() && found.is_none()) {
             None
         } else {
             self.events(job.iter().chain(found)).await
         };
 
-        let pod_gone = knew_pod && matches!(pod, Some(None));
         facts.send_modify(|k| {
             if !knew_job && !matches!(k.delete, Delete::Sent) {
                 let of_others = job.as_ref().is_some_and(|job| !is_of_lab(job));
@@ -218,6 +218,8 @@ impl Follower<'_> {
                 k.job = Some(job);
             }
             k.events = events;
+            k.must_ask_job = must_ask_job;
+            k.is_certain = problem.is_none() && !(pod_gone || job_gone);
             if let Some(Some(pod)) = pod
                 && (!stop || is_proof || k.is_recognised())
             {
@@ -225,7 +227,6 @@ impl Follower<'_> {
             }
             if problem.is_none() {
                 k.looked_at = Some(started);
-                k.is_certain = !(pod_gone || job_gone);
                 if !job_gone {
                     k.found_job();
                 }

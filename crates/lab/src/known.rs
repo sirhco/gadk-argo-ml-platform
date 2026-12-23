@@ -73,9 +73,12 @@ pub struct Known {
     pub no_such_job: bool,
     pub pod: Option<Value>,
     pub pod_gone: bool,
+    /// The pod is gone, and the Job has not yet answered how it ended.
+    pub must_ask_job: bool,
     /// The pod may have had a later status than the last one seen, or there may have been a pod.
     pub missed: bool,
-    /// Those of the last request; `None` when it failed. They only explain a state.
+    /// Those of the last request; `None` when it failed or had nothing to ask about. They only
+    /// explain a state.
     pub events: Option<Vec<Value>>,
     /// When the last requests began that worked.
     pub looked_at: Option<Instant>,
@@ -107,6 +110,11 @@ impl Known {
         self.pod_gone || self.final_status().is_some()
     }
 
+    /// Requests have nothing more to find out.
+    pub fn is_settled(&self) -> bool {
+        self.final_status().is_some() || (self.pod_gone && !self.must_ask_job)
+    }
+
     fn status(&self) -> Status {
         let job = self.job.as_ref().unwrap_or(&Value::Null);
         let events = self.events.as_deref().unwrap_or_default();
@@ -121,6 +129,13 @@ impl Known {
             status.detail.clear();
         }
         matches!(status.state, State::Done | State::Lost).then_some(status)
+    }
+
+    /// The Job says that it ended, without a delete, and no pod is known that says more.
+    fn has_ended_by_itself(&self) -> bool {
+        (self.pod_gone || self.pod.is_none())
+            && matches!(self.delete, Delete::Unsent)
+            && self.job_status().is_some()
     }
 
     /// Takes in a pod, unless more is known already: the watch and requests overtake each other.
@@ -208,6 +223,8 @@ impl Known {
     /// A stop deletes only a Job of lab's own, and only when it is not known to have ended.
     pub fn may_delete(&self) -> bool {
         let has_ended = matches!(self.end(true), Some(End::State(_)));
+        // Before the pods were read, how it ended is not known, but that it did is.
+        let has_ended = has_ended || self.has_ended_by_itself();
         self.is_recognised() && !self.no_such_job && !has_ended
     }
 
@@ -235,10 +252,16 @@ impl Known {
             let ended = self
                 .job_status()
                 .filter(|s| by_itself || s.state == State::Done);
-            // Until the pod could be looked for, its output may still be there.
-            if ended.is_some() && (stop || self.looked_at.is_some()) {
-                return ended.map(End::State);
+            // Until the pod could be looked for, it may still be there with its exit code and its
+            // output. A stop needs neither of a Job that is done.
+            let was_looked_for = self.pod_gone || self.looked_at.is_some();
+            let is_enough = |s: &Status| was_looked_for || (stop && s.state == State::Done);
+            if let Some(status) = ended.filter(is_enough) {
+                return Some(End::State(status));
             }
+        }
+        if self.pod_gone && self.must_ask_job && self.cannot_look.is_none() {
+            return None;
         }
         if self.pod_gone || (self.job_gone && self.pod.is_none()) {
             return Some(if self.missed || self.has_started() {
@@ -247,9 +270,11 @@ impl Known {
                 End::NeverStarted
             });
         }
+        // Otherwise the pod may have come or started since.
+        let is_current = self.is_certain || matches!(self.watch, Watch::Delivering);
         let status = self.status();
         let cannot_start = status.state == State::CannotStart && !self.has_started();
-        (cannot_start && !stop).then_some(End::State(status))
+        (cannot_start && is_current && !stop).then_some(End::State(status))
     }
 
     /// Whether the command ends now, and how. Asked after every new fact.
@@ -272,6 +297,15 @@ impl Known {
                 let note = format!(
                     "no delete was sent, because it is not known whether `lab` made job {job}\n\
                      job {job} may go on; `lab stop {job}` tries again"
+                );
+                return self.cannot_look.as_ref().map(|e| Err(with_note(e, &note)));
+            }
+            // Until then, the pods may still be read.
+            (Delete::Unsent, _)
+                if stop && self.has_ended_by_itself() && self.cannot_look.is_some() =>
+            {
+                let note = format!(
+                    "no delete was sent, because job {job} has ended; `lab logs {job}` shows how"
                 );
                 return self.cannot_look.as_ref().map(|e| Err(with_note(e, &note)));
             }
@@ -330,7 +364,9 @@ impl Known {
                 format!("job {job} has ended: {status}; `lab` did not wait for all of its output")
             }
             (_, Delete::Unsent) if task.stop => format!("job {job} was not told to stop"),
-            (Some(_), _) if !task.stop => format!("job {job} or its pod was deleted"),
+            _ if !task.stop && (end.is_some() || self.pod_gone) => {
+                format!("job {job} or its pod was deleted")
+            }
             // The request may still have been on its way.
             _ if task.stop => format!(
                 "`lab jobs` shows whether job {job} is stopping; `lab logs {job}` follows it"
@@ -344,8 +380,11 @@ impl Known {
         if self.pod_gone && self.final_status().is_none() {
             return None;
         }
-        // Whether a Job without a pod has ended depends on more.
-        if self.pod.is_none() && (self.job.is_none() || self.job_status().is_some()) {
+        // Whether a Job without a pod has ended depends on more, and until the pods were read, there
+        // may be one.
+        let is_unclear =
+            self.job.is_none() || self.looked_at.is_none() || self.job_status().is_some();
+        if self.pod.is_none() && is_unclear {
             return None;
         }
         let status = self.status();
@@ -629,6 +668,103 @@ mod tests {
                 !may,
                 "{says}"
             );
+        }
+    }
+
+    #[test]
+    fn before_the_pods_were_read_only_the_job_counts() {
+        let old = "2026-01-01T00:00:00Z";
+        let unread = |condition: &str| {
+            let mut job = job(condition);
+            job["metadata"]["creationTimestamp"] = json!(old);
+            let denied =
+                json!({"reason": "FailedCreate", "message": "denied", "lastTimestamp": old});
+            Known {
+                job: Some(job),
+                events: Some(vec![denied]),
+                ..Known::default()
+            }
+        };
+        let read = |condition: &str| Known {
+            looked_at: Some(Instant::now()),
+            is_certain: true,
+            ..unread(condition)
+        };
+        for (condition, before, after, stop_before, stop_after) in [
+            ("", "-", "cannot start", "-", "-"),
+            (
+                "Failed",
+                "-",
+                "lost",
+                "-",
+                "1 job j has already ended: lost",
+            ),
+            (
+                "Complete",
+                "-",
+                "done",
+                "1 job j has already ended: done",
+                "1 job j has already ended: done",
+            ),
+        ] {
+            let k = unread(condition);
+            assert!(k.news().is_none(), "{condition}");
+            assert_eq!(decided(&k, &LOGS), before, "{condition}");
+            let says = decided(&k, &STOP);
+            assert!(says.starts_with(stop_before), "{condition}: {says}");
+            assert_eq!(k.may_delete(), condition.is_empty());
+
+            let k = read(condition);
+            assert_eq!(decided(&k, &LOGS), after, "{condition}");
+            let says = decided(&k, &STOP);
+            assert!(says.starts_with(stop_after), "{condition}: {says}");
+            assert_eq!(k.may_delete(), condition.is_empty());
+        }
+        let mut k = unread("Failed");
+        k.interrupted = true;
+        assert_eq!(decided(&k, &STOP), "130 job j was not told to stop");
+        // The Job has failed, but its pod still runs.
+        let mut k = read("Failed");
+        k.found(running());
+        assert!(k.may_delete());
+    }
+
+    #[test]
+    fn a_pod_that_cannot_start_is_known_from_a_request_or_the_watch() {
+        let stuck = pod(&json!({"waiting": {"reason": "ErrImagePull", "message": "m"}}));
+        let mut k = seen(Some(stuck));
+        k.is_certain = false;
+        assert_eq!(decided(&k, &LOGS), "cannot start");
+        // It may have started since.
+        k.close_watch(Watch::Closed);
+        assert_eq!(decided(&k, &LOGS), "-");
+        k.is_certain = true;
+        assert_eq!(decided(&k, &LOGS), "cannot start");
+    }
+
+    #[test]
+    fn a_result_is_unknown_only_once_the_job_was_asked() {
+        for last in [running(), waiting()] {
+            for task in [LOGS, STOP] {
+                let mut k = printed(seen(Some(last.clone())));
+                if task.stop {
+                    k = sent(k);
+                }
+                k.must_ask_job = true;
+                k.lose_pod();
+                assert!(!k.is_settled());
+                assert_eq!(decided(&k, &task), "-");
+                let mut given_up = k;
+                given_up.cannot_look = Some(refused());
+                assert_eq!(decided(&given_up, &task), "unknown");
+                let mut answered = given_up;
+                answered.cannot_look = None;
+                answered.must_ask_job = false;
+                assert!(answered.is_settled());
+                assert_eq!(decided(&answered, &task), "unknown");
+                answered.job = Some(job("Complete"));
+                assert_eq!(decided(&answered, &task), "done");
+            }
         }
     }
 

@@ -1208,3 +1208,168 @@ fn output_that_still_comes_after_the_end_is_not_given_up() {
     );
     assert!(!r.err.contains("incomplete"), "{}", r.err);
 }
+
+/// Fails only the first request for the pods.
+const FIRST_FAILS: &str = r#"[ "$(count pods)" != 1 ] || offline"#;
+
+/// The Job could not make a pod long ago.
+fn refused_pod(message: &str) -> Value {
+    json!({"reason": "FailedCreate", "message": message, "lastTimestamp": LONG_AGO})
+}
+
+fn states(r: &Ran) -> Vec<&str> {
+    r.err.lines().filter(|l| l.starts_with("state")).collect()
+}
+
+#[test]
+fn a_job_can_start_until_its_pods_were_read() {
+    let denied = refused_pod("admission webhook denied");
+    let own = format!(
+        r#"case " $* " in *" logs "*) cp ended pod ;; esac
+{}"#,
+        reads("", FIRST_FAILS)
+    );
+    let c = Cluster::new(&own);
+    c.write("job", job()).write("events", &denied);
+    c.write("pod", running()).write("ended", ended(3, "Error"));
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(3), "{}", r.err);
+    assert!(!r.err.contains("cannot start"), "{}", r.err);
+
+    let c = Cluster::new(&reads("", REFUSE));
+    c.write("job", job()).write("events", &denied);
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains("is forbidden"), "{}", r.err);
+    assert_eq!(states(&r), [""; 0], "{}", r.err);
+
+    // Without a pod, it is true once they were read.
+    for pods in ["", FIRST_FAILS] {
+        let c = Cluster::new(&reads("", pods));
+        c.write("job", job()).write("events", &denied);
+        let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+        assert_eq!(r.code, Some(2), "{}", r.err);
+        assert_eq!(
+            states(&r),
+            ["state: cannot start: admission webhook denied"],
+            "{}",
+            r.err
+        );
+    }
+}
+
+#[test]
+fn no_state_is_shown_before_the_pods_were_read() {
+    let c = Cluster::new(&format!(
+        r#"case " $* " in *" logs "*) cp ended pod ;; esac
+{}"#,
+        reads("", FIRST_FAILS)
+    ));
+    c.write("job", job())
+        .write("pod", running())
+        .write("ended", ended(3, "Error"));
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!(
+        states(&r),
+        ["state: running", "state: over budget"],
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn a_failed_request_does_not_change_the_state() {
+    // The second look fails, and the third finds the end.
+    let third = r#"case "$(count pods)" in 1) ;; 2) offline ;; *) cp ended pod ;; esac"#;
+    let c = Cluster::new(&reads("", third));
+    c.write("job", job())
+        .write("events", refused_pod("exceeded quota: q"))
+        .write("ended", ended(0, "Completed"));
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!(
+        states(&r),
+        ["state: waiting for room", "state: done"],
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn a_stop_says_how_a_job_ended_only_once_its_pods_were_read() {
+    let stop = |pods: &str, pod: Option<Value>| {
+        let c = Cluster::new(&reads("", pods));
+        c.write("job", job_with("Failed"));
+        if let Some(pod) = pod {
+            c.write("pod", pod);
+        }
+        let r = c.run(&["stop", "j", "--give-up-after", "3"]);
+        assert_eq!(c.calls("delete"), 0, "{}", r.err);
+        r
+    };
+    let r = stop(FIRST_FAILS, Some(ended(3, "Error")));
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains("already ended: over budget"), "{}", r.err);
+    let r = stop(FIRST_FAILS, None);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains("already ended: lost"), "{}", r.err);
+
+    for (pods, code) in [(REFUSE, 1), ("offline", 2)] {
+        let r = stop(pods, Some(ended(3, "Error")));
+        assert_eq!(r.code, Some(code), "{}", r.err);
+        assert!(!r.err.contains("lost"), "{}", r.err);
+        assert!(
+            r.err
+                .contains("no delete was sent, because job j has ended"),
+            "{}",
+            r.err
+        );
+    }
+}
+
+/// The pod goes with its watch. `later` answers for the Job from then on.
+fn without_its_pod(later: &str, pods: &str) -> Cluster {
+    let c = Cluster::new(&format!(
+        r#"case " $* " in
+  *" --watch "*) event ADDED pod; rm pod; exit ;;
+  *" logs "*) missing pod ;;
+esac
+{}"#,
+        reads(&format!("[ -f pod ] || {{ {later}; }}"), pods)
+    ));
+    c.write("job", job())
+        .write("pod", of_lab(running()))
+        .write("complete", job_with("Complete"));
+    c
+}
+
+#[test]
+fn a_job_without_its_pod_is_asked_again_for_its_result() {
+    let once = r#"[ "$(count gone)" != 1 ] || offline; cat complete; exit"#;
+    let c = without_its_pod(once, "");
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(!r.err.contains("unknown"), "{}", r.err);
+
+    // Not without end, also when another pod comes.
+    let another = r#"[ ! -f count-gone ] || cp another pod"#;
+    for (later, pods) in [
+        ("count gone >&2; offline", ""),
+        ("count gone >&2; offline", another),
+        (REFUSE, ""),
+    ] {
+        let c = without_its_pod(later, pods);
+        c.write("another", of_lab(running()));
+        let r = c.run(&["logs", "j", "--give-up-after", "3"]);
+        assert_eq!(r.code, Some(2), "{}", r.err);
+        assert!(r.err.contains("result is unknown"), "{}", r.err);
+        assert!(!r.err.contains("goes on"), "{}", r.err);
+    }
+}
+
+#[test]
+fn ctrl_c_while_a_job_without_its_pod_is_asked_again() {
+    let c = without_its_pod(r#"[ "$(count gone)" = 1 ] || touch here; offline"#, "");
+    let r = interrupted(&c, &["logs", "j"], "here");
+    assert_eq!(r.code, Some(130), "{}", r.err);
+    assert!(r.err.contains("job j or its pod was deleted"), "{}", r.err);
+}
