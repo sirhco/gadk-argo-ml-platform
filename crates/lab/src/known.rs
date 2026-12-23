@@ -191,19 +191,24 @@ impl Known {
             }
     }
 
-    /// Whether a stop has nothing to wait for before its delete.
-    pub fn is_ready_for_delete(&self) -> bool {
-        let without_watch = self.looked_at.is_some() && matches!(self.watch, Watch::GivenUp(..));
-        self.sees_all()
-            || without_watch
-            || self.cannot_look.is_some()
-            || self.no_such_job
-            || self.is_over()
+    /// The Job is one of lab's own. The label on its pod is enough while the Job cannot be read.
+    pub fn is_recognised(&self) -> bool {
+        match &self.job {
+            Some(job) => is_of_lab(job),
+            None => self.pod.as_ref().is_some_and(is_of_lab),
+        }
     }
 
-    /// A stop deletes the Job unless this is so.
-    pub fn needs_no_delete(&self) -> bool {
-        self.no_such_job || matches!(self.end(true), Some(End::State(_)))
+    /// Whether a stop that may delete the Job has nothing to wait for.
+    pub fn is_ready_for_delete(&self) -> bool {
+        let without_watch = self.looked_at.is_some() && matches!(self.watch, Watch::GivenUp(..));
+        self.sees_all() || without_watch || self.cannot_look.is_some() || self.is_over()
+    }
+
+    /// A stop deletes only a Job of lab's own, and only when it is not known to have ended.
+    pub fn may_delete(&self) -> bool {
+        let has_ended = matches!(self.end(true), Some(End::State(_)));
+        self.is_recognised() && !self.no_such_job && !has_ended
     }
 
     /// Whether to read the output. A stop reads it after the delete.
@@ -263,6 +268,13 @@ impl Known {
                     "job {job} has already ended: {status}"
                 ))));
             }
+            (Delete::Unsent, _) if stop && !self.is_recognised() && self.cannot_look.is_some() => {
+                let note = format!(
+                    "no delete was sent, because it is not known whether `lab` made job {job}\n\
+                     job {job} may go on; `lab stop {job}` tries again"
+                );
+                return self.cannot_look.as_ref().map(|e| Err(with_note(e, &note)));
+            }
             (Delete::Failed(..), Some(End::State(_))) | (Delete::Sent, _) => true,
             (Delete::Failed(e, note), _) => return Some(Err(with_note(e, note))),
             (Delete::Unsent | Delete::Sending, _) => !stop,
@@ -297,7 +309,7 @@ impl Known {
 
     /// What is true of a Job whose end is not known.
     fn going_on(&self, job: &str) -> String {
-        let how = if self.job.is_none() {
+        let how = if self.job.is_none() && self.pod.is_none() {
             format!("`lab` did not stop job {job}, and whether it goes on is not known")
         } else if self.pod.is_none() && self.job_status().is_some() {
             format!("job {job} has ended")
@@ -348,6 +360,11 @@ impl Known {
     }
 }
 
+/// Whether `lab` made this Job, or the Job of this pod.
+pub fn is_of_lab(object: &Value) -> bool {
+    object["metadata"]["labels"][job::MANAGED_BY] == "lab"
+}
+
 /// The same error with another line.
 fn with_note(e: &Error, note: &str) -> Error {
     let message = format!("{e}\n{note}");
@@ -372,7 +389,10 @@ mod tests {
     const STOP: Task<'_> = Task { stop: true, ..LOGS };
 
     fn job(condition: &str) -> Value {
-        json!({"status": {"conditions": [{"type": condition, "status": "True"}]}})
+        json!({
+            "metadata": {"labels": {"app.kubernetes.io/managed-by": "lab"}},
+            "status": {"conditions": [{"type": condition, "status": "True"}]},
+        })
     }
 
     fn pod(state: &Value) -> Value {
@@ -399,7 +419,7 @@ mod tests {
     /// A Job, and its pod if there is one, that a request and an open watch have shown.
     fn seen(pod: Option<Value>) -> Known {
         let mut k = Known {
-            job: Some(json!({})),
+            job: Some(job("")),
             looked_at: Some(Instant::now()),
             is_certain: true,
             events: Some(Vec::new()),
@@ -539,7 +559,7 @@ mod tests {
         let mut finished = seen(None);
         finished.job = Some(job("Complete"));
         for k in [seen(Some(ended(0))), finished] {
-            assert!(k.needs_no_delete());
+            assert!(!k.may_delete());
             assert_eq!(
                 decided(&k, &STOP).get(..27),
                 Some("1 job j has already ended: ")
@@ -550,31 +570,66 @@ mod tests {
             job: Some(job("Failed")),
             ..Known::default()
         };
-        assert!(finished.needs_no_delete());
+        assert!(!finished.may_delete());
         assert_eq!(decided(&finished, &LOGS), "-");
 
         let none = Known {
             no_such_job: true,
             ..Known::default()
         };
-        assert!(none.needs_no_delete());
+        assert!(!none.may_delete());
         assert!(decided(&none, &STOP).starts_with("1 no job \"j\" in namespace n"));
 
-        let mut unseen = Known::default();
-        assert!(!unseen.needs_no_delete() && !unseen.is_ready_for_delete());
-        unseen.cannot_look = Some(refused());
+        let mut unread = Known {
+            job: Some(job("")),
+            ..Known::default()
+        };
+        assert!(unread.may_delete() && !unread.is_ready_for_delete());
+        unread.cannot_look = Some(refused());
         let mut unwatched = seen(Some(running()));
         unwatched.watch = Watch::GivenUp(refused(), Instant::now());
         let mut gone = seen(Some(waiting()));
         gone.lose_pod();
-        for k in [unseen, unwatched, gone, seen(None), seen(Some(running()))] {
-            assert!(!k.needs_no_delete() && k.is_ready_for_delete(), "{k:?}");
+        for k in [unread, unwatched, gone, seen(None), seen(Some(running()))] {
+            assert!(k.may_delete() && k.is_ready_for_delete(), "{k:?}");
             // It is on its way, whatever else is known.
             assert_eq!(decided(&k, &STOP), "-");
         }
         let mut silent = seen(None);
         silent.found(running());
         assert!(!silent.is_ready_for_delete());
+    }
+
+    #[test]
+    fn a_stop_deletes_only_what_it_recognises() {
+        let labelled = || {
+            let mut pod = running();
+            pod["metadata"] = job("")["metadata"].take();
+            pod
+        };
+        for (job, pod, may) in [
+            (Some(job("")), None, true),
+            (Some(job("")), Some(running()), true),
+            (None, Some(labelled()), true),
+            (Some(json!({})), Some(labelled()), false),
+            (None, Some(running()), false),
+            (None, None, false),
+        ] {
+            let mut k = Known {
+                job,
+                pod,
+                ..Known::default()
+            };
+            assert_eq!(k.may_delete(), may, "{k:?}");
+            assert_eq!(decided(&k, &STOP), "-");
+            k.cannot_look = Some(refused());
+            let says = decided(&k, &STOP);
+            assert_eq!(
+                says.starts_with("1 refused\nno delete was sent"),
+                !may,
+                "{says}"
+            );
+        }
     }
 
     #[test]

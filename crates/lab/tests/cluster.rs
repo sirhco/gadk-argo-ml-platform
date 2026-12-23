@@ -991,37 +991,132 @@ esac"#
     }
 }
 
-#[test]
-fn a_job_is_stopped_when_nothing_can_be_read() {
-    let c = Cluster::new(r#"case " $* " in *" get "*) offline ;; esac"#);
-    let r = c.run(&["stop", "j", "--give-up-after", "3"]);
-    assert_eq!(
-        (r.code, c.calls("delete job j ")),
-        (Some(2), 1),
-        "{}",
-        r.err
-    );
-    assert!(r.err.contains("job j was told to stop"), "{}", r.err);
+/// Shell code for the reads of the Job and of its pods, without the watch.
+fn reads(job: &str, pods: &str) -> String {
+    format!(
+        r#"case " $* " in *" --watch "*) ;; *" get job "*) {job} ;; *" get pods "*) {pods} ;; esac"#
+    )
+}
 
-    let c =
-        Cluster::new(r#"case " $* " in *" get "*) offline ;; *" delete job "*) missing j ;; esac"#);
-    let r = c.run(&["stop", "j", "--give-up-after", "3"]);
-    assert_eq!(r.code, Some(1), "{}", r.err);
-    assert!(
-        r.err.contains("no job \"j\"") && !r.err.contains("told to stop"),
-        "{}",
-        r.err
-    );
+const REFUSE: &str =
+    r#"echo "Error from server (Forbidden): $3 $4 $5 $6 is forbidden" >&2; exit 1"#;
+
+fn of_lab(mut pod: Value) -> Value {
+    pod["metadata"]["labels"]["app.kubernetes.io/managed-by"] = json!("lab");
+    pod
+}
+
+/// What a stop must say that did not find out whose the job is.
+fn was_not_stopped(c: &Cluster, r: &Ran, code: i32) {
+    assert_eq!((r.code, c.calls("delete")), (Some(code), 0), "{}", r.err);
+    for text in [
+        "no delete was sent",
+        "job j may go on",
+        "`lab stop j` tries again",
+    ] {
+        assert!(r.err.contains(text), "{text}: {}", r.err);
+    }
+    assert!(!r.err.contains("was told to stop"), "{}", r.err);
 }
 
 #[test]
-fn a_job_that_was_stopped_unseen_may_have_run() {
-    let c = Cluster::new(
-        r#"case " $* " in *" get "*) [ -f deleted ] || offline ;; *" delete job "*) touch deleted ;; esac"#,
-    );
+fn a_job_of_others_is_never_deleted() {
+    // The label on its pod is no proof once the Job is read.
+    let mut other = job();
+    other["metadata"]["labels"] = json!({"app.kubernetes.io/managed-by": "Helm"});
+    // When it cannot be read at first, the limit passes before it can.
+    let late = r#"[ "$(count first)" != 1 ] || offline"#;
+    for (first, pod, limit) in [
+        ("", running(), "4"),
+        ("", of_lab(running()), "4"),
+        (late, running(), "1"),
+    ] {
+        let c = Cluster::new(&reads(first, ""));
+        c.write("job", &other).write("pod", pod);
+        let r = c.run(&["stop", "j", "--give-up-after", limit]);
+        assert_eq!((r.code, c.calls("delete")), (Some(1), 0), "{}", r.err);
+        assert!(r.err.contains("no job \"j\""), "{}", r.err);
+    }
+}
+
+#[test]
+fn a_delete_is_not_repeated_for_a_job_of_others() {
+    // The Job is read only after the first delete has failed.
+    let own = reads("[ -f tried ] || offline", "");
+    let c = Cluster::new(&format!(
+        r#"case " $* " in *" delete job "*) touch tried; offline ;; esac
+{own}"#
+    ));
+    c.write("job", json!({"metadata": {"name": "j", "uid": "uid-1"}}))
+        .write("pod", of_lab(running()));
+    let r = c.run(&["stop", "j", "--give-up-after", "8"]);
+    assert_eq!((r.code, c.calls("delete")), (Some(1), 1), "{}", r.err);
+    assert!(r.err.contains("no job \"j\""), "{}", r.err);
+}
+
+#[test]
+fn the_label_of_the_pod_is_enough_for_a_stop() {
+    for fails in ["offline", REFUSE] {
+        let own = format!(
+            r#"case " $* " in *" delete job "*) cp ended pod ;; esac
+{}"#,
+            reads(fails, "")
+        );
+        let c = Cluster::new(&own);
+        c.write("pod", of_lab(running()))
+            .write("ended", of_lab(ended(4, "Error")));
+        let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+        assert_eq!((r.code, c.calls("delete")), (Some(4), 1), "{}", r.err);
+
+        // Without the label, nobody knows whose it is.
+        let c = Cluster::new(&own);
+        c.write("pod", running());
+        let r = c.run(&["stop", "j", "--give-up-after", "3"]);
+        was_not_stopped(&c, &r, 2);
+    }
+}
+
+#[test]
+fn a_job_that_nobody_can_read_is_not_deleted() {
+    // One refusal is not the end while the other request can still work.
+    for (job, pods) in [
+        ("offline", "offline"),
+        (REFUSE, "offline"),
+        ("offline", REFUSE),
+        (REFUSE, ""),
+    ] {
+        let c = Cluster::new(&reads(job, pods));
+        let r = c.run(&["stop", "j", "--give-up-after", "3"]);
+        was_not_stopped(&c, &r, 2);
+        assert!(
+            r.err.contains("job j cannot be read, trying again"),
+            "{}",
+            r.err
+        );
+        assert!(c.calls("get job") > 1, "{}", c.read("calls"));
+    }
+    let c = Cluster::new(&reads(REFUSE, REFUSE));
     let r = c.run(&["stop", "j", "--give-up-after", "3"]);
-    assert_eq!((r.code, c.calls("delete")), (Some(2), 1), "{}", r.err);
-    assert!(r.err.contains("result is unknown"), "{}", r.err);
+    was_not_stopped(&c, &r, 1);
+    assert!(r.err.contains("is forbidden"), "{}", r.err);
+    assert_eq!(c.calls("get job"), 1);
+}
+
+#[test]
+fn a_job_that_is_read_late_is_stopped() {
+    let c = Cluster::new(&format!(
+        r#"case " $* " in *" delete job "*) cp ended pod ;; esac
+{}"#,
+        reads(
+            r#"[ "$(count job)" -gt 2 ] || offline"#,
+            r#"[ "$(count pods)" -gt 2 ] || offline"#
+        )
+    ));
+    c.write("job", job())
+        .write("pod", running())
+        .write("ended", ended(4, "Error"));
+    let r = c.run(&["stop", "j", "--give-up-after", "6"]);
+    assert_eq!((r.code, c.calls("delete")), (Some(4), 1), "{}", r.err);
 }
 
 #[test]

@@ -306,10 +306,16 @@ impl Patience {
 
     /// An error when trying again cannot help, or has not for too long.
     pub fn failed(&mut self, f: Failure) -> Result<(), Error> {
-        let since = *self.failing_since.get_or_insert_with(Instant::now);
         if f.is_final() {
+            self.failing_since.get_or_insert_with(Instant::now);
             return Err(f.into());
         }
+        self.failed_for_now(f)
+    }
+
+    /// The same for a failure that is not the end, even when that call was refused.
+    pub fn failed_for_now(&mut self, f: Failure) -> Result<(), Error> {
+        let since = *self.failing_since.get_or_insert_with(Instant::now);
         if since.elapsed() < self.limit {
             return Ok(());
         }

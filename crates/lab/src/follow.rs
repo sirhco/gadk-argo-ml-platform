@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use crate::job::{self, State};
-use crate::known::{Delete, Known, Output, Task, Watch};
+use crate::known::{Delete, Known, Output, Task, Watch, is_of_lab};
 use crate::kubectl::{Failure, Kubectl, Patience};
 
 pub use crate::known::End;
@@ -63,7 +63,7 @@ impl Follower<'_> {
             };
             tokio::join!(
                 interrupted,
-                self.look(&facts),
+                self.look(&facts, stop),
                 self.watch(&facts, stop),
                 delete,
                 self.read(&facts, stop),
@@ -134,15 +134,19 @@ impl Follower<'_> {
 
     /// Asks for the pod, and for the Job and the events of both until the container runs. While the
     /// watch and the output are both open, they say enough.
-    async fn look(&self, facts: &Facts) {
+    async fn look(&self, facts: &Facts, stop: bool) {
         let mut rx = facts.subscribe();
         let mut patience = Patience::new(self.limit);
         while !facts.borrow().is_over() {
             let started = Instant::now();
-            if let Err(f) = self.look_once(facts, started).await {
-                let message = f.message.clone();
+            if let Err(problem) = self.look_once(facts, started, stop).await {
                 let is_new = !patience.is_failing();
-                let given_up = patience.failed(f).err();
+                let message = problem.failure().message.clone();
+                let given_up = match problem {
+                    Problem::Failed(f) => patience.failed(f),
+                    Problem::NotYet(f) => patience.failed_for_now(f),
+                }
+                .err();
                 if is_new && given_up.is_none() && !facts.borrow().is_over() {
                     print_note(format_args!(
                         "job {} cannot be read, trying again: {message}",
@@ -167,7 +171,8 @@ impl Follower<'_> {
         }
     }
 
-    async fn look_once(&self, facts: &Facts, started: Instant) -> Result<(), Failure> {
+    /// With `stop`, a pod without the label counts only once the Job is known.
+    async fn look_once(&self, facts: &Facts, started: Instant, stop: bool) -> Result<(), Problem> {
         let (knew_job, knew_pod) = {
             let known = facts.borrow();
             (known.job.is_some(), known.pod.is_some())
@@ -181,21 +186,20 @@ impl Follower<'_> {
             Some(self.kube.json(&["get", "job", self.job]).await)
         };
         let job_gone = matches!(&job, Some(Err(f)) if f.is_not_found());
-        let mut problem = None;
-        let job = match job {
-            Some(Err(f)) if !job_gone => {
-                problem = Some(f);
-                None
-            }
-            job => job.and_then(Result::ok),
+        let (job, job_failed) = match job {
+            Some(Err(f)) if !job_gone => (None, Some(f)),
+            job => (job.and_then(Result::ok), None),
         };
-        let pod = match pod {
-            Ok(pod) => Some(pod),
-            Err(f) => {
-                problem = Some(f);
-                None
-            }
+        let (pod, pod_failed) = match pod {
+            Ok(pod) => (Some(pod), None),
+            Err(f) => (None, Some(f)),
         };
+        // The pod says enough without its Job.
+        let is_proof = matches!(&pod, Some(Some(pod)) if is_of_lab(pod));
+        let job_failed = job_failed.filter(|_| !is_proof);
+        let both = [&job_failed, &pod_failed].map(|f| f.as_ref().is_some_and(Failure::is_final));
+        let all_refused = both == [true, true];
+        let problem = pod_failed.or(job_failed);
         let found = pod.as_ref().and_then(Option::as_ref);
         let events = if runs {
             None
@@ -205,15 +209,18 @@ impl Follower<'_> {
 
         let pod_gone = knew_pod && matches!(pod, Some(None));
         facts.send_modify(|k| {
-            // After a delete, a Job that was never read has been there.
-            if !knew_job && matches!(k.delete, Delete::Unsent) {
-                k.no_such_job = job_gone || job.as_ref().is_some_and(|job| !is_of_lab(job));
+            if !knew_job && !matches!(k.delete, Delete::Sent) {
+                let of_others = job.as_ref().is_some_and(|job| !is_of_lab(job));
+                // Later, a Job that is gone has been there.
+                k.no_such_job = of_others || (job_gone && !k.is_recognised());
             }
             if let Some(job) = job {
                 k.job = Some(job);
             }
             k.events = events;
-            if let Some(Some(pod)) = pod {
+            if let Some(Some(pod)) = pod
+                && (!stop || is_proof || k.is_recognised())
+            {
                 k.found(pod);
             }
             if problem.is_none() {
@@ -238,7 +245,13 @@ impl Follower<'_> {
                 }
             });
         }
-        problem.map_or(Ok(()), Err)
+        match problem {
+            None => Ok(()),
+            Some(f) if stop && !all_refused && !facts.borrow().is_recognised() => {
+                Err(Problem::NotYet(f))
+            }
+            Some(f) => Err(Problem::Failed(f)),
+        }
     }
 
     async fn pod(&self) -> Result<Option<Value>, Failure> {
@@ -338,20 +351,19 @@ impl Follower<'_> {
         events.end().await
     }
 
-    /// Deletes the Job as soon as no status can be missed, or after a short wait, unless it is known
-    /// to have ended or not to exist.
+    /// Deletes the Job once it is recognised as one of lab's own, unless it is known to have ended.
+    /// Waits for a watch, but not long.
     async fn delete(&self, facts: &Facts) {
-        let by = Instant::now() + self.limit.min(WATCH_OPENS);
         let mut rx = facts.subscribe();
+        let _ = rx.wait_for(Known::may_delete).await;
+        let by = Instant::now() + self.limit.min(WATCH_OPENS);
         let _ = timeout_at(by, rx.wait_for(Known::is_ready_for_delete)).await;
         // It may have ended since the last request, and the watch can be late.
-        if !facts.borrow().needs_no_delete()
-            && let Ok(Ok(Some(pod))) = timeout_at(by, self.pod()).await
-        {
+        if let Ok(Ok(Some(pod))) = timeout_at(by, self.pod()).await {
             facts.send_modify(|k| k.found(pod));
         }
         let goes_on = facts.send_if_modified(|k| {
-            let goes_on = !k.needs_no_delete();
+            let goes_on = k.may_delete();
             if goes_on {
                 k.delete = Delete::Sending;
                 k.missed |= !k.sees_all();
@@ -379,7 +391,6 @@ impl Follower<'_> {
             // After a broken connection, nobody knows whether an earlier one arrived.
             let is_first = !patience.is_failing();
             if f.is_not_found() {
-                facts.send_modify(|k| k.no_such_job = is_first && k.job.is_none());
                 return Delete::Sent;
             }
             let note = if f.is_final() && is_first {
@@ -397,6 +408,10 @@ impl Follower<'_> {
                 ));
             }
             sleep(PAUSE).await;
+            // Its pod had the label, but the Job, read since, does not.
+            if !facts.borrow().is_recognised() {
+                return Delete::Unsent;
+            }
             // It may have been this delete that ended it.
             if matches!(facts.borrow().end(true), Some(End::State(_))) {
                 return Delete::Sent;
@@ -542,17 +557,26 @@ impl Follower<'_> {
     }
 }
 
+/// Why a look at the Job and its pod failed.
+enum Problem {
+    Failed(Failure),
+    /// Only one of them was refused, and a stop can still recognise the Job by the other.
+    NotYet(Failure),
+}
+
+impl Problem {
+    fn failure(&self) -> &Failure {
+        let (Self::Failed(f) | Self::NotYet(f)) = self;
+        f
+    }
+}
+
 /// How one reading of the output ended.
 enum Reading {
     Ended,
     /// The run is over, and nothing more came.
     Silent,
     Failed(Failure),
-}
-
-/// Whether `lab` made this Job.
-fn is_of_lab(job: &Value) -> bool {
-    job["metadata"]["labels"][job::MANAGED_BY] == "lab"
 }
 
 /// Prints lines with timestamps once each, however often they are read.
