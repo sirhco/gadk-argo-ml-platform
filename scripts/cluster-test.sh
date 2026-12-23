@@ -105,13 +105,16 @@ docker network connect kind "$name-registry"
 docker exec "$name-control-plane" sh -c "mkdir -p /etc/containerd/certs.d/registry.test:5000 &&
   printf '[host.\"http://%s:5000\"]\n' '$name-registry' >/etc/containerd/certs.d/registry.test:5000/hosts.toml"
 
+# In the Secret of each team. No output and nothing in the bucket may have it.
+key="key-$RANDOM$RANDOM$RANDOM"
+
 # 2. What the guide tells the operator to do, for two teams, each through an overlay.
 for team in team-a team-b; do
   mkdir -p "$work/overlays/$team"
   cp -R deploy/experiments "$work/overlays/base-$team"
   printf 'namespace: %s\nresources: [../base-%s]\n' "$team" "$team" >"$work/overlays/$team/kustomization.yaml"
   "${admin[@]}" apply -k "$work/overlays/$team" >/dev/null
-  "${admin[@]}" --namespace "$team" create secret generic experiment-keys --from-literal=UNUSED_KEY=unused >/dev/null
+  "${admin[@]}" --namespace "$team" create secret generic experiment-keys --from-literal=STORED_KEY="$key" >/dev/null
   "${admin[@]}" --namespace "$team" create rolebinding researchers --role=researcher \
     --serviceaccount=default:ada-lovelace >/dev/null
 done
@@ -180,6 +183,12 @@ EOF
     base_url: http://127.0.0.1:9/v1
     api_key_env: MISSING_KEY
     price: { input: 1, output: 1 }
+  has-key:
+    provider: openai
+    model: m
+    base_url: http://127.0.0.1:9/v1
+    api_key_env: STORED_KEY
+    price: { input: 1, output: 1 }
 EOF
   local experiments="$dir/agents/support-bot/experiments"
   sed 's/^max_cost_usd: 1$/max_cost_usd: 0.0000001/' "$experiments/offline.yaml" >"$experiments/budget.yaml"
@@ -191,6 +200,7 @@ judge: slow
 variants: [{ name: a, model: slow }, { name: b, model: slow }]
 EOF
   sed 's/model: slow }\]/model: needs-key }]/; s/^runs: 20$/runs: 1/' "$experiments/slow.yaml" >"$experiments/no-key.yaml"
+  sed 's/model: slow }/model: has-key }/g; s/^runs: 20$/runs: 1/' "$experiments/slow.yaml" >"$experiments/key.yaml"
 }
 team_folder team-a
 team_folder team-b
@@ -296,6 +306,13 @@ stops_when_told() {
   object "$(objects "team-a/$text/runs/slow-" | head -n 1)" | jq -e '.interrupted == true' >/dev/null ||
     fail "the report of a stopped job is not marked"
 }
+uses_a_stored_key() {
+  # The runner starts no model without its key, so that the calls failed shows that it had one.
+  expect 2 stored-key team-a submit support-bot key
+  contains stored-key.out "every run failed"
+  contains stored-key.out "report: gs://evals/team-a/experiments/key-"
+  if grep -qF "cannot start" "$work/stored-key.err"; then fail "a job with a stored key cannot start"; fi
+}
 cannot_start() { # <name> <folder> <experiment> <cause>
   expect 0 "$1-detached" "$2" submit support-bot "$3" --detach
   local job logs
@@ -355,6 +372,7 @@ permissions() {
 start follows_to_the_end
 start stops_at_its_budget
 start stops_when_told
+start uses_a_stored_key
 start cannot_start key team-a no-key MISSING_KEY
 start cannot_start image no-image offline missing
 start waits_for_room
@@ -363,7 +381,7 @@ start permissions
 join "${pids[@]}"
 started=
 
-# 5. Who ran it is nowhere in the bucket.
+# 5. Who ran it is nowhere in the bucket, and the key is nowhere at all.
 mkdir "$work/bucket"
 objects "" >"$work/bucket/names"
 [ -s "$work/bucket/names" ] || fail "the bucket is empty"
@@ -371,4 +389,5 @@ while read -r path; do
   object "$path" >"$work/bucket/${path//\//_}" </dev/null
 done <"$work/bucket/names"
 if grep -rl ada-lovelace "$work/bucket" >&2; then fail "these files name the user"; fi
+if grep -rlF -- "$key" "$work/bucket" "$work"/*.out "$work"/*.err >&2; then fail "these files have the key"; fi
 echo "cluster test: ok"
