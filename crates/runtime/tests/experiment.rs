@@ -11,7 +11,7 @@ use common::{TeamDir, main_model};
 use gadk_eval_monitor::ReportStore;
 use runtime::Error;
 use runtime::agent::{AgentBundle, LoadOptions, Team};
-use runtime::experiment::{ExperimentPlan, Outcome};
+use runtime::experiment::{ExperimentPlan, Outcome, RunOptions};
 use runtime::tools::EndpointKind;
 use tokio_util::sync::CancellationToken;
 
@@ -856,7 +856,8 @@ async fn nothing_starts_after_an_interruption() {
         let out = t.dir.path().join("out");
         let stop = CancellationToken::new();
         stop.cancel();
-        let done = plan.run_until(&team, &out, &stop, Duration::ZERO);
+        let options = RunOptions::default();
+        let done = plan.run_until(&team, &out, &stop, &options);
         let o = done.await.unwrap();
         assert!(o.record.interrupted);
         assert_eq!(calls(&team, "main"), 0);
@@ -886,8 +887,11 @@ async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
         }
         stop.cancel();
     };
-    let grace = Duration::from_millis(100);
-    let run = plan.run_until(&team, &out, &stop, grace);
+    let options = RunOptions {
+        grace: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let run = plan.run_until(&team, &out, &stop, &options);
     let done = async { tokio::join!(run, busy).0 };
     let o = tokio::time::timeout(Duration::from_secs(30), done)
         .await

@@ -99,6 +99,22 @@ pub struct Outcome {
     pub warnings: Vec<String>,
 }
 
+/// The state of the checkout the files came from; `None` where Git cannot say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitState {
+    pub commit: Option<String>,
+    /// Whether there were uncommitted changes.
+    pub dirty: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// How long runs in progress may go on after `stop`.
+    pub grace: Duration,
+    /// Default: what Git says about the agent folder.
+    pub git: Option<GitState>,
+}
+
 impl ExperimentPlan {
     /// Loads and checks the experiment at `path`, contacting nothing.
     pub async fn load(agent_dir: &Path, team: &Team, path: &Path) -> Result<Self, Error> {
@@ -233,18 +249,20 @@ impl ExperimentPlan {
     /// Runs every variant and stores the report and its run record in `out`.
     pub async fn run(&self, team: &Team, out: &Path) -> Result<Outcome, Error> {
         let never = CancellationToken::new();
-        self.run_until(team, out, &never, Duration::ZERO).await
+        self.run_until(team, out, &never, &RunOptions::default())
+            .await
     }
 
-    /// Like [`run`](Self::run), until `stop` is cancelled. From then on no run and no model call starts,
-    /// because each checks `stop` before it does, also when that was during the setup. Runs in progress get `grace` to finish what they are doing and are then given up.
+    /// Like [`run`](Self::run), until `stop` is cancelled. From then on no run and no model call
+    /// starts, because each checks `stop` before it does, also when that was during the setup. Runs
+    /// in progress get `options.grace` to finish what they are doing and are then given up.
     /// Everything that finished is stored.
     pub async fn run_until(
         &self,
         team: &Team,
         out: &Path,
         stop: &CancellationToken,
-        grace: Duration,
+        options: &RunOptions,
     ) -> Result<Outcome, Error> {
         let (store, written) = open_output(out)?;
         let meter = Arc::new(CostMeter::new(
@@ -252,7 +270,10 @@ impl ExperimentPlan {
             self.prices.clone(),
             stop.clone(),
         ));
-        let (git_commit, git_dirty, warnings) = git_state("git", &self.agent_dir);
+        let (git, warnings) = match &options.git {
+            Some(git) => (git.clone(), Vec::new()),
+            None => git_state("git", &self.agent_dir),
+        };
         let inputs_sha256 = self.inputs(team, &written)?.sha256();
 
         // Every variant has these limits: they are the folder's.
@@ -328,7 +349,7 @@ impl ExperimentPlan {
         };
         let interruption = async {
             stop.cancelled().await;
-            tokio::time::sleep(grace).await;
+            tokio::time::sleep(options.grace).await;
             jobs.give_up.cancel();
             std::future::pending::<Infallible>().await
         };
@@ -348,8 +369,8 @@ impl ExperimentPlan {
             experiment: self.name.clone(),
             agent,
             inputs_sha256,
-            git_commit,
-            git_dirty,
+            git_commit: git.commit,
+            git_dirty: git.dirty,
             runner_version: env!("CARGO_PKG_VERSION").to_owned(),
             total_cost_usd: meter.total_usd(),
             estimated_calls: meter.estimated_calls(),
@@ -626,9 +647,9 @@ fn model_records<'a>(
         .collect()
 }
 
-/// The commit, whether there are uncommitted changes, and why Git could not say. Outside a
+/// The state of the checkout that `dir` is in, and why Git could not say. Outside a
 /// checkout there is no commit and nothing to warn about.
-fn git_state(program: &str, dir: &Path) -> (Option<String>, Option<bool>, Vec<String>) {
+pub fn git_state(program: &str, dir: &Path) -> (GitState, Vec<String>) {
     let git = |args: &[&str]| {
         let out = Command::new(program)
             .env("LC_ALL", "C")
@@ -649,7 +670,11 @@ fn git_state(program: &str, dir: &Path) -> (Option<String>, Option<bool>, Vec<St
     let warnings = error
         .filter(|e| !e.contains("not a git repository (or any"))
         .map(|e| format!("the Git state is not recorded in full: {e}"));
-    (commit.ok(), dirty.ok(), warnings.into_iter().collect())
+    let state = GitState {
+        commit: commit.ok(),
+        dirty: dirty.ok(),
+    };
+    (state, warnings.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -659,8 +684,8 @@ mod tests {
 
     #[test]
     fn a_missing_git_is_a_warning() {
-        let (commit, dirty, warnings) = git_state("no-such-git", Path::new("."));
-        assert_eq!((commit, dirty), (None, None));
+        let (state, warnings) = git_state("no-such-git", Path::new("."));
+        assert_eq!((state.commit, state.dirty), (None, None));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 }

@@ -155,21 +155,21 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 | 1 | The files or the setup are wrong; nothing ran |
 | 2 | Something failed, or every run ended in an error, its own or a scorer's, so there is nothing to compare. In the second case the report is stored. |
 | 3 | The cost reached `max_cost_usd`; the partial report is stored |
-| 4 | A signal stopped it; the partial report is stored |
+| 4 | A signal or the time limit stopped it; the partial report is stored |
 | 130 | A second signal ended it at once; what was not stored yet is lost. A first signal that comes after the report is stored does not change the exit code, and a second one still ends the sending of telemetry. |
 
-**Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 15 seconds, for these and for sending telemetry; the default in Kubernetes is 30.
+**Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 15 seconds, for these and for sending telemetry; the default in Kubernetes is 30. `runner experiment --time-limit <seconds>` does the same when the time is over, counted from the start of the program. A signal that comes while the files are loading also counts: every run is then `interrupted`.
 
 | Key in `runs/<report>.json` | Meaning |
 |---|---|
 | `report`, `experiment`, `agent` | The report's file name, the experiment's name and the first variant's root agent |
 | `inputs_sha256` | Hash of the inputs, see below |
-| `git_commit`, `git_dirty` | `null` when Git cannot say, for example outside a checkout |
+| `git_commit`, `git_dirty` | `null` when Git cannot say, for example outside a checkout. `runner experiment --git-commit <sha> --git-dirty <bool>` sets both, for files that are not in a checkout. |
 | `runner_version` | The version of the platform |
 | `total_cost_usd` | The cost of all model calls at the prices in `models.yaml` |
 | `estimated_calls` | How many calls ended without token counts, for example at a timeout. Each is in the total at an estimate of the most it can have cost: the bytes of its request as input tokens and its output limit as output tokens. The estimate leaves out the contents of files given by URI, text that a search or a URL tool adds, further attempts that gadk makes of the same call, and all candidates after the first when `candidatecount` asks for more. Above 0, the total is partly an estimate. A call is free when every attempt got an error response or could not connect, so that nothing was sent. |
 | `cost_cap_reached` | Whether the total reached `max_cost_usd` |
-| `interrupted` | Whether a signal kept runs from starting or finishing |
+| `interrupted` | Whether a signal or the time limit kept runs from starting or finishing |
 | `judge`, `simulator` | The models that grade and play the user: `provider` and `model` by `models.yaml` name, fallbacks included |
 | `variants` | For each variant its `name`, `agent_file`, `prompts` (the version of each) and `models` (as for `judge`) |
 

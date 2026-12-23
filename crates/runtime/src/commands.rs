@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::io::{ErrorKind, Write as _};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use crate::agent::{AgentBundle, LoadOptions, RootHeader, Team};
 use crate::config::{AuthType, PlatformFile, Provider, read_yaml};
 use crate::cost::{COST_CAP_REACHED, INTERRUPTED};
 use crate::error::Error;
-use crate::experiment::{ExperimentPlan, Outcome};
+use crate::experiment::{ExperimentPlan, GitState, Outcome, RunOptions};
 use crate::serve::{ServeConfig, serve};
 use crate::telemetry::LogOutput;
 use crate::tools::EndpointKind;
@@ -30,11 +30,12 @@ use crate::{sessions, telemetry};
 pub const EXIT_COST_CAP: u8 = 3;
 /// The exit code of an experiment in which every run failed.
 const EXIT_FAILED: u8 = 2;
-/// The exit code of an experiment that a signal stopped, with a partial report.
+/// The exit code of an experiment that a signal or its time limit stopped, with a partial report.
 const EXIT_INTERRUPTED: u8 = 4;
 /// The exit code after a second signal, with no report: what a shell gives for Ctrl-C.
 const EXIT_KILLED: i32 = 130;
-/// How long the runs in progress may go on after a signal. Kubernetes allows 30 seconds in all.
+/// How long the runs in progress may go on after a signal or the time limit. Kubernetes allows 30
+/// seconds in all.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 
 /// Whether anyone still reads stdout.
@@ -187,14 +188,22 @@ async fn start(
     served
 }
 
-/// Runs an experiment, printing what it will do and what came out. Returns the exit code. The
-/// first signal stops it with a partial report, and a second one ends the process.
-pub async fn experiment(
-    team: &Team,
-    agent_dir: &Path,
-    name: &str,
-    out: &Path,
-) -> Result<u8, Error> {
+/// One run of an experiment from the command line.
+pub struct ExperimentRun<'a> {
+    pub models: &'a Path,
+    pub tools: &'a Path,
+    pub agent_dir: &'a Path,
+    /// A file in `experiments/`, without `.yaml`.
+    pub name: &'a str,
+    pub out: &'a Path,
+    /// Counted from the call; then the experiment stops as after a first signal.
+    pub time_limit: Option<Duration>,
+    /// The state of the checkout, when the files are not in it.
+    pub git: Option<GitState>,
+}
+
+/// The file of the experiment `name`.
+pub fn experiment_path(agent_dir: &Path, name: &str) -> Result<PathBuf, Error> {
     let folder = agent_dir.join("experiments");
     if name.contains(['/', '\\']) || name.contains("..") {
         return Err(Error::Setup(format!(
@@ -210,34 +219,79 @@ pub async fn experiment(
             there_are(experiment_names(&folder))
         )));
     }
-    let plan = ExperimentPlan::load(agent_dir, team, &path).await?;
-    let first_signal = shutdown_signal();
-    let header = RootHeader::load(&agent_dir.join("agent.yaml"))?;
-    let providers = telemetry::init(&header.name, LogOutput::Stderr).await?;
+    Ok(path)
+}
+
+/// Runs an experiment, printing what it will do and what came out. Returns the exit code. The
+/// first signal or the time limit stops it with a partial report, and a second signal ends the
+/// process.
+pub async fn experiment(run: ExperimentRun<'_>) -> Result<u8, Error> {
     let stop = CancellationToken::new();
     let stored = CancellationToken::new();
+    // Before the files are loaded: in a container nothing else would react to a signal.
+    let first_signal = shutdown_signal();
     // On a task of its own, so that work which blocks this one does not hold up the signal.
-    tokio::spawn({
-        let (stop, stored) = (stop.clone(), stored.clone());
-        async move {
-            first_signal.await;
-            let second_signal = shutdown_signal();
-            stop.cancel();
-            if stored.is_cancelled() {
-                print_note("sending telemetry, then stopping; press Ctrl-C again to end at once");
-            } else {
-                print_note(format_args!(
-                    "stopping: no new model call starts, and those in progress have {} seconds; press Ctrl-C again to end at once, without a report",
-                    INTERRUPT_GRACE.as_secs()
-                ));
-            }
-            second_signal.await;
-            std::process::exit(EXIT_KILLED);
-        }
-    });
-    let done = run_experiment(&plan, team, out, &stop, &stored).await;
+    tokio::spawn(stop_early(
+        first_signal,
+        run.time_limit,
+        stop.clone(),
+        stored.clone(),
+    ));
+    let team = load_team(run.models, run.tools)?;
+    let path = experiment_path(run.agent_dir, run.name)?;
+    let plan = ExperimentPlan::load(run.agent_dir, &team, &path).await?;
+    let header = RootHeader::load(&run.agent_dir.join("agent.yaml"))?;
+    let providers = telemetry::init(&header.name, LogOutput::Stderr).await?;
+    let options = RunOptions {
+        grace: INTERRUPT_GRACE,
+        git: run.git,
+    };
+    let done = run_experiment(&plan, &team, run.out, &stop, &options, &stored).await;
     telemetry::shutdown(&providers).await;
     done
+}
+
+/// Cancels `stop` at the first signal or when `time_limit` is over, and ends the process at the
+/// signal after the first.
+async fn stop_early(
+    first_signal: impl Future<Output = ()>,
+    time_limit: Option<Duration>,
+    stop: CancellationToken,
+    stored: CancellationToken,
+) {
+    let mut first_signal = std::pin::pin!(first_signal);
+    let limit_reached = match time_limit {
+        Some(limit) => tokio::time::timeout(limit, &mut first_signal)
+            .await
+            .is_err(),
+        None => {
+            (&mut first_signal).await;
+            false
+        }
+    };
+    if limit_reached {
+        if !stored.is_cancelled() {
+            stop.cancel();
+            print_note(format_args!(
+                "stopping: the time limit of {} seconds is reached; model calls in progress have {} seconds",
+                time_limit.unwrap_or_default().as_secs(),
+                INTERRUPT_GRACE.as_secs()
+            ));
+        }
+        first_signal.await;
+    }
+    let second_signal = shutdown_signal();
+    stop.cancel();
+    if stored.is_cancelled() {
+        print_note("sending telemetry, then stopping; press Ctrl-C again to end at once");
+    } else {
+        print_note(format_args!(
+            "stopping: no new model call starts, and those in progress have {} seconds; press Ctrl-C again to end at once, without a report",
+            INTERRUPT_GRACE.as_secs()
+        ));
+    }
+    second_signal.await;
+    std::process::exit(EXIT_KILLED);
 }
 
 /// The experiments in `folder`, without `.yaml`.
@@ -265,6 +319,7 @@ async fn run_experiment(
     team: &Team,
     out: &Path,
     stop: &CancellationToken,
+    options: &RunOptions,
     stored: &CancellationToken,
 ) -> Result<u8, Error> {
     print_result(format_args!(
@@ -272,7 +327,7 @@ async fn run_experiment(
         plan.runs(),
         plan.max_cost_usd()
     ))?;
-    let ran = plan.run_until(team, out, stop, INTERRUPT_GRACE).await;
+    let ran = plan.run_until(team, out, stop, options).await;
     stored.cancel();
     let Outcome {
         report,

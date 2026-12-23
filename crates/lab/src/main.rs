@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use runtime::agent::{AgentBundle, LoadOptions};
 use runtime::chat::Chat;
-use runtime::commands::{print_note, print_result, there_are};
+use runtime::commands::{ExperimentRun, print_note, print_result, there_are};
 use runtime::tools::EndpointKind;
 use runtime::validate::validate;
 use runtime::{Error, commands};
@@ -175,13 +175,24 @@ async fn run(command: Command) -> Result<u8, Error> {
             Ok(0)
         }
         Command::Experiment { agent, name, out } => {
-            let (dir, team) = (agent_dir(&root, &agent)?, team()?);
+            let dir = agent_dir(&root, &agent)?;
+            // Before the reports folder is made.
+            team()?;
             let out = match out {
                 Some(out) => out,
                 // Git ignores the reports, so they do not mark the next run as changed.
                 None => new::reports_folder(&root.join(".lab"))?,
             };
-            commands::experiment(&team, &dir, &name, &out).await
+            commands::experiment(ExperimentRun {
+                models: &root.join("models.yaml"),
+                tools: &root.join("tools.yaml"),
+                agent_dir: &dir,
+                name: &name,
+                out: &out,
+                time_limit: None,
+                git: None,
+            })
+            .await
         }
         Command::Prompt {
             command:

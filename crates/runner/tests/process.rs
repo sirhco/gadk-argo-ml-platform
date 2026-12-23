@@ -1084,3 +1084,110 @@ fn a_cycle_of_folder_links_ends_an_experiment() {
     let ran = run_from(dir.path(), "validate", "bot", dir.path());
     assert_eq!(ran.status.code(), Some(0), "{}", text(ran.stderr));
 }
+
+/// The only file in `out/<folder>`.
+fn stored(dir: &Path, folder: &str) -> Value {
+    let mut files = std::fs::read_dir(dir.join("out").join(folder)).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_time_limit_stops_an_experiment_like_a_signal() {
+    let dir = experiment("{text: hi, delay_ms: 1500}", "1");
+    std::fs::write(
+        dir.path().join("bot/evals/s.yaml"),
+        "name: s\ncases: [{id: long, turns: [hi, ho], expect: [{regex: '.'}]}]\n",
+    )
+    .unwrap();
+    let mut c = run_experiment(dir.path(), "x");
+    c.args(["--time-limit", "1"]);
+    c.args(["--git-commit", "abc", "--git-dirty", "true"]);
+    let ran = output(c);
+    let stderr = text(ran.stderr);
+    assert_eq!(ran.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("the time limit of 1 seconds is reached"),
+        "{stderr}"
+    );
+    let record = stored(dir.path(), "runs");
+    assert_eq!(record["interrupted"], true);
+    assert_eq!(
+        (&record["git_commit"], &record["git_dirty"]),
+        (&json!("abc"), &json!(true))
+    );
+}
+
+/// An experiment that waits for the content of `models.yaml`, and the pipe to write that to.
+fn loading_experiment(dir: &Path) -> (Child, std::fs::File) {
+    let models = dir.join("models.yaml");
+    std::fs::remove_file(&models).unwrap();
+    // Reading a named pipe waits until something is written to it.
+    let made = Command::new("mkfifo").arg(&models).status().unwrap();
+    assert!(made.success());
+    let mut c = run_experiment(dir, "x");
+    // Longer than a clock can count, which must not keep signals from working.
+    c.args(["--time-limit", &u64::MAX.to_string()]);
+    let child = c.spawn().unwrap();
+    // Opening it waits for the runner to read, and by then the runner catches signals.
+    let (tx, opened) = mpsc::channel();
+    std::thread::spawn(move || tx.send(std::fs::OpenOptions::new().write(true).open(models)));
+    let pipe = opened.recv_timeout(DEADLINE).unwrap();
+    (child, pipe.unwrap())
+}
+
+#[test]
+fn a_signal_while_the_files_are_loading_is_not_lost() {
+    let dir = experiment("{text: hi}", "1");
+    let models = dir.path().join("models.yaml");
+    let content = std::fs::read(&models).unwrap();
+    let (mut child, mut pipe) = loading_experiment(dir.path());
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    signal(child.id(), "-TERM");
+    let mut stderr = String::new();
+    // At the end of the output, if the signal has ended the runner.
+    err.read_line(&mut stderr).unwrap();
+    // Whoever opens it from now on gets a normal file.
+    std::fs::remove_file(&models).unwrap();
+    std::fs::write(&models, &content).unwrap();
+    // This fails if the signal has ended the runner, which the exit code shows.
+    let _ = pipe.write_all(&content);
+    drop(pipe);
+    err.read_to_string(&mut stderr).unwrap();
+    let ran = child.wait_with_output().unwrap();
+    let stdout = text(ran.stdout);
+    assert_eq!(ran.status.code(), Some(4), "{stdout}{stderr}");
+    assert!(stdout.contains("cost: $0.0000\n"), "{stdout}");
+    let report = stored(dir.path(), "experiments");
+    let variants = report["report"]["variants"].as_array().unwrap();
+    assert_eq!(variants.len(), 2);
+    for variant in variants {
+        assert_eq!(variant["runs"][0]["transcript"]["error"], "interrupted");
+    }
+}
+
+#[test]
+fn a_second_signal_while_the_files_are_loading_ends_the_process() {
+    let dir = experiment("{text: hi}", "1");
+    let (mut child, _pipe) = loading_experiment(dir.path());
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    signal(child.id(), "-INT");
+    let mut line = String::new();
+    // By then it waits for the second one.
+    err.read_line(&mut line).unwrap();
+    assert!(line.contains("press Ctrl-C again"), "{line}");
+    signal(child.id(), "-INT");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > DEADLINE {
+            child.kill().unwrap();
+            panic!("still loading");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(130));
+}
