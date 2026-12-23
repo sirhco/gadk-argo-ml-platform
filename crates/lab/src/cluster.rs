@@ -1,6 +1,5 @@
 //! The commands that use a cluster.
 
-use std::pin::pin;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -8,24 +7,12 @@ use runtime::Error;
 use runtime::commands::{print_note, print_result, shutdown_signal};
 use serde_json::Value;
 
-use crate::follow::{End, Follower, already_ended, with_note};
+use crate::follow::{End, Follower};
 use crate::job::{self, State};
 use crate::kubectl::{Failure, Kubectl};
 
 /// The exit code after Ctrl-C.
 const INTERRUPTED: u8 = 130;
-
-/// The result of `work`, or `None` when `interrupt` comes first. Dropping `work` ends its calls, which
-/// Ctrl-C alone does not reach.
-async fn unless<T>(
-    interrupt: impl Future<Output = ()>,
-    work: impl Future<Output = Result<T, Error>>,
-) -> Result<Option<T>, Error> {
-    tokio::select! {
-        done = work => done.map(Some),
-        () = interrupt => Ok(None),
-    }
-}
 
 /// Lists the jobs that `lab` made.
 pub async fn jobs(kube: &Kubectl) -> Result<u8, Error> {
@@ -33,14 +20,16 @@ pub async fn jobs(kube: &Kubectl) -> Result<u8, Error> {
     let of_lab = |kind| ["get", kind, selector.as_str()];
     let (jobs, pods) = (of_lab("jobs"), of_lab("pods"));
     let lists = async {
-        Ok(tokio::try_join!(
+        tokio::try_join!(
             items(kube, &jobs),
             items(kube, &pods),
             items(kube, &["get", "events"]),
-        )?)
+        )
     };
-    let Some((jobs, pods, events)) = unless(shutdown_signal(), lists).await? else {
-        return Ok(INTERRUPTED);
+    let (jobs, pods, events) = tokio::select! {
+        lists = lists => lists?,
+        // Ctrl-C does not reach the calls. Dropping them ends them.
+        () = shutdown_signal() => return Ok(INTERRUPTED),
     };
     if jobs.is_empty() {
         print_note("no jobs");
@@ -64,15 +53,7 @@ pub async fn logs(kube: &Kubectl, name: &str, limit: Duration) -> Result<u8, Err
         job: name,
         limit,
     };
-    let mut interrupt = pin!(shutdown_signal());
-    if unless(&mut interrupt, find(&follower)).await?.is_none() {
-        return Ok(INTERRUPTED);
-    }
-    let end = unless(&mut interrupt, follower.run(false)).await;
-    match end.map_err(|e| goes_on(name, &e))? {
-        Some(end) => Ok(exit_code(&end)),
-        None => Ok(left(name)),
-    }
+    Ok(exit_code(&follower.run(false).await?))
 }
 
 /// Stops a Job that has not ended, and prints its output to the end.
@@ -82,24 +63,7 @@ pub async fn stop(kube: &Kubectl, name: &str, limit: Duration) -> Result<u8, Err
         job: name,
         limit,
     };
-    let mut interrupt = pin!(shutdown_signal());
-    let Some(status) = unless(&mut interrupt, find(&follower)).await? else {
-        return Ok(INTERRUPTED);
-    };
-    if status
-        .state
-        .exit_code()
-        .is_some_and(|_| status.state != State::CannotStart)
-    {
-        return Err(already_ended(name, &status));
-    }
-    let Some(end) = unless(&mut interrupt, follower.run(true)).await? else {
-        // The request may still have been on its way.
-        print_note(format_args!(
-            "`lab jobs` shows whether job {name} is stopping; `lab logs {name}` follows it"
-        ));
-        return Ok(INTERRUPTED);
-    };
+    let end = follower.run(true).await?;
     if end == End::NeverStarted {
         print_note(format_args!("job {name} is deleted; nothing ran"));
         return Ok(0);
@@ -107,36 +71,11 @@ pub async fn stop(kube: &Kubectl, name: &str, limit: Duration) -> Result<u8, Err
     Ok(exit_code(&end))
 }
 
-/// The state of a Job that `lab` made.
-async fn find(follower: &Follower<'_>) -> Result<job::Status, Error> {
-    match follower.look().await? {
-        Some(look) if look.job["metadata"]["labels"][job::MANAGED_BY] == "lab" => Ok(look.status()),
-        _ => Err(Error::Setup(format!(
-            "no job {:?} in namespace {}; `lab jobs` lists them",
-            follower.job, follower.kube.namespace
-        ))),
-    }
-}
-
-fn left(name: &str) -> u8 {
-    print_note(format_args!(
-        "job {name} goes on; `lab logs {name}` follows it, and `lab stop {name}` stops it"
-    ));
-    INTERRUPTED
-}
-
-fn goes_on(name: &str, e: &Error) -> Error {
-    with_note(
-        e,
-        &format!("job {name} goes on; `lab logs {name}` follows it"),
-    )
-}
-
 fn exit_code(end: &End) -> u8 {
     match end {
         End::State(status) => {
             if status.state == State::Lost {
-                print_note("the results are lost; the bucket has at most the inputs");
+                print_note("the results are lost, unless the bucket has a report");
             }
             status.state.exit_code().unwrap_or(2)
         }
@@ -146,9 +85,13 @@ fn exit_code(end: &End) -> u8 {
         }
         End::Unknown => {
             print_note(
-                "the job's pod was deleted and its result is unknown; if it stored a report, it is in the bucket",
+                "the job or its pod was deleted, and its result is unknown; if it stored a report, it is in the bucket",
             );
             2
+        }
+        End::Interrupted(what_is_known) => {
+            print_note(what_is_known);
+            INTERRUPTED
         }
     }
 }

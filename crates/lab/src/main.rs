@@ -6,6 +6,7 @@ mod follow;
 // Used from the next commits on.
 #[allow(dead_code)]
 mod job;
+mod known;
 mod kubectl;
 mod new;
 mod prompt;

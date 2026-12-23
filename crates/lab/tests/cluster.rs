@@ -723,7 +723,13 @@ fn an_output_that_does_not_end_is_left_after_a_silence() {
         r.err
     );
     assert!(r.err.contains("the output may be incomplete"), "{}", r.err);
-    assert!(r.err.contains("state: done"), "{}", r.err);
+    let place = |text| r.err.find(text).expect(text);
+    // The state comes first, and then what the wait is for.
+    assert!(
+        place("state: done") < place("waiting for the rest of the output"),
+        "{}",
+        r.err
+    );
 }
 
 #[test]
@@ -790,4 +796,320 @@ fn a_pod_that_failed_before_its_start_ends_the_following() {
     let r = c.run(&["logs", "j", "--give-up-after", "4"]);
     assert_eq!(r.code, Some(2), "{}", r.err);
     assert!(r.err.contains("state: lost: Evicted"), "{}", r.err);
+}
+
+fn waiting() -> Value {
+    pod(&json!({"waiting": {"reason": "ContainerCreating"}}))
+}
+
+fn job_with(condition: &str) -> Value {
+    let mut job = job();
+    job["status"] = json!({"conditions": [{"type": condition, "status": "True"}]});
+    job
+}
+
+#[test]
+fn a_job_that_fails_because_of_the_stop_never_ran() {
+    // After the delete, the Job counts as failed for a moment. That is seen after the pod's last
+    // status, or before it.
+    for (seen, sent) in [
+        ("until [ -f sent ]; do sleep 0.05; done; sleep 0.3;", ""),
+        ("", "sleep 1;"),
+    ] {
+        let c = Cluster::new(&format!(
+            r#"case " $* " in
+  *" --watch "*)
+    event ADDED pod
+    until [ -f deleted ]; do sleep 0.05; done
+    rm pod
+    until [ -f asked ]; do sleep 0.05; done
+    {sent} event DELETED last; touch sent; exec sleep 60 ;;
+  *" delete job "*) touch deleted ;;
+  *" get job "*) if [ -f deleted ]; then
+    [ "$(count failed)" = 1 ] || missing job
+    touch asked; {seen} cat failed; exit; fi ;;
+esac"#
+        ));
+        let mut last = waiting();
+        last["metadata"]["deletionTimestamp"] = json!(LONG_AGO);
+        c.write("job", job()).write("failed", job_with("Failed"));
+        c.write("pod", waiting()).write("last", last);
+        let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+        assert_eq!(r.code, Some(0), "{seen}{sent}: {}", r.err);
+        assert!(r.err.contains("nothing ran"), "{}", r.err);
+        assert!(!r.err.contains("lost"), "{}", r.err);
+    }
+}
+
+#[test]
+fn a_job_without_a_pod_that_fails_because_of_the_stop_never_ran() {
+    let c = Cluster::new(
+        r#"case " $* " in
+  *" delete job "*) touch deleted ;;
+  *" get job "*) if [ -f deleted ]; then [ "$(count failed)" = 1 ] || missing job; cat failed; exit; fi ;;
+esac"#,
+    );
+    c.write("job", job()).write("failed", job_with("Failed"));
+    let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(
+        r.err.contains("nothing ran") && !r.err.contains("lost"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn a_finished_job_without_its_pod_needs_no_watch() {
+    for (condition, code, state) in [("Complete", 0, "done"), ("Failed", 2, "lost")] {
+        let c = Cluster::new(&format!(
+            r#"case " $* " in
+  *" --watch "*) echo "{NO_WATCH}" >&2; exit 1 ;;
+  *" get events "*) sleep 0.5 ;;
+esac"#
+        ));
+        c.write("job", job_with(condition));
+        let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+        assert_eq!(r.code, Some(code), "{}", r.err);
+        assert!(r.err.contains(&format!("state: {state}")), "{}", r.err);
+        assert!(!r.err.contains("goes on"), "{}", r.err);
+        let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+        assert_eq!((r.code, c.calls("delete")), (Some(1), 0), "{}", r.err);
+        assert!(r.err.contains("already ended"), "{}", r.err);
+    }
+}
+
+#[test]
+fn a_run_that_ends_when_its_watch_is_refused_has_ended() {
+    let c = Cluster::new(&format!(
+        r#"case " $* " in
+  *" --watch "*) touch refused; echo "{NO_WATCH}" >&2; exit 1 ;;
+  *" get pods "*) [ ! -f refused ] || cp ended pod ;;
+esac"#
+    ));
+    c.write("job", job())
+        .write("pod", running())
+        .write("ended", ended(3, "Error"));
+    let r = c.run(&["logs", "j", "--give-up-after", "4"]);
+    assert_eq!(r.code, Some(3), "{}", r.err);
+    assert!(!r.err.contains("goes on"), "{}", r.err);
+}
+
+#[test]
+fn ctrl_c_after_the_end_does_not_say_that_the_job_goes_on() {
+    let c = Cluster::new(r#"case " $* " in *" logs "*) touch here; exec sleep 60 ;; esac"#);
+    c.write("job", job()).write("pod", ended(0, "Completed"));
+    let r = interrupted(&c, &["logs", "j"], "here");
+    assert_eq!(r.code, Some(130), "{}", r.err);
+    assert!(r.err.contains("state: done"), "{}", r.err);
+    assert!(r.err.contains("job j has ended: done"), "{}", r.err);
+    assert!(
+        !r.err.contains("goes on") && !r.err.contains("lab stop"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn ctrl_c_before_the_delete_says_that_there_was_none() {
+    // The watch says nothing, so the stop waits for it.
+    let c = Cluster::new(r#"case " $* " in *" --watch "*) touch here; exec sleep 60 ;; esac"#);
+    c.write("job", job()).write("pod", running());
+    let r = interrupted(&c, &["stop", "j"], "here");
+    assert_eq!((r.code, c.calls("delete")), (Some(130), 0), "{}", r.err);
+    assert!(r.err.contains("job j was not told to stop"), "{}", r.err);
+}
+
+#[test]
+fn a_cluster_is_not_asked_without_a_pause() {
+    let ends = "event ADDED pod; exit";
+    let changes = "for i in $(seq 200); do event MODIFIED pod; done; exec sleep 60";
+    let refused = r#"echo "Error from server: try later" >&2; exit 1"#;
+    // A look at a waiting pod has four calls, and at a running one has one.
+    let cases = [
+        (waiting(), "event ADDED pod; exec sleep 60", "exit"),
+        (waiting(), ends, "exit"),
+        (waiting(), changes, "exit"),
+        (running(), ends, "exit"),
+        (running(), refused, refused),
+        (running(), changes, "exit"),
+    ];
+    let start = |(pod, watch, logs): (Value, &str, &str)| {
+        let c = Cluster::new(&format!(
+            r#"case " $* " in *" --watch "*) {watch} ;; *" logs "*) {logs} ;; esac"#
+        ));
+        c.write("job", job()).write("pod", pod);
+        let child = c.command(&["logs", "j"]).spawn().unwrap();
+        (c, child)
+    };
+    let begin = Instant::now();
+    let started: Vec<_> = cases.into_iter().map(start).collect();
+    std::thread::sleep(Duration::from_secs(5));
+    started.iter().for_each(|(_, child)| interrupt(child));
+    for (c, child) in started {
+        let r = c.finish(child);
+        assert_eq!(r.code, Some(130), "{}", r.err);
+        // One for the context, and then every two seconds a look and a watch or an output.
+        let rounds = usize::try_from(begin.elapsed().as_secs() / 2 + 2).unwrap();
+        let calls = c.calls("");
+        assert!(
+            (3..=1 + 5 * rounds).contains(&calls),
+            "{calls} calls: {}",
+            r.err
+        );
+    }
+}
+
+#[test]
+fn a_request_that_fails_does_not_keep_a_job_from_being_stopped() {
+    let forbidden = r#"{ echo "Error from server (Forbidden): events" >&2; exit 1; }"#;
+    for (call, fails) in [
+        ("get job", r#"[ "$(count first)" != 1 ] || offline"#),
+        (
+            "get pods --selector=batch.kubernetes.io/job-name=j -o",
+            r#"[ "$(count first)" != 1 ] || offline"#,
+        ),
+        ("get events", "offline"),
+        ("get events", forbidden),
+    ] {
+        let c = Cluster::new(&format!(
+            r#"case " $* " in
+  *" {call} "*) {fails} ;;
+  *" delete job "*) cp ended pod ;;
+esac"#
+        ));
+        c.write("job", job())
+            .write("pod", waiting())
+            .write("ended", ended(4, "Error"));
+        let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+        assert_eq!(
+            (r.code, c.calls("delete job j ")),
+            (Some(4), 1),
+            "{call}: {}",
+            r.err
+        );
+    }
+}
+
+#[test]
+fn a_job_is_stopped_when_nothing_can_be_read() {
+    let c = Cluster::new(r#"case " $* " in *" get "*) offline ;; esac"#);
+    let r = c.run(&["stop", "j", "--give-up-after", "3"]);
+    assert_eq!(
+        (r.code, c.calls("delete job j ")),
+        (Some(2), 1),
+        "{}",
+        r.err
+    );
+    assert!(r.err.contains("job j was told to stop"), "{}", r.err);
+
+    let c =
+        Cluster::new(r#"case " $* " in *" get "*) offline ;; *" delete job "*) missing j ;; esac"#);
+    let r = c.run(&["stop", "j", "--give-up-after", "3"]);
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(
+        r.err.contains("no job \"j\"") && !r.err.contains("told to stop"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn a_job_that_was_stopped_unseen_may_have_run() {
+    let c = Cluster::new(
+        r#"case " $* " in *" get "*) [ -f deleted ] || offline ;; *" delete job "*) touch deleted ;; esac"#,
+    );
+    let r = c.run(&["stop", "j", "--give-up-after", "3"]);
+    assert_eq!((r.code, c.calls("delete")), (Some(2), 1), "{}", r.err);
+    assert!(r.err.contains("result is unknown"), "{}", r.err);
+}
+
+#[test]
+fn a_pod_can_be_missed_before_the_watch_opens() {
+    // The delete does not wait for the second watch, and the Job goes only after that.
+    let c = Cluster::new(
+        r#"case " $* " in
+  *" --watch "*) [ "$(count watch)" != 1 ] || offline; touch opened; exec sleep 60 ;;
+  *" get job "*) [ ! -f opened ] || missing job ;;
+esac"#,
+    );
+    c.write("job", job());
+    let r = c.run(&["stop", "j", "--give-up-after", "1"]);
+    assert_eq!((r.code, c.calls("delete")), (Some(2), 1), "{}", r.err);
+    assert!(r.err.contains("result is unknown"), "{}", r.err);
+}
+
+#[test]
+fn a_job_that_ends_behind_the_back_of_the_watch_is_left_alone() {
+    let c = Cluster::new(
+        r#"case " $* " in
+  *" --watch "*) touch watched; event ADDED running; exec sleep 60 ;;
+  *" get pods "*) [ ! -f watched ] || cp ended pod ;;
+esac"#,
+    );
+    c.write("job", job()).write("pod", running());
+    c.write("running", running())
+        .write("ended", ended(0, "Completed"));
+    let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+    assert_eq!((r.code, c.calls("delete")), (Some(1), 0), "{}", r.err);
+    assert!(r.err.contains("already ended: done"), "{}", r.err);
+}
+
+#[test]
+fn a_job_that_was_never_read_is_not_said_to_go_on() {
+    let c = Cluster::new(r#"case " $* " in *" get "*) offline ;; esac"#);
+    let r = c.run(&["logs", "j", "--give-up-after", "3"]);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(r.err.contains("no connection to the cluster"), "{}", r.err);
+    assert!(!r.err.contains("job j goes on;"), "{}", r.err);
+    assert!(r.err.contains("is not known"), "{}", r.err);
+}
+
+#[test]
+fn a_stopped_job_that_never_had_a_pod_lost_none() {
+    let c = Cluster::new(&format!(
+        r#"case " $* " in
+  *" --watch "*) echo "{NO_WATCH}" >&2; exit 1 ;;
+  *" delete job "*) rm job ;;
+esac"#
+    ));
+    c.write("job", job());
+    let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+    assert_eq!((r.code, c.calls("delete")), (Some(2), 1), "{}", r.err);
+    assert!(r.err.contains("result is unknown"), "{}", r.err);
+    assert!(!r.err.contains("the job's pod was deleted"), "{}", r.err);
+}
+
+#[test]
+fn a_job_that_cannot_start_is_stopped_with_nothing_run() {
+    let c = Cluster::new(
+        r#"case " $* " in
+  *" --watch "*) event ADDED pod; until [ -f deleted ]; do sleep 0.1; done
+    cp pod last; sleep 3; rm pod job; event DELETED last; exec sleep 60 ;;
+  *" delete job "*) touch deleted ;;
+esac"#,
+    );
+    without_image(&c);
+    let r = c.run(&["stop", "j", "--give-up-after", "4"]);
+    assert_eq!((r.code, c.calls("delete")), (Some(0), 1), "{}", r.err);
+    assert!(r.err.contains("nothing ran"), "{}", r.err);
+}
+
+#[test]
+fn output_that_still_comes_after_the_end_is_not_given_up() {
+    // Each connection but one brings a line and breaks, for longer than a silence may last.
+    let c = Cluster::new(
+        r#"case " $* " in *" logs "*)
+  n=$(count logs); [ "$n" = 4 ] || echo "2026-01-01T00:0$n:00Z $n"
+  [ "$n" = 5 ] || { echo "error: unexpected EOF" >&2; exit 1; }; exit ;; esac"#,
+    );
+    c.write("job", job()).write("pod", ended(3, "Error"));
+    let r = c.run(&["logs", "j", "--give-up-after", "3"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (Some(3), "1\n2\n3\n5\n"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("incomplete"), "{}", r.err);
 }
