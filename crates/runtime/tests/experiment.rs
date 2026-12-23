@@ -410,18 +410,21 @@ async fn a_rollout_does_not_mix_prompt_versions() {
     }
 }
 
-#[tokio::test]
+// The paused time moves only while every run waits, so four calls start before the first reply.
+#[tokio::test(start_paused = true)]
 async fn a_fallback_does_not_start_after_the_cap() {
-    // Three calls spend the cap while the first one is failing.
+    // The second call spends the cap while the first one is failing. The other two are in progress
+    // by then, so they finish and are paid for.
     let t = team(
         "models:\n  main: {provider: fake, model: f, price: {input: 1, output: 1}, fallback: spare, \
-         replies: [{delay_ms: 200, error: {code: 503, message: x}}, {text: hi, delay_ms: 20}]}\n  \
+         replies: [{delay_ms: 200, error: {code: 503, message: x}}, \
+         {text: hi, delay_ms: 20, tokens: {input: 30, output: 15}}, {text: hi, delay_ms: 40}]}\n  \
          spare: {provider: fake, model: g, price: {input: 1, output: 1}}\n",
         "runs: 20\nmax_cost_usd: 0.000045\nvariants: [{name: a}, {name: b}]\n",
     );
     let (o, team) = run_team(&t).await;
     assert_eq!((calls(&team, "main"), calls(&team, "spare")), (4, 0));
-    assert!((o.record.total_cost_usd - 45e-6).abs() < 1e-12);
+    assert!((o.record.total_cost_usd - 75e-6).abs() < 1e-12);
     assert_eq!(o.record.estimated_calls, 0);
     let error = run_error(&o, 0);
     assert!(error.contains("cost cap reached: max_cost_usd"), "{error}");
