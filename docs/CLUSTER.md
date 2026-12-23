@@ -155,7 +155,7 @@ lab logs <job>                     # print the output and follow it
 lab stop <job>                     # stop it; what has finished is stored
 ```
 
-`lab` uses the current context of `kubectl`, and first prints that and the namespace. `--context` chooses another.
+`lab` uses the current context of `kubectl`, and first prints that and the namespace. `--context` chooses another. If your cluster needs a login, sign in before: `lab` cannot show a question of `kubectl`, and ends a call that has no answer after 45 seconds.
 
 Ctrl-C ends only `lab`, and the job goes on. Before `lab submit` has printed the job's name, Ctrl-C also removes the job. `lab` says what it knows of the job.
 

@@ -337,7 +337,8 @@ fn cluster_file(root: &Path) -> Result<ClusterFile, Error> {
 
 /// Says which cluster is about to be used, before it is.
 async fn connect(file: &ClusterFile, args: &ClusterArgs) -> Result<Kubectl, Error> {
-    let kube = Kubectl::new(args.context.clone(), file.namespace.clone()).await?;
+    let (context, namespace) = (args.context.clone(), file.namespace.clone());
+    let kube = Kubectl::new(context, namespace, args.limit()).await?;
     print_note(format_args!(
         "context {}, namespace {}",
         job::printable(&kube.context),

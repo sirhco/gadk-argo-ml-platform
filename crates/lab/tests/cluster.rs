@@ -2307,6 +2307,113 @@ fn a_job_that_is_being_deleted_is_not_said_to_have_ended() {
 }
 
 #[test]
+fn a_call_that_hangs_does_not_defeat_the_limit() {
+    let limit = ["--give-up-after", "3"];
+    // Every request and the watch hang, as with a login that nobody sees.
+    let c = Cluster::new(r#"case " $* " in *" get "*) exec sleep 60 ;; esac"#);
+    let r = c.run(&[&["logs", "j"][..], &limit].concat());
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    for says in [
+        "no connection to the cluster for 3 seconds: kubectl get ",
+        "no answer in 3 seconds",
+        "waiting for a login",
+        "whether it goes on is not known",
+    ] {
+        assert!(r.err.contains(says), "{says}: {}", r.err);
+    }
+    let r = c.run(&[&["jobs"][..], &limit].concat());
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(r.err.contains("no answer in 3 seconds"), "{}", r.err);
+
+    // Before the first request.
+    let script = c.read("kubectl");
+    c.write(
+        "kubectl",
+        script.replace("echo laptop; exit", "exec sleep 60"),
+    );
+    let r = c.run(&[&["jobs"][..], &limit].concat());
+    assert_eq!(r.code, Some(1), "{}", r.err);
+    assert!(
+        r.err.contains("kubectl config current-context: no answer"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn streams_that_hang_from_their_start_do_not_defeat_the_limit() {
+    // Once both are open, the requests hang too.
+    let c = Cluster::new(
+        r#"case " $* " in
+  *" --watch "*) exec sleep 60 ;;
+  *" logs "*) touch down; exec sleep 60 ;;
+  *) [ ! -f down ] || exec sleep 60 ;;
+esac"#,
+    );
+    c.write("job", job()).write("pod", running());
+    let r = c.run(&["logs", "j", "--give-up-after", "3"]);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(r.err.contains("no connection to the cluster"), "{}", r.err);
+    assert!(r.err.contains("job j goes on"), "{}", r.err);
+}
+
+#[test]
+fn a_delete_that_hangs_ends_a_stop() {
+    let c = Cluster::new(r#"case " $* " in *" delete job "*) exec sleep 60 ;; esac"#);
+    c.write("job", job()).write("pod", running());
+    let r = c.run(&["stop", "j", "--give-up-after", "3"]);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(
+        r.err.contains("kubectl delete job j: no answer")
+            && r.err.contains("`lab jobs` shows whether job j is stopping"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn a_submit_whose_first_calls_hang_creates_nothing() {
+    let c = Cluster::new(r#"case " $* " in *" get "*) exec sleep 60 ;; esac"#);
+    with_whoami(&c, "exec sleep 60");
+    let detach = [&SUBMIT[..], &["--detach"]].concat();
+    let r = c.run(&detach);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+    assert!(r.err.contains("waiting for a login"), "{}", r.err);
+    assert_eq!((c.calls("create"), c.calls("delete")), (0, 0));
+}
+
+#[test]
+fn a_create_that_hangs_is_an_unconfirmed_one() {
+    // What it asked for arrived, did not arrive, or nobody knows; the last is the ConfigMap's.
+    let job = r#"case " $* " in *" create "*) cat > job; exec sleep 60 ;; esac"#;
+    let nothing = r#"case " $* " in *" create "*) exec sleep 60 ;; esac"#;
+    let unknown = r#"case " $* " in *" create "*|*" get "*) exec sleep 60 ;; esac"#;
+    let map = r#"case " $* " in *" create "*) [ "$(count n)" = 1 ] || exec sleep 60 ;; esac"#;
+    for (own, creates, deletes, says) in [
+        (job, 1, 1, " is deleted"),
+        (nothing, 1, 0, "there is no job my-bot-first-"),
+        (unknown, 1, 0, "`lab stop my-bot-first-"),
+        (map, 2, 1, " is deleted"),
+    ] {
+        let c = Cluster::new(own);
+        let r = c.run(&SUBMIT);
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{}", r.err);
+        assert!(
+            r.err.contains("kubectl create -f -: no answer"),
+            "{}",
+            r.err
+        );
+        assert!(r.err.contains(says), "{says}: {}", r.err);
+        assert_eq!(
+            (c.calls("create"), c.calls("delete")),
+            (creates, deletes),
+            "{says}: {}",
+            r.err
+        );
+    }
+}
+
+#[test]
 fn ctrl_c_during_a_cleanup_after_a_failure_counts() {
     let hangs = r#"*" delete "*) touch here; exec sleep 60 ;; esac"#;
     let no_map = format!(

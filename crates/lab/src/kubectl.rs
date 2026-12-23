@@ -12,6 +12,10 @@ use tokio::time::{Instant, timeout};
 
 use crate::job::printable;
 
+/// How long a call that is not a stream may take. It makes up to a few requests, of at most 20
+/// seconds each, and before them it can wait for a login without an end.
+const CALL: Duration = Duration::from_secs(45);
+
 /// Why a call failed, in `kubectl`'s own words.
 #[derive(Debug, Clone)]
 pub struct Failure {
@@ -74,21 +78,33 @@ impl From<Failure> for Error {
 pub struct Kubectl {
     pub context: String,
     pub namespace: String,
+    call_limit: Duration,
 }
 
 impl Kubectl {
-    /// With kubectl's current context, unless `context` names one.
-    pub async fn new(context: Option<String>, namespace: String) -> Result<Self, Error> {
+    /// With kubectl's current context, unless `context` names one. `limit` is how long the cluster
+    /// may be out of reach.
+    pub async fn new(
+        context: Option<String>,
+        namespace: String,
+        limit: Duration,
+    ) -> Result<Self, Error> {
+        let call_limit = limit.min(CALL);
         let context = match context {
             Some(context) => context,
             None => {
+                let args = ["config", "current-context"];
                 let mut c = command();
-                c.args(["config", "current-context"]);
-                let name = answer(c, None).await?;
+                c.args(args);
+                let name = answer(c, &args, None, call_limit).await?;
                 String::from_utf8_lossy(&name).trim().to_owned()
             }
         };
-        Ok(Self { context, namespace })
+        Ok(Self {
+            context,
+            namespace,
+            call_limit,
+        })
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -114,7 +130,7 @@ impl Kubectl {
     async fn request(&self, args: &[&str], input: Option<&[u8]>) -> Result<Value, Failure> {
         let mut c = self.command(args);
         c.args(["-o", "json", "--request-timeout=20s"]);
-        let out = answer(c, input).await?;
+        let out = answer(c, args, input, self.call_limit).await?;
         serde_json::from_slice(&out).map_err(|e| Failure {
             message: printable(&format!(
                 "kubectl {}: unexpected answer: {e}",
@@ -126,13 +142,14 @@ impl Kubectl {
 
     /// Deletes the Job `name` without waiting. It stays until its pod is gone.
     pub async fn delete_job(&self, name: &str) -> Result<(), Failure> {
-        let mut c = self.command(&["delete", "job", name]);
+        let args = ["delete", "job", name];
+        let mut c = self.command(&args);
         c.args([
             "--cascade=foreground",
             "--wait=false",
             "--request-timeout=20s",
         ]);
-        answer(c, None).await.map(drop)
+        answer(c, &args, None, self.call_limit).await.map(drop)
     }
 
     /// Starts a call whose output goes on.
@@ -189,7 +206,14 @@ fn refused(stderr: &[u8], status: &str) -> Failure {
     }
 }
 
-async fn answer(mut c: Command, input: Option<&[u8]>) -> Result<Vec<u8>, Failure> {
+/// Runs `c`, which a message names by `args`, to its end. After `limit` it is ended, and what it
+/// asked for may still have been done.
+async fn answer(
+    mut c: Command,
+    args: &[&str],
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> Result<Vec<u8>, Failure> {
     c.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -203,7 +227,15 @@ async fn answer(mut c: Command, input: Option<&[u8]>) -> Result<Vec<u8>, Failure
             let _ = stdin.write_all(input).await;
         }
     };
-    let ((), done) = tokio::join!(write, child.wait_with_output());
+    let done = async { tokio::join!(write, child.wait_with_output()).1 };
+    let done = timeout(limit, done).await.map_err(|_| Failure {
+        message: printable(&format!(
+            "kubectl {}: no answer in {} seconds; it may be waiting for a login, so sign in to the cluster first",
+            args.join(" "),
+            limit.as_secs()
+        )),
+        started: true,
+    })?;
     let done = done.map_err(|e| not_started(&e))?;
     if done.status.success() {
         Ok(done.stdout)

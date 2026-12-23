@@ -155,8 +155,8 @@ impl Follower<'_> {
         self.limit.min(LAST_OUTPUT)
     }
 
-    /// Asks for the pod, and for the Job and the events of both until the container runs. While the
-    /// watch and the output are both open, they say enough.
+    /// Asks for the pod, and for the Job and the events of both until the container runs. Once the
+    /// watch has shown the pod and the output is open, they say enough.
     async fn look(&self, facts: &Facts, stop: bool) {
         let mut rx = facts.subscribe();
         let mut patience = Patience::new(self.limit);
@@ -188,8 +188,7 @@ impl Follower<'_> {
                 patience.worked();
             }
             sleep_until(started + PAUSE).await;
-            let needed = |k: &Known| !k.is_watching() || k.output != Output::Open || k.must_ask_job;
-            let _ = rx.wait_for(needed).await;
+            let _ = rx.wait_for(Known::needs_requests).await;
         }
     }
 

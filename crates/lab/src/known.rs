@@ -196,6 +196,12 @@ impl Known {
         matches!(self.watch, Watch::Open | Watch::Delivering)
     }
 
+    /// Whether the watch and the output do not say enough. Either can hang from its start, so an open
+    /// watch counts only once it has shown the pod.
+    pub fn needs_requests(&self) -> bool {
+        !matches!(self.watch, Watch::Delivering) || self.output != Output::Open || self.must_ask_job
+    }
+
     /// No status of the pod can be missed from now on.
     pub fn sees_all(&self) -> bool {
         self.looked_at.is_some()

@@ -218,6 +218,8 @@ The Job and the ConfigMap are removed 24 hours after the end; the files in the b
 | 2 | The job was lost, could not start or was deleted before it started, or the cluster was out of reach for 5 minutes. A job that is out of reach goes on. |
 | 130 | Ctrl-C ended `lab`; the job goes on, unless `lab submit` had not printed its name yet or was deleting it. `lab` says what is known. |
 
+A call of `kubectl` that has no answer after 45 seconds, for example because it waits for a login, counts as one without a connection.
+
 `lab stop` exits 0 when the job had not started. `lab submit --detach` exits 0 once the job exists, and `lab submit` deletes a job that cannot start, unless it starts after all. It also deletes a job whose files could not be sent, and one whose creation was not confirmed. When it cannot, it names the job, and `lab stop` deletes it.
 
 A variable may not be both a key that the experiment needs and a setting in `cluster.yaml`: `lab submit` refuses that with exit code 1.
