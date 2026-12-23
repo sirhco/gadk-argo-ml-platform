@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gadk_eval::{Outcome as ScoreOutcome, ScoreResult};
 use gadk_eval_monitor::ExperimentReport;
@@ -273,6 +273,8 @@ async fn stop_early(
             false
         }
     };
+    // The time that the calls in progress have began with the first reason to stop.
+    let stopped = Instant::now();
     if limit_reached {
         if !stored.is_cancelled() {
             stop.cancel();
@@ -287,11 +289,12 @@ async fn stop_early(
     let second_signal = shutdown_signal();
     stop.cancel();
     if stored.is_cancelled() {
-        print_note("sending telemetry, then stopping; press Ctrl-C again to end at once");
+        print_note("sending telemetry, then stopping; a second signal ends it at once");
     } else {
+        let left = INTERRUPT_GRACE.saturating_sub(stopped.elapsed());
         print_note(format_args!(
-            "stopping: no new model call starts, and those in progress have {} seconds; press Ctrl-C again to end at once, without a report",
-            INTERRUPT_GRACE.as_secs()
+            "stopping: no new model call starts, and those in progress have {} seconds; a second signal ends it at once, without a report",
+            left.as_millis().div_ceil(1000)
         ));
     }
     second_signal.await;

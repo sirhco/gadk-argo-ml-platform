@@ -1044,6 +1044,10 @@ fn a_second_signal_ends_at_once() {
     let (dir, r, seconds) = interrupted("{hang: true}", &[("-INT", 500), ("-INT", 500)]);
     assert_eq!(r.code, 130, "{}{}", r.out, r.err);
     assert!(seconds < 8, "{seconds}");
-    assert!(r.err.contains("again to end at once"), "{}", r.err);
+    assert!(
+        r.err.contains("a second signal ends it at once"),
+        "{}",
+        r.err
+    );
     assert!(tree(&dir.path().join(".lab/reports/runs")).is_empty());
 }

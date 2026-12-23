@@ -1119,6 +1119,30 @@ fn a_time_limit_stops_an_experiment_like_a_signal() {
     );
 }
 
+#[test]
+fn a_signal_after_the_time_limit_says_what_is_left_of_the_time() {
+    let dir = experiment("{hang: true}", "1");
+    let mut c = run_experiment(dir.path(), "x");
+    c.args(["--time-limit", "1"]);
+    let mut child = c.spawn().unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("the time limit of 1 seconds is reached") {
+        line.clear();
+        assert_ne!(err.read_line(&mut line).unwrap(), 0);
+    }
+    assert!(line.contains("have 10 seconds"), "{line}");
+    std::thread::sleep(Duration::from_secs(3));
+    signal(child.id(), "-TERM");
+    line.clear();
+    err.read_line(&mut line).unwrap();
+    signal(child.id(), "-TERM");
+    assert_eq!(child.wait().unwrap().code(), Some(130), "{line}");
+    let left = line.split_once("in progress have ").unwrap().1;
+    let left: u64 = left.split(' ').next().unwrap().parse().unwrap();
+    assert!((1..=7).contains(&left), "{line}");
+}
+
 /// An experiment that waits for the content of `models.yaml`, and the pipe to write that to.
 fn loading_experiment(dir: &Path) -> (Child, std::fs::File) {
     let models = dir.join("models.yaml");
@@ -1176,7 +1200,10 @@ fn a_second_signal_while_the_files_are_loading_ends_the_process() {
     let mut line = String::new();
     // By then it waits for the second one.
     err.read_line(&mut line).unwrap();
-    assert!(line.contains("press Ctrl-C again"), "{line}");
+    assert!(
+        line.contains("a second signal ends it at once, without a report"),
+        "{line}"
+    );
     signal(child.id(), "-INT");
     let started = Instant::now();
     let status = loop {
