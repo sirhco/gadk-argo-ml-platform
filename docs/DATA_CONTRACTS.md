@@ -206,6 +206,8 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 
 A local run follows a link with a visible name wherever it leads. `lab submit` refuses, with exit code 1, a file that a link takes from outside the team folder or from a hidden file or folder in it, so that neither leaves the laptop unseen. It also refuses a path whose `..` leads elsewhere through a link, and a file that is named in two ways, such as `Smoke.yaml` for `smoke.yaml`: in the pod, which has no links, these would be other files.
 
+For the same reason, `lab submit` refuses an agent file that the experiment loads (a variant's, a sub-agent or a workflow node, at any depth) when a link inside the agent folder leads to it, or when its name is written in another case than the file's own. The agent folder itself may be a link, and so may prompts, eval sets and other files that refer to nothing.
+
 The Job and the ConfigMap are removed 24 hours after the end; the files in the bucket stay.
 
 `lab submit`, `lab logs <job>` and `lab stop <job>` print the job's output and end with the exit code of the experiment, as above. Besides:

@@ -418,6 +418,25 @@ impl ExperimentPlan {
         }
         Ok(inputs)
     }
+
+    /// The agent files of the variants that are not where their name says, by that place, with where
+    /// they really are: a link leads there, or the disk ignores case. In a copy without links, such a
+    /// name, or what the file refers to, can be another file.
+    pub fn moved_agent_files(&self) -> Result<BTreeMap<PathBuf, PathBuf>, Error> {
+        // The agent folder itself may be a link.
+        let dir = self.agent_dir.canonicalize();
+        let dir = dir.map_err(|e| Problem::new(&self.agent_dir, e))?;
+        let mut moved = BTreeMap::new();
+        for variant in &self.variants {
+            for file in agent_files(&dir, &variant.file)? {
+                if file.place != file.real {
+                    let place = file.place.strip_prefix(&dir).unwrap_or(&file.place);
+                    moved.insert(self.agent_dir.join(place), file.real);
+                }
+            }
+        }
+        Ok(moved)
+    }
 }
 
 /// The conversations of an experiment. gadk's evaluator runs each one by itself, so that the
@@ -567,38 +586,70 @@ fn variant_options(agent_dir: &Path, v: &VariantEntry) -> Result<LoadOptions, Pr
     Ok(options)
 }
 
+/// An agent file that a variant loads, by one of its names.
+struct NamedFile {
+    /// The file or folder that names it.
+    by: PathBuf,
+    /// As it is written there.
+    name: PathBuf,
+    /// Where the name leads when no link is followed after `by`.
+    place: PathBuf,
+    /// Where it really is.
+    real: PathBuf,
+}
+
+/// The agent file `file` and all it refers to, each by every name it is given. gadk has loaded the
+/// files, so they can be read.
+fn agent_files(agent_dir: &Path, file: &Path) -> Result<Vec<NamedFile>, Problem> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    let root = agent_file(agent_dir, file)?;
+    let clean = |path: PathBuf| PathBuf::from(go_path_clean(&path.to_string_lossy()));
+    // gadk drops `x/..` from the path of the root file without following a link `x`.
+    let root = clean(root);
+    // Each with the file or folder that names it, its place, and the path gadk opens.
+    let mut open = vec![(
+        agent_dir.to_path_buf(),
+        file.to_path_buf(),
+        root.clone(),
+        root,
+    )];
+    while let Some((by, name, place, path)) = open.pop() {
+        let real = path.canonicalize().map_err(|e| Problem::new(&path, e))?;
+        if seen.insert(real.clone()) {
+            let data = std::fs::read(&path).map_err(|e| Problem::new(&path, e))?;
+            let config = unmarshal(&data).map_err(|e| Problem::new(&path, e))?;
+            for file in referred_files(&config) {
+                let dir = dir_of(&path);
+                let (target, _) = safe_subpath(dir, &file).map_err(|e| Problem::new(&path, e))?;
+                let place = clean(dir.join(&file));
+                open.push((path.clone(), file.into(), place, target));
+            }
+        }
+        found.push(NamedFile {
+            by,
+            name,
+            place,
+            real,
+        });
+    }
+    Ok(found)
+}
+
 /// Checks that the agent file `file` and all it refers to are among `inputs`, which has real paths.
-/// The written name is not enough: a reference is relative to where a link leads. gadk has loaded
-/// the files, so they can be read.
+/// The written name is not enough: a reference is relative to where a link leads.
 fn check_agent_files(
     agent_dir: &Path,
     file: &Path,
     inputs: &BTreeSet<PathBuf>,
 ) -> Result<(), Problem> {
-    let mut seen = BTreeSet::new();
-    let root = agent_file(agent_dir, file)?;
-    // gadk drops `x/..` from the path of the root file without following a link `x`.
-    let root = PathBuf::from(go_path_clean(&root.to_string_lossy()));
-    // Each with the file or folder that names it, and the path gadk opens.
-    let mut open = vec![(agent_dir.to_path_buf(), file.to_path_buf(), root)];
-    while let Some((by, file, path)) = open.pop() {
-        let refuse = |why| Problem::new(&by, format!("agent file {file:?}: {why}"));
-        if is_hidden(&file) {
+    for NamedFile { by, name, real, .. } in agent_files(agent_dir, file)? {
+        let refuse = |why| Problem::new(&by, format!("agent file {name:?}: {why}"));
+        if is_hidden(&name) {
             return Err(refuse(HIDDEN));
         }
-        let real = path.canonicalize().map_err(|e| Problem::new(&path, e))?;
         if !inputs.contains(&real) {
             return Err(refuse(NOT_AN_INPUT));
-        }
-        if !seen.insert(real) {
-            continue;
-        }
-        let data = std::fs::read(&path).map_err(|e| Problem::new(&path, e))?;
-        let config = unmarshal(&data).map_err(|e| Problem::new(&path, e))?;
-        for file in referred_files(&config) {
-            let (target, _) =
-                safe_subpath(dir_of(&path), &file).map_err(|e| Problem::new(&path, e))?;
-            open.push((path.clone(), file.into(), target));
         }
     }
     Ok(())

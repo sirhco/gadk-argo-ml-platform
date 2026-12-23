@@ -414,7 +414,7 @@ fn has_condition(job: &Value, kind: &str) -> bool {
     conditions.is_some_and(|c| c.iter().any(|c| c["type"] == kind && c["status"] == "True"))
 }
 
-fn is_being_deleted(object: &Value) -> bool {
+pub fn is_being_deleted(object: &Value) -> bool {
     !object["metadata"]["deletionTimestamp"].is_null()
 }
 

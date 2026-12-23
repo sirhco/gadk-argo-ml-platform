@@ -253,9 +253,9 @@ async fn try_to_remove(
                 Err(f) => Err(f),
             },
             // The follower has just looked, but since then time has passed.
-            Unwanted::CannotStart if problem.is_some() => match started(kube, name).await {
+            Unwanted::CannotStart if problem.is_some() => match left_alone(kube, name).await {
                 Ok(None) => delete(kube, name).await.map(Some),
-                started => started,
+                left => left,
             },
             Unwanted::WithoutFiles | Unwanted::CannotStart => delete(kube, name).await.map(Some),
         };
@@ -287,18 +287,33 @@ async fn delete(kube: &Kubectl, name: &str) -> Result<String, Failure> {
     }
 }
 
-/// What to say of a Job whose container has started, unless it is being deleted already.
-async fn started(kube: &Kubectl, name: &str) -> Result<Option<String>, Failure> {
+/// What to say of a Job that needs no other delete: it is being deleted, or its container has
+/// started.
+async fn left_alone(kube: &Kubectl, name: &str) -> Result<Option<String>, Failure> {
     let selector = format!("--selector={}={name}", job::JOB_NAME);
+    // Before the Job, whose deletion comes first: a pod that a delete ended is not taken for one
+    // that ended by itself.
     let pods = items(kube, &["get", "pods", &selector]).await?;
-    let Some(pod) = job::newest(pods.iter()).filter(|p| job::has_started(p)) else {
+    let job = match kube.json(&["get", "job", name]).await {
+        Err(f) if f.is_not_found() => return Ok(Some(format!("job {name} is deleted"))),
+        job => job?,
+    };
+    let pod = job::newest(pods.iter()).filter(|p| job::has_started(p));
+    if job::is_being_deleted(&job) {
+        let started = pod.map_or(
+            "",
+            |_| "; it had started, and if it stored a report, it is in the bucket",
+        );
+        return Ok(Some(format!("job {name} is being deleted{started}")));
+    }
+    // A pod that is deleted without its Job leaves the Job behind.
+    let Some(pod) = pod.filter(|p| !job::is_being_deleted(p)) else {
         return Ok(None);
     };
-    let status = job::status(&Value::Null, Some(pod), &[], Timestamp::now());
-    let now = match status.state {
-        State::Stopping => return Ok(None),
-        state if state.exit_code().is_some() => format!("has ended: {status}"),
-        _ => "goes on".to_owned(),
+    let status = job::status(&job, Some(pod), &[], Timestamp::now());
+    let now = match status.state.exit_code() {
+        Some(_) => format!("has ended: {status}"),
+        None => "goes on".to_owned(),
     };
     Ok(Some(format!(
         "job {name} has started after all and {now}; `lab logs {name}` follows it"

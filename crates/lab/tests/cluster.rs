@@ -1838,8 +1838,8 @@ fn link(target: &str, at: impl AsRef<Path>) {
     std::os::unix::fs::symlink(target, at).unwrap();
 }
 
-/// The hash of the inputs of a local run in `team`.
-fn local_hash(c: &Cluster, team: &Path) -> String {
+/// The run record of a local run in `team`.
+fn local_run(c: &Cluster, team: &Path) -> Value {
     let out = c
         .command(&["experiment", "my-bot", "first"])
         .current_dir(team)
@@ -1852,27 +1852,15 @@ fn local_hash(c: &Cluster, team: &Path) -> String {
     );
     let mut runs = std::fs::read_dir(team.join(".lab/reports/runs")).unwrap();
     let run = std::fs::read_to_string(runs.next().unwrap().unwrap().path()).unwrap();
-    let run: Value = serde_json::from_str(&run).unwrap();
-    run["inputs_sha256"].as_str().unwrap().to_owned()
+    serde_json::from_str(&run).unwrap()
 }
 
-#[test]
-fn what_is_sent_has_the_hash_of_a_local_run() {
+/// Submits, and fails unless a run of the files that the pod gets is a run of the team's: with the
+/// same inputs and the same models. Returns the folder with the pod's files.
+fn runs_as_locally(c: &Cluster) -> PathBuf {
     use base64::Engine as _;
-    let c = Cluster::new("");
-    // Links to visible files and folders of the team are sent as what they lead to, also in a team
-    // folder that is hidden and reached by a link.
-    let team = c.0.path().join(".teams/a");
-    std::fs::create_dir(c.0.path().join(".teams")).unwrap();
-    std::fs::rename(c.team(), &team).unwrap();
-    link(".teams/a", c.team());
-    std::fs::create_dir(team.join("shared")).unwrap();
-    std::fs::write(team.join("shared/notes.txt"), "notes").unwrap();
-    link("../../shared", team.join("agents/my-bot/more"));
-    link("smoke.yaml", team.join("agents/my-bot/evals/again.yaml"));
     let r = c.run(&["submit", "my-bot", "first", "--detach"]);
     assert_eq!(r.code, Some(0), "{}", r.err);
-
     let object = |n: u8| serde_json::from_str::<Value>(&c.read(&format!("created-{n}"))).unwrap();
     let (job, map) = (object(1), object(2));
     let pod = c.0.path().join("pod-files");
@@ -1886,8 +1874,227 @@ fn what_is_sent_has_the_hash_of_a_local_run() {
         let content = base64::engine::general_purpose::STANDARD.decode(content);
         std::fs::write(path, content.unwrap()).unwrap();
     }
+    let (there, here) = (local_run(c, &pod), local_run(c, &c.team()));
+    for key in ["inputs_sha256", "variants", "judge", "simulator"] {
+        assert_eq!(there[key], here[key], "{key}");
+    }
+    pod
+}
+
+#[test]
+fn what_is_sent_has_the_hash_of_a_local_run() {
+    let c = Cluster::new("");
+    // Links to visible files and folders of the team are sent as what they lead to, also in a team
+    // folder that is hidden and reached by a link.
+    let team = c.0.path().join(".teams/a");
+    std::fs::create_dir(c.0.path().join(".teams")).unwrap();
+    std::fs::rename(c.team(), &team).unwrap();
+    link(".teams/a", c.team());
+    std::fs::create_dir(team.join("shared")).unwrap();
+    std::fs::write(team.join("shared/notes.txt"), "notes").unwrap();
+    link("../../shared", team.join("agents/my-bot/more"));
+    link("smoke.yaml", team.join("agents/my-bot/evals/again.yaml"));
+    let pod = runs_as_locally(&c);
     assert!(pod.join("agents/my-bot/more/notes.txt").is_file());
-    assert_eq!(local_hash(&c, &pod), local_hash(&c, &team));
+}
+
+/// Adds to the team the model `other`, and the agent folders `lib` and `parts`: the first has the
+/// agents `a`, which uses `helper.yaml` beside it, and `helper`. In `parts`, `helper` has the model
+/// `other`.
+fn with_parts(team: &Path) {
+    let models = std::fs::read_to_string(team.join("models.yaml")).unwrap();
+    let other = "  other: {provider: fake, model: other, price: {input: 1, output: 1}, replies: [{text: hi}]}\n";
+    std::fs::write(team.join("models.yaml"), format!("{models}{other}")).unwrap();
+    let agent = team.join("agents/my-bot");
+    for folder in ["lib", "parts"] {
+        std::fs::create_dir(agent.join(folder)).unwrap();
+    }
+    for (file, content) in [
+        (
+            "lib/a.yaml",
+            format!("name: a\n{DEMO}{}", uses("helper.yaml")),
+        ),
+        ("lib/helper.yaml", format!("name: helper\n{DEMO}")),
+        (
+            "parts/helper.yaml",
+            "name: helper\nmodel: other\ninstruction: Help.\n".to_owned(),
+        ),
+    ] {
+        std::fs::write(agent.join(file), content).unwrap();
+    }
+}
+
+const DEMO: &str = "model: demo\ninstruction: Help.\n";
+
+fn uses(file: &str) -> String {
+    format!("sub_agents: [{{config_path: {file}}}]\n")
+}
+
+/// Makes `file` of the agent folder the root agent that uses `other`.
+fn root(team: &Path, file: &str, other: &str) {
+    let content = format!("name: my_bot\n{DEMO}{}", uses(other));
+    let agent = team.join("agents/my-bot");
+    std::fs::write(agent.join(file), content).unwrap();
+    variants(team, "{name: a}");
+}
+
+/// Makes `first` an experiment with this variant and one of the same agent file.
+fn variants(team: &Path, first: &str) {
+    let second = first.replace("name: a", "name: b");
+    let experiment =
+        format!("set: ../evals/smoke.yaml\nmax_cost_usd: 1\nvariants: [{first}, {second}]\n");
+    let path = team.join("agents/my-bot/experiments/first.yaml");
+    std::fs::write(path, experiment).unwrap();
+}
+
+#[test]
+fn an_agent_file_behind_a_link_is_not_sent() {
+    type Change = fn(&Path, &Path);
+    let cases: [(&str, &str, &str, Change); 8] = [
+        ("a link", "parts/a.yaml", "lib/a.yaml", |team, agent| {
+            root(team, "agent.yaml", "parts/a.yaml");
+            link("../lib/a.yaml", agent.join("parts/a.yaml"));
+        }),
+        ("a chain", "parts/a.yaml", "lib/a.yaml", |team, agent| {
+            root(team, "agent.yaml", "parts/a.yaml");
+            link("b.yaml", agent.join("parts/a.yaml"));
+            link("../lib/a.yaml", agent.join("parts/b.yaml"));
+        }),
+        ("a folder", "more/a.yaml", "lib/a.yaml", |team, agent| {
+            root(team, "agent.yaml", "more/a.yaml");
+            link("lib", agent.join("more"));
+        }),
+        (
+            "below",
+            "lib/helper.yaml",
+            "lib/deep/helper.yaml",
+            |team, agent| {
+                root(team, "agent.yaml", "lib/a.yaml");
+                std::fs::create_dir(agent.join("lib/deep")).unwrap();
+                let from = agent.join("lib/helper.yaml");
+                std::fs::rename(from, agent.join("lib/deep/helper.yaml")).unwrap();
+                link("deep/helper.yaml", agent.join("lib/helper.yaml"));
+            },
+        ),
+        ("a node", "parts/a.yaml", "lib/a.yaml", |team, agent| {
+            let flow = "name: my_bot\nagent_class: Workflow\nedges: [[START, one.yaml], [one.yaml, {x: parts/a.yaml}]]\n";
+            std::fs::write(agent.join("agent.yaml"), flow).unwrap();
+            std::fs::write(agent.join("one.yaml"), format!("name: one\n{DEMO}")).unwrap();
+            variants(team, "{name: a}");
+            let path = agent.join("experiments/first.yaml");
+            let experiment = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, format!("{experiment}judge: demo\n")).unwrap();
+            link("../lib/a.yaml", agent.join("parts/a.yaml"));
+        }),
+        ("a variant", "alt.yaml", "lib/alt.yaml", |team, agent| {
+            root(team, "lib/alt.yaml", "helper.yaml");
+            std::fs::write(agent.join("helper.yaml"), format!("name: h\n{DEMO}")).unwrap();
+            link("lib/alt.yaml", agent.join("alt.yaml"));
+            variants(team, "{name: a, agent: alt.yaml}");
+        }),
+        ("the root", "agent.yaml", "lib/root.yaml", |team, agent| {
+            root(team, "lib/root.yaml", "lib/a.yaml");
+            std::fs::remove_file(agent.join("agent.yaml")).unwrap();
+            link("lib/root.yaml", agent.join("agent.yaml"));
+        }),
+        ("both names", "b.yaml", "lib/helper.yaml", |team, agent| {
+            // The file is also used by its own name, and first.
+            let two = "sub_agents: [{config_path: b.yaml}, {config_path: c.yaml}]\n";
+            root(team, "agent.yaml", "lib/helper.yaml");
+            let own = std::fs::read_to_string(agent.join("agent.yaml")).unwrap();
+            std::fs::write(agent.join("own.yaml"), own).unwrap();
+            let linked = format!("name: my_bot\n{DEMO}{two}");
+            std::fs::write(agent.join("linked.yaml"), linked).unwrap();
+            std::fs::write(agent.join("c.yaml"), format!("name: c\n{DEMO}")).unwrap();
+            link("lib/helper.yaml", agent.join("b.yaml"));
+            let path = agent.join("experiments/first.yaml");
+            let experiment = "set: ../evals/smoke.yaml\nmax_cost_usd: 1\nvariants: [{name: a, agent: own.yaml}, {name: b, agent: linked.yaml}]\n";
+            std::fs::write(path, experiment).unwrap();
+        }),
+    ];
+    for (case, written, leads_to, change) in cases {
+        let err = refused(|team| {
+            with_parts(team);
+            change(team, &team.join("agents/my-bot"));
+            // Without the rule for the cluster, it is a good experiment.
+            let c = Cluster::new("");
+            local_run(&c, team);
+        });
+        let line = format!("agents/my-bot/{written}: ");
+        let lines: Vec<_> = err.lines().filter(|l| l.contains(": leads to ")).collect();
+        assert_eq!(lines.len(), 1, "{case}: {err}");
+        assert!(lines[0].contains(&line), "{case}: {err}");
+        for part in [
+            &format!("agents/my-bot/{leads_to}, "),
+            "put the file itself in the agent folder",
+        ] {
+            assert!(lines[0].contains(part), "{case}: no {part}: {err}");
+        }
+    }
+}
+
+#[test]
+fn other_links_run_in_the_cluster_as_locally() {
+    let c = Cluster::new("");
+    let team = c.team();
+    with_parts(&team);
+    root(&team, "agent.yaml", "./parts/../lib/a.yaml");
+    // The agent folder, the folder of all agents and the team folder are links, and so are files
+    // that refer to nothing.
+    let agent = team.join("agents/my-bot");
+    std::fs::create_dir(agent.join("texts")).unwrap();
+    for (file, text) in [
+        ("prompts/main.yaml", "main.txt"),
+        ("evals/smoke.yaml", "set.txt"),
+    ] {
+        std::fs::rename(agent.join(file), agent.join("texts").join(text)).unwrap();
+        link(&format!("../texts/{text}"), agent.join(file));
+    }
+    link("../../models.yaml", agent.join("notes.yaml"));
+    // Nothing uses this one.
+    link("../lib/a.yaml", agent.join("parts/unused.yaml"));
+    let bots = team.join("bots");
+    std::fs::rename(team.join("agents"), &bots).unwrap();
+    std::fs::rename(bots.join("my-bot"), bots.join("real")).unwrap();
+    link("real", bots.join("my-bot"));
+    link("bots", team.join("agents"));
+    std::fs::rename(&team, c.0.path().join("real-team")).unwrap();
+    link("real-team", &team);
+    let pod = runs_as_locally(&c);
+    assert!(!pod.join("agents").is_symlink());
+}
+
+#[test]
+fn an_agent_file_named_in_another_case_is_not_sent() {
+    for (variant, file, written) in [
+        ("{name: a, agent: Alt.yaml}", "alt.yaml", "Alt.yaml"),
+        ("{name: a}", "agent.yaml", "Lib/a.yaml"),
+    ] {
+        let err = refused(|team| {
+            with_parts(team);
+            root(team, file, "Lib/a.yaml");
+            if file == "alt.yaml" {
+                root(team, file, "lib/a.yaml");
+            }
+            variants(team, variant);
+        });
+        // Where case counts, there is no such file.
+        assert!(err.contains(written), "{err}");
+        let ignores_case = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("cargo.TOML")
+            .exists();
+        if ignores_case {
+            let own = format!(
+                "agents/my-bot/{}, ",
+                if file == "alt.yaml" {
+                    file
+                } else {
+                    "lib/a.yaml"
+                }
+            );
+            assert!(err.contains(&own) && err.contains("its own name"), "{err}");
+        }
+    }
 }
 
 #[test]
@@ -2042,6 +2249,59 @@ fn a_job_that_starts_before_it_is_deleted_goes_on() {
         assert!(r.err.contains(says), "{says}: {}", r.err);
         if deletes == 1 {
             assert!(r.err.contains("`lab logs my-bot-first-"), "{}", r.err);
+        }
+    }
+}
+
+#[test]
+fn a_job_that_is_being_deleted_is_not_said_to_have_ended() {
+    // The first delete arrives, but its answer is lost.
+    let deleted = |mut object: Value| {
+        object["metadata"]["deletionTimestamp"] = json!(LONG_AGO);
+        object
+    };
+    let is_started = "had started";
+    for (case, job_later, pod_later, deletes, says) in [
+        (
+            "both",
+            Some(deleted(job())),
+            deleted(ended(4, "Error")),
+            1,
+            is_started,
+        ),
+        ("the job", Some(deleted(job())), running(), 1, is_started),
+        (
+            "not started",
+            Some(deleted(job())),
+            deleted(waiting()),
+            1,
+            "being deleted",
+        ),
+        // Without its Job, the pod has nobody to keep it.
+        ("no job", None, deleted(ended(4, "Error")), 1, " is deleted"),
+        // The Job must go too.
+        (
+            "the pod",
+            Some(job()),
+            deleted(ended(4, "Error")),
+            2,
+            " is deleted",
+        ),
+    ] {
+        let c = Cluster::new(
+            r#"case " $* " in *" delete "*) if [ "$(count delete)" = 1 ]; then cp later pod; rm job; [ ! -f job-later ] || cp job-later job; offline; fi ;; esac"#,
+        );
+        without_image(&c);
+        c.write("later", pod_later);
+        if let Some(job) = job_later {
+            c.write("job-later", job);
+        }
+        let r = c.run(&SUBMIT);
+        assert_eq!(r.code, Some(2), "{case}: {}", r.err);
+        assert_eq!(c.calls("delete"), deletes, "{case}: {}", r.err);
+        assert!(r.err.contains(says), "{case}: {}", r.err);
+        for wrong in ["has ended", "goes on", "lab logs"] {
+            assert!(!r.err.contains(wrong), "{case}: {}", r.err);
         }
     }
 }

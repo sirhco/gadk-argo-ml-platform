@@ -93,6 +93,15 @@ async fn read(root: &Path, agent: &str, experiment: &str) -> Result<(TeamFiles, 
             ));
         }
     }
+    // What an agent file refers to is looked for where a link leads, and in the pod where it is
+    // written. Both can exist and differ.
+    for (path, real) in plan.moved_agent_files()? {
+        refused.insert(format!(
+            "{}: leads to {}, and in the pod, which has no links, an agent file can then use others than here; put the file itself in the agent folder, and refer to it by its own name",
+            path.display(),
+            real.display()
+        ));
+    }
     if !refused.is_empty() {
         let list = refused.into_iter().collect::<Vec<_>>().join("\n");
         return Err(Error::Setup(format!(
