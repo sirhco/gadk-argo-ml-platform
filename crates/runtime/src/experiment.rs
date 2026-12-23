@@ -46,6 +46,8 @@ pub struct ExperimentPlan {
     judge: String,
     simulator: String,
     prices: BTreeMap<String, ModelPrice>,
+    /// Every `tools.yaml` name that a variant uses.
+    tools: BTreeSet<String>,
     variants: Vec<LoadOptions>,
     /// The files read by now, for the hash.
     inputs: Inputs,
@@ -129,6 +131,7 @@ impl ExperimentPlan {
         let mut problems = Problems::default();
         let mut variants = Vec::new();
         let mut used = BTreeSet::new();
+        let mut tools_used = BTreeSet::new();
         for (i, entry) in file.variants.iter().enumerate() {
             let at = |e: &dyn std::fmt::Display| format!("variants[{i}] ({}): {e}", entry.name);
             let options = match variant_options(agent_dir, entry) {
@@ -144,6 +147,7 @@ impl ExperimentPlan {
                         problems.push(path, at(&e));
                     }
                     used.extend(b.models);
+                    tools_used.extend(b.tools);
                     variants.push(options);
                 }
                 Err(Error::Invalid(p)) => {
@@ -201,6 +205,7 @@ impl ExperimentPlan {
             judge,
             simulator,
             prices,
+            tools: tools_used,
             variants,
             inputs,
         })
@@ -213,6 +218,16 @@ impl ExperimentPlan {
 
     pub fn max_cost_usd(&self) -> f64 {
         self.file.max_cost_usd
+    }
+
+    /// The environment variables with the keys that the experiment's models and tools need.
+    pub fn env_names(&self, team: &Team) -> BTreeSet<String> {
+        let models = self
+            .prices
+            .keys()
+            .filter_map(|m| team.models.entry(m)?.key_env());
+        let tools = self.tools.iter().filter_map(|t| team.tools.bearer_env(t));
+        models.chain(tools).map(str::to_owned).collect()
     }
 
     /// Runs every variant and stores the report and its run record in `out`.

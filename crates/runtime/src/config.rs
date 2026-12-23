@@ -175,6 +175,14 @@ pub struct ModelEntry {
     pub replies: Vec<FakeReply>,
 }
 
+impl ModelEntry {
+    /// The environment variable with this model's API key.
+    pub fn key_env(&self) -> Option<&str> {
+        let default = (self.provider == Provider::Openai).then_some("OPENAI_API_KEY");
+        self.api_key_env.as_deref().or(default)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FakeReply {

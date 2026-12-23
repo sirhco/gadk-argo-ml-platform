@@ -31,7 +31,7 @@ use crate::error::{Error, Problem, Problems};
 use crate::experiment::{ExperimentPlan, experiment_name, missing_price};
 use crate::inputs::leads_back;
 use crate::models::{ModelCatalog, ModelOptions};
-use crate::tools::{ALLOWED_TOOLS, EndpointKind, ToolCatalog};
+use crate::tools::{ALLOWED_TOOLS, EndpointKind, ToolCatalog, UsedTools};
 
 type FoundTool = (Option<Arc<dyn Tool>>, Option<Arc<dyn Toolset>>);
 
@@ -89,7 +89,7 @@ impl TeamNames {
         let remote_tools = match ToolsFile::load(tools) {
             Ok(file) => {
                 let catalog = ToolCatalog::new(file, dir_of(tools).to_path_buf(), env.clone());
-                Arc::new(catalog).factory(EndpointKind::Live, true)
+                Arc::new(catalog).factory(EndpointKind::Live, true, UsedTools::default())
             }
             Err(_) => any_tool()?,
         };
@@ -561,7 +561,7 @@ fn any_tool() -> Result<ToolsetFactory, Error> {
         PathBuf::new(),
         Arc::new(MapEnv::default()),
     );
-    let factory = Arc::new(catalog).factory(EndpointKind::Live, true);
+    let factory = Arc::new(catalog).factory(EndpointKind::Live, true, UsedTools::default());
     Ok(Arc::new(move |registry, ctx, _| {
         let args = GoMap::from([("endpoint".to_owned(), GoValue::String("any".to_owned()))]);
         factory(registry, ctx, Some(args))

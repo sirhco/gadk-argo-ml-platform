@@ -198,7 +198,7 @@ impl ModelCatalog {
 
     /// A custom `base_url` speaks Chat Completions, which most compatible servers implement.
     fn openai_config(&self, e: &ModelEntry) -> Result<gadk_openai::ClientConfig, String> {
-        let key = e.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
+        let key = e.key_env().unwrap_or_default();
         let api_key = self
             .env
             .var(key)

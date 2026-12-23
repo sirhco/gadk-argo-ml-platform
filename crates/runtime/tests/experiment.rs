@@ -912,3 +912,84 @@ async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
     let text = std::fs::read_to_string(out.join("runs").join(&o.record.report)).unwrap();
     assert!(text.contains("\"interrupted\": true"), "{text}");
 }
+
+#[tokio::test]
+async fn only_the_keys_of_used_models_and_tools_are_needed() {
+    let price = "price: {input: 1, output: 1}";
+    let t = team(
+        &format!(
+            "models:\n  main: {{provider: openai, model: m, {price}, fallback: spare}}\n  \
+             spare: {{provider: openai, model: m, base_url: 'http://x/v1', api_key_env: SPARE_KEY, {price}}}\n  \
+             judge: {{provider: openai, model: m, api_key_env: JUDGE_KEY, {price}}}\n  \
+             user: {{provider: openai, model: m, api_key_env: USER_KEY, {price}}}\n  \
+             fake: {{provider: fake, model: m, {price}}}\n  \
+             unused: {{provider: openai, model: m, api_key_env: UNUSED_KEY, {price}}}\n"
+        ),
+        "max_cost_usd: 1\njudge: judge\nsimulator: user\nvariants: [{name: a}, {name: b, model: fake}]\n",
+    );
+    let tool = |name: &str| {
+        format!(
+            "  {name}: {{type: mcp, endpoints: {{live: 'http://x', test: 'http://x'}}, auth: {{bearer_env: {}_TOKEN}}}}\n",
+            name.to_uppercase()
+        )
+    };
+    t.write(
+        "tools.yaml",
+        &format!("tools:\n{}{}", tool("used"), tool("idle")),
+    );
+    t.write(
+        "agents/bot/agent.yaml",
+        &format!(
+            "{}tools: [{{name: RemoteTool, args: {{endpoint: used}}}}]\n",
+            common::AGENT
+        ),
+    );
+    let names = plan(&t).await.unwrap().env_names(&t.team());
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "JUDGE_KEY",
+            "OPENAI_API_KEY",
+            "SPARE_KEY",
+            "USED_TOKEN",
+            "USER_KEY"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_keys_of_every_variant_and_sub_agent_are_needed() {
+    let t = team(
+        &main_model(""),
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b, agent: alt.yaml}]\n",
+    );
+    let endpoints = "type: mcp, endpoints: {live: 'http://x', test: 'http://x'}";
+    t.write(
+        "tools.yaml",
+        &format!(
+            "tools:\n  one: {{{endpoints}, auth: {{bearer_env: ONE}}}}\n  \
+             two: {{{endpoints}, auth: {{bearer_env: TWO}}}}\n  open: {{{endpoints}}}\n"
+        ),
+    );
+    let remote = |name: &str| format!("{{name: RemoteTool, args: {{endpoint: {name}}}}}");
+    let agent = common::AGENT;
+    t.write(
+        "agents/bot/agent.yaml",
+        &format!("{agent}tools: [{}, {}]\n", remote("one"), remote("open")),
+    );
+    t.write(
+        "agents/bot/alt.yaml",
+        &format!("{agent}sub_agents: [{{config_path: sub.yaml}}]\n"),
+    );
+    t.write(
+        "agents/bot/sub.yaml",
+        &format!(
+            "name: sub\nmodel: main\ninstruction: Hi.\ntools: [{}]\n",
+            remote("two")
+        ),
+    );
+    let names = plan(&t).await.unwrap().env_names(&t.team());
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    assert_eq!(names, ["ONE", "TWO"]);
+}
