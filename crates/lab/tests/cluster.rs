@@ -391,8 +391,8 @@ fn a_cluster_that_refuses_is_a_setup_error() {
     let r = c.run(&["jobs"]);
     assert_eq!(r.code, Some(1));
     assert!(r.err.contains("You must be logged in"), "{}", r.err);
-    std::fs::remove_file(c.0.path().join("kubectl")).unwrap();
-    let r = c.run(&["jobs"]);
+    // The machine can have a real kubectl in /usr/bin, so the PATH is only a folder without one.
+    let r = c.finish(c.command(&["jobs"]).env("PATH", c.team()).spawn().unwrap());
     assert_eq!(r.code, Some(1));
     assert!(r.err.contains("kubectl is not on the PATH"), "{}", r.err);
 }
