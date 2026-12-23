@@ -18,7 +18,14 @@ node=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc
 registry=registry:3@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04
 gcs=fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef
 
-name="lab-test-$$"
+# Unique, so that runs do not use each other's cluster, registry or image.
+name="lab-test-$$-$RANDOM"
+# Before cleanup is set up, which removes only what this run made.
+taken=$(docker ps --all --quiet --filter "name=$name")
+if [ -n "$taken" ]; then
+  echo "cluster test: there are containers named $name already" >&2
+  exit 1
+fi
 work=$(mktemp -d)
 export KUBECONFIG="$work/kubeconfig" KUBECACHEDIR="$work/kube-cache" KUBERC=off
 built=
@@ -90,7 +97,8 @@ start prepare_cluster
 start prepare_image
 start prepare_lab
 join "${pids[@]}"
-pids=()
+# The process groups are gone, and others can get their IDs.
+pids=() started=
 export PATH="$work/bin:$PATH"
 admin=(kubectl --context "kind-$name")
 docker network connect kind "$name-registry"
@@ -211,7 +219,7 @@ until_true() { # <what> <command>
   done
   fail "waited too long: $what"
 }
-state_is() { # <folder> <job> <state>
+state_is() { # <folder> <job> <state, or other text in its line>
   (cd "$work/$1" && lab jobs 2>/dev/null) | grep -F -- "$2" | grep -qF -- "$3"
 }
 missing() { # <namespace> <kind/name>
@@ -230,6 +238,8 @@ follows_to_the_end() {
   expect 0 logs team-a logs "$job"
   contains logs.out "report: gs://"
   state_is team-a "$job" "done" || fail "lab jobs does not show the finished job"
+  # Step 5 looks for this name.
+  state_is team-a "$job" ada-lovelace || fail "lab jobs does not show who ran the job"
   expect 1 stop-finished team-a stop "$job"
   # The same files give the same hash as here.
   expect 0 local team-a experiment support-bot offline --out "$work/local"
@@ -250,8 +260,11 @@ stops_at_its_budget() {
   expect 3 budget team-a submit support-bot budget
   local job
   job=$(head -n 1 "$work/budget.out")
-  [ "$("${admin[@]}" --namespace team-a get pods --selector "batch.kubernetes.io/job-name=$job" --output name | wc -l | tr -d ' ')" = 1 ] ||
-    fail "a job that failed has more than one pod"
+  local pods=("${admin[@]}" --namespace team-a get pods --selector "batch.kubernetes.io/job-name=$job" --output name)
+  # A Job that tries again gets this condition only after its last try. Its second pod comes after 10 seconds.
+  "${admin[@]}" --namespace team-a wait --for=condition=Failed "job/$job" --timeout=60s >/dev/null ||
+    { "${pods[@]}" >&2; fail "a job that failed once has not ended; it has the pods above"; }
+  [ "$("${pods[@]}" | wc -l | tr -d ' ')" = 1 ] || fail "a job that failed does not have exactly one pod"
 }
 stops_when_told() {
   # Kubernetes must not expand a `$` in arguments and settings.
@@ -299,16 +312,22 @@ cannot_start() { # <name> <folder> <experiment> <cause>
   contains "$1-stop.err" "nothing ran"
 }
 waits_for_room() {
+  local first follower second
   expect 0 first team-b submit support-bot slow --detach
   [ "$(wc -l <"$work/first.out" | tr -d ' ')" = 1 ] || fail "--detach prints more than the name"
-  until_true "the first job runs" state_is team-b "$(cat "$work/first.out")" running
+  first=$(cat "$work/first.out")
+  until_true "the first job runs" state_is team-b "$first" running
+  expect 4 first-logs team-b logs "$first" &
+  follower=$!
+  until_true "the first job is followed" grep -q "at most" "$work/first-logs.out"
   expect 0 second team-b submit support-bot offline &
-  local second=$!
+  second=$!
   until_true "the second waits" grep -q "waiting for room" "$work/second.err"
   expect 1 third team-b submit support-bot offline
   contains third.err "ask the operator"
-  expect 4 first-stop team-b stop "$(cat "$work/first.out")"
-  join "$second"
+  expect 4 first-stop team-b stop "$first"
+  join "$follower" "$second"
+  contains first-logs.out "report: gs://"
   contains second.err "state: done"
 }
 takes_many_files() {
@@ -342,6 +361,7 @@ start waits_for_room
 start takes_many_files
 start permissions
 join "${pids[@]}"
+started=
 
 # 5. Who ran it is nowhere in the bucket.
 mkdir "$work/bucket"
