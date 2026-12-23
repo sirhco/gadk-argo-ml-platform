@@ -41,6 +41,7 @@ gadk-platform = "0.6.1"
 gadk-prompts = "0.6.1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 async-trait = "0.1.92"
+base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"] }
 futures = "0.3.34"
 hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }

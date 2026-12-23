@@ -9,6 +9,7 @@ mod connection;
 pub mod cost;
 pub mod error;
 pub mod experiment;
+pub mod inputs;
 pub mod limits;
 pub mod metrics;
 pub mod models;

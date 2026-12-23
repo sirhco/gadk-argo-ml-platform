@@ -528,6 +528,63 @@ async fn the_hash_covers_every_input_and_no_output() {
 }
 
 #[tokio::test]
+async fn hidden_files_are_not_inputs() {
+    let t = team(
+        &main_model(""),
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    let inputs = async || plan(&t).await.unwrap().inputs(&t.team(), &[]).unwrap();
+    let before = inputs().await.sha256();
+    t.write("agents/bot/.env", "KEY=secret");
+    t.write("agents/bot/.idea/x.yaml", "secret");
+    let after = inputs().await;
+    assert_eq!(after.sha256(), before);
+    assert!(!after.to_json().contains("secret"));
+    // Not `..`, which the path of the eval set has.
+    let hidden = |p: &std::path::Path| {
+        let is_hidden = |c| matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.'));
+        p.components().any(is_hidden)
+    };
+    // The temporary folder itself can have a hidden name.
+    let own = |p: &std::path::Path| p.strip_prefix(t.dir.path()).unwrap().to_owned();
+    assert!(!after.files().any(|f| hidden(&own(&f.path))));
+}
+
+#[tokio::test]
+async fn an_experiment_that_needs_a_hidden_file_is_refused() {
+    let two = "max_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n";
+    let refused = async |t: &TeamDir, want: &str| {
+        let e = plan(t).await.err().unwrap();
+        assert_eq!(e.exit_code(), 1);
+        assert!(e.to_string().contains(want), "{want}: {e}");
+    };
+    for set in ["../evals/.s.yaml", "../.evals/s.yaml", ".././.evals/s.yaml"] {
+        let t = team(&main_model(""), two);
+        t.write("agents/bot/evals/.s.yaml", SET);
+        t.write("agents/bot/.evals/s.yaml", SET);
+        t.write(
+            "agents/bot/experiments/x.yaml",
+            &format!("set: {set}\n{two}"),
+        );
+        refused(&t, "set: a hidden file").await;
+    }
+    let t = team(
+        &main_model(""),
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b, agent: .alt.yaml}]\n",
+    );
+    t.write("agents/bot/.alt.yaml", common::AGENT);
+    refused(&t, "variants[1] (b)").await;
+
+    let t = team(&main_model(""), two);
+    t.write("specs/.orders.yaml", SPEC);
+    t.write(
+        "tools.yaml",
+        "tools:\n  orders: {type: openapi, spec: specs/.orders.yaml, endpoints: {live: 'http://localhost', test: 'http://localhost'}}\n",
+    );
+    refused(&t, "tools.orders.spec: a hidden file").await;
+}
+
+#[tokio::test]
 async fn an_output_that_cannot_be_written_is_refused_before_any_call() {
     let t = team(
         &main_model(""),

@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -20,16 +19,15 @@ use gadk_guard::ModelPrice;
 use gadk_prompts::Selector;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentBundle, LoadOptions, RootHeader, Team, agent_file};
 use crate::config::{ExperimentFile, Limits, ToolsFile, VariantEntry, dir_of};
 use crate::cost::{CostMeter, INTERRUPTED};
 use crate::error::{Error, Problem, Problems};
+use crate::inputs::{HIDDEN, Inputs, is_hidden};
 use crate::limits;
 use crate::models::ModelOptions;
-use crate::telemetry::hex;
 use crate::tools::EndpointKind;
 
 /// How many conversations run at the same time.
@@ -49,9 +47,6 @@ pub struct ExperimentPlan {
     /// The files read by now, for the hash.
     inputs: Inputs,
 }
-
-/// File contents by a name that does not depend on where the checkout is.
-type Inputs = BTreeMap<OsString, Vec<u8>>;
 
 /// Written beside each stored report, so a result can be traced to its inputs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,21 +97,26 @@ pub struct Outcome {
 impl ExperimentPlan {
     /// Loads and checks the experiment at `path`, contacting nothing.
     pub async fn load(agent_dir: &Path, team: &Team, path: &Path) -> Result<Self, Error> {
-        let mut inputs = Inputs::new();
-        for (name, path) in [
-            ("experiment", path),
-            ("models.yaml", &team.models_path),
-            ("tools.yaml", &team.tools_path),
-        ] {
-            inputs.insert(name.into(), read_input(path)?);
-        }
+        let mut inputs = Inputs::default();
+        inputs.add("experiment", path)?;
+        inputs.add("models.yaml", &team.models_path)?;
+        inputs.add("tools.yaml", &team.tools_path)?;
         let file = ExperimentFile::load(path)?;
         let name = experiment_name(path)?;
+        if is_hidden(&file.set) {
+            return Err(Problem::new(path, format!("set: {HIDDEN}")).into());
+        }
+        let tools = ToolsFile::load(&team.tools_path).map_err(Error::Invalid)?;
+        for (tool, entry) in &tools.tools {
+            if entry.spec.as_deref().is_some_and(is_hidden) {
+                let message = format!("tools.{tool}.spec: {HIDDEN}");
+                return Err(Problem::new(&team.tools_path, message).into());
+            }
+        }
         let set_path = dir_of(path).join(&file.set);
         let set = EvalSet::load(&set_path)
             .map_err(|e| Problem::new(path, format!("set: {}: {e}", file.set.display())))?;
-
-        inputs.insert("set".into(), read_input(&set_path)?);
+        inputs.add("set", &set_path)?;
 
         let mut problems = Problems::default();
         let mut variants = Vec::new();
@@ -227,7 +227,7 @@ impl ExperimentPlan {
             stop.clone(),
         ));
         let (git_commit, git_dirty, warnings) = git_state("git", &self.agent_dir);
-        let inputs_sha256 = self.hash_inputs(team, &written)?;
+        let inputs_sha256 = self.inputs(team, &written)?.sha256();
 
         // Every variant has these limits: they are the folder's.
         let mut limits = Limits::default();
@@ -342,26 +342,22 @@ impl ExperimentPlan {
         })
     }
 
-    /// Hashes names, lengths and contents, so that moving bytes between files changes the result.
-    /// Skips the folders in `written`.
-    fn hash_inputs(&self, team: &Team, written: &[PathBuf]) -> Result<String, Error> {
-        let mut files = self.inputs.clone();
-        collect_files(&self.agent_dir, Path::new("agent"), written, &mut files)?;
-        let tools_dir = dir_of(&team.tools_path);
+    /// Every file the experiment depends on, without the folders in `written`. The experiment, its
+    /// set and the team files are as they were when the plan was loaded.
+    pub fn inputs(&self, team: &Team, written: &[PathBuf]) -> Result<Inputs, Error> {
+        let mut inputs = self.inputs.clone();
+        inputs.add_folder("agent", &self.agent_dir, written)?;
         let tools = ToolsFile::load(&team.tools_path).map_err(Error::Invalid)?;
         for spec in tools.tools.values().filter_map(|t| t.spec.as_ref()) {
-            let mut name = OsString::from("tools/");
-            name.push(spec);
-            files.insert(name, read_input(&tools_dir.join(spec))?);
+            let name = spec
+                .to_str()
+                .ok_or_else(|| Problem::new(&team.tools_path, "spec: must be UTF-8"))?;
+            inputs.add(
+                format!("tools/{name}"),
+                &dir_of(&team.tools_path).join(spec),
+            )?;
         }
-        let mut hash = Sha256::new();
-        for (name, content) in files {
-            for bytes in [name.as_encoded_bytes(), &content] {
-                hash.update((bytes.len() as u64).to_be_bytes());
-                hash.update(bytes);
-            }
-        }
-        Ok(hex(&hash.finalize()))
+        Ok(inputs)
     }
 }
 
@@ -517,6 +513,12 @@ fn variant_options(agent_dir: &Path, v: &VariantEntry) -> Result<LoadOptions, Pr
     options.stand_ins = true;
     options.pin_prompts = true;
     if let Some(file) = &v.agent {
+        if is_hidden(file) {
+            return Err(Problem::new(
+                agent_dir,
+                format!("agent file {file:?}: {HIDDEN}"),
+            ));
+        }
         options.file.clone_from(file);
     }
     options.root_model.clone_from(&v.model);
@@ -577,32 +579,6 @@ fn git_state(program: &str, dir: &Path) -> (Option<String>, Option<bool>, Vec<St
         .filter(|e| !e.contains("not a git repository (or any"))
         .map(|e| format!("the Git state is not recorded in full: {e}"));
     (commit.ok(), dirty.ok(), warnings.into_iter().collect())
-}
-
-fn read_input(path: &Path) -> Result<Vec<u8>, Problem> {
-    std::fs::read(path).map_err(|e| Problem::new(path, e))
-}
-
-fn collect_files(dir: &Path, name: &Path, skip: &[PathBuf], out: &mut Inputs) -> Result<(), Error> {
-    let real = dir.canonicalize().map_err(|e| Problem::new(dir, e))?;
-    if skip.contains(&real) {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir).map_err(|e| Problem::new(dir, e))? {
-        let entry = entry.map_err(|e| Problem::new(dir, e))?;
-        // The copies in a Kubernetes ConfigMap volume. Their names change with every update, and the
-        // links beside them lead to the files in use.
-        if entry.file_name().as_encoded_bytes().starts_with(b"..") {
-            continue;
-        }
-        let (path, name) = (entry.path(), name.join(entry.file_name()));
-        if path.is_dir() {
-            collect_files(&path, &name, skip, out)?;
-        } else {
-            out.insert(name.into_os_string(), read_input(&path)?);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

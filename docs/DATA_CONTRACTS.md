@@ -134,6 +134,8 @@ In agent files:
 
 A variant has a `name` and any of `model` (the root agent's), `prompt: { version, name }` (default: the root agent's prompt) and `agent` (another agent file, relative to the agent folder and inside it: no absolute path, no `..`, no link that leads out).
 
+`set`, a variant's `agent` and the `spec` of a tool may not name a hidden file, one with a part that starts with `.` (`.` and `..` themselves do not count).
+
 In an experiment every prompt, sub-agents' included, stays at the version its `production` label has at the start, or the version the variant sets. Rollouts do not apply.
 
 ## 3. Experiment output
@@ -171,7 +173,7 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 | `judge`, `simulator` | The models that grade and play the user: `provider` and `model` by `models.yaml` name, fallbacks included |
 | `variants` | For each variant its `name`, `agent_file`, `prompts` (the version of each) and `models` (as for `judge`) |
 
-`inputs_sha256` covers the experiment file and its eval set, wherever they are, every file in the agent folder except entries whose name starts with `..`, `models.yaml`, `tools.yaml` and the OpenAPI documents it names. It does not depend on where the checkout is. It leaves out `experiments/` and `runs/` in the output folder, also when that is in the agent folder.
+`inputs_sha256` covers the experiment file and its eval set, wherever they are, every file in the agent folder except entries whose name starts with `.`, `models.yaml`, `tools.yaml` and the OpenAPI documents it names. It does not depend on where the checkout is. It leaves out `experiments/` and `runs/` in the output folder, also when that is in the agent folder.
 
 ## 4. Telemetry
 
