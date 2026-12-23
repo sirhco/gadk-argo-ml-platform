@@ -1,5 +1,6 @@
 //! Where an experiment's report, run record and inputs go: a folder or a bucket.
 
+use std::collections::BTreeSet;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,7 +19,8 @@ const REPORTS: &str = "experiments";
 const RUNS: &str = "runs";
 const INPUTS: &str = "inputs";
 
-/// How long uploads are tried, requests in progress included. A stopped pod has 60 seconds in all.
+/// How long uploads are tried, requests in progress included. A stopped pod has 60 seconds in all: 10
+/// for model calls or the inputs, these 30 for the results, and 5 for telemetry.
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(8);
@@ -67,8 +69,8 @@ impl Output {
         })
     }
 
-    /// Tries uploads for `limit`, with `pause` after the first failure and twice as long after each
-    /// other one.
+    /// Tries uploads for `limit`, each for at most half of it, with `pause` after the first failure
+    /// and twice as long after each other one.
     #[must_use]
     pub fn with_retry(self, limit: Duration, pause: Duration) -> Self {
         Self {
@@ -88,15 +90,30 @@ impl Output {
     }
 
     /// Stores a copy of the inputs in a bucket and returns its name. A folder gets none, because the
-    /// files are beside it. On GKE a new pod can sign in only after a few seconds.
+    /// files are beside it. On GKE a new pod can sign in only after a few seconds. Gives up when
+    /// `interrupted` is over.
     pub(crate) async fn put_inputs(
         &self,
         experiment: &str,
         inputs: &Inputs,
+        interrupted: impl Future<Output = ()>,
     ) -> Result<Option<String>, Error> {
         if !self.in_bucket {
             return Ok(None);
         }
+        let stored = tokio::select! {
+            stored = self.upload_inputs(experiment, inputs) => stored,
+            () = interrupted => Err("interrupted".to_owned()),
+        };
+        stored.map(Some).map_err(|e| {
+            Error::Setup(format!(
+                "output {}: storing the inputs: {e}; nothing was run",
+                self.out.display()
+            ))
+        })
+    }
+
+    async fn upload_inputs(&self, experiment: &str, inputs: &Inputs) -> Result<String, String> {
         let json = inputs.to_json();
         let mut retry = Retry::new(self);
         loop {
@@ -105,20 +122,18 @@ impl Output {
             let name = format!("{experiment}-{time}-{}.json", random_hex());
             let path = format!("{INPUTS}/{name}");
             let Err(e) = retry.attempt(self.create(&path, &json)).await else {
-                return Ok(Some(name));
+                return Ok(name);
             };
             if !retry.pause().await {
-                return Err(Error::Setup(format!(
-                    "output {}: storing the inputs: {e}; nothing was run",
-                    self.out.display()
-                )));
+                return Err(e);
             }
         }
     }
 
     /// Stores the report and its run record, and names the report in both. Each retry stores both
     /// again under a new time: an account that may only create objects can get the same refusal for
-    /// a name that is taken as for a missing permission.
+    /// a name that is taken as for a missing permission. An upload that failed may still have stored
+    /// its file, so the error names what to look for.
     pub(crate) async fn put(
         &self,
         report: &mut ExperimentReport,
@@ -135,7 +150,11 @@ impl Output {
         }
         let mut retry = Retry::new(self);
         let mut stored = None;
+        let mut tried = BTreeSet::new();
         loop {
+            // gadk's name for the report starts like this.
+            let time = report.generated_at.strftime("%Y%m%dT%H%M%SZ");
+            tried.insert(self.address(&format!("{}-{time}", report.name)));
             let pair = async {
                 let put = self.store.put_experiment(report).await;
                 record.report = put.map_err(|e| e.to_string())?;
@@ -148,16 +167,21 @@ impl Output {
                 return Ok(());
             };
             if !retry.pause().await {
-                return Err(Error::Runtime(match stored {
+                let failed = match stored {
                     Some(name) => format!(
-                        "the report is stored as {}, but not its run record: {e}",
+                        "the report is stored as {}, but storing its run record failed",
                         self.address(&name)
                     ),
-                    None => format!(
-                        "the report could not be stored in {}, so the results are lost: {e}",
-                        self.out.display()
-                    ),
-                }));
+                    None => "storing the report failed".to_owned(),
+                };
+                let tried: Vec<_> = tried.into_iter().collect();
+                return Err(Error::Runtime(format!(
+                    "{failed}: {e}. What failed may still be in the bucket, because an upload can \
+                     succeed without an answer. Before you run this again, look for reports that \
+                     start with {}, and for run records with the same names in {}",
+                    tried.join(" or "),
+                    self.out.join(RUNS).display()
+                )));
             }
             report.generated_at = Timestamp::now();
         }
@@ -186,6 +210,8 @@ pub fn random_hex() -> String {
 /// The time left for one thing to store.
 struct Retry {
     deadline: Instant,
+    /// How long one attempt may take, so that one that hangs leaves time for another.
+    longest: Duration,
     pause: Duration,
 }
 
@@ -193,6 +219,7 @@ impl Retry {
     fn new(output: &Output) -> Self {
         Self {
             deadline: Instant::now() + output.limit,
+            longest: output.limit / 2,
             pause: output.pause,
         }
     }
@@ -201,7 +228,8 @@ impl Retry {
         &self,
         upload: impl Future<Output = Result<T, String>>,
     ) -> Result<T, String> {
-        tokio::time::timeout_at(self.deadline, upload)
+        let end = self.deadline.min(Instant::now() + self.longest);
+        tokio::time::timeout_at(end, upload)
             .await
             .unwrap_or_else(|_| Err("no answer in time".to_owned()))
     }

@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Answer, Bucket, TeamDir, main_model};
 use runtime::Error;
@@ -34,6 +34,18 @@ async fn run(
     bucket: &Bucket,
     limit: Duration,
 ) -> (Result<Outcome, Error>, usize) {
+    let (never, options) = (CancellationToken::new(), RunOptions::default());
+    run_until(t, out, bucket, limit, &never, &options).await
+}
+
+async fn run_until(
+    t: &TeamDir,
+    out: &Path,
+    bucket: &Bucket,
+    limit: Duration,
+    stop: &CancellationToken,
+    options: &RunOptions,
+) -> (Result<Outcome, Error>, usize) {
     let team = t.team();
     let path = t.agent_dir().join("experiments/x.yaml");
     let plan = ExperimentPlan::load(&t.agent_dir(), &team, &path)
@@ -42,8 +54,7 @@ async fn run(
     let output = Output::open(out, &bucket.env())
         .unwrap()
         .with_retry(limit, Duration::from_millis(10));
-    let (stop, options) = (CancellationToken::new(), RunOptions::default());
-    let done = plan.run_until(&team, &output, &stop, &options).await;
+    let done = plan.run_until(&team, &output, stop, options).await;
     (done, team.models.fake("main").unwrap().calls())
 }
 
@@ -63,7 +74,7 @@ fn hash_of(files: &Value) -> String {
 }
 
 const LONG: Duration = Duration::from_secs(20);
-const SHORT: Duration = Duration::from_millis(300);
+const SHORT: Duration = Duration::from_millis(1500);
 
 async fn in_bucket(
     script: &[(&'static str, Answer)],
@@ -167,19 +178,88 @@ async fn storing_the_results_is_retried() {
             *record.report,
             "{script:?}"
         );
+        // Both are stored again after a lost answer, and the record names its own report.
+        if script == [("runs/", Answer::Lose)] {
+            let reports = bucket.folder("experiments");
+            let records = bucket.folder("runs");
+            assert_eq!((reports.len(), records.len()), (2, 2));
+            for (name, stored) in &records {
+                assert_eq!(stored["report"], **name);
+                assert!(reports.iter().any(|(n, _)| n == name));
+            }
+        }
     }
 }
 
 #[tokio::test]
-async fn what_could_not_be_stored_is_named() {
-    for (folder, want, stored) in [
-        ("experiments/", "the results are lost", 0),
-        ("runs/", "but not its run record", 1),
+async fn an_upload_that_hangs_is_tried_again() {
+    for folder in ["inputs/", "experiments/", "runs/"] {
+        let (_, done, calls) = in_bucket(&[(folder, Answer::Hang)], 2 * SHORT).await;
+        assert!(!done.unwrap().record.interrupted, "{folder}");
+        assert_eq!(calls, 2);
+    }
+}
+
+#[tokio::test]
+async fn after_a_stop_storing_the_inputs_gets_the_grace() {
+    let stopped = async |script: &[(&'static str, Answer)], grace| {
+        let bucket = Bucket::start(script).await;
+        let options = RunOptions {
+            grace,
+            ..Default::default()
+        };
+        let (stop, out) = (CancellationToken::new(), Path::new("gs://bucket/lab"));
+        stop.cancel();
+        let start = Instant::now();
+        let (done, calls) = run_until(&team(), out, &bucket, LONG, &stop, &options).await;
+        assert_eq!(calls, 0);
+        (bucket, done, start.elapsed())
+    };
+    for answer in [Answer::Refuse(503), Answer::Hang] {
+        let (bucket, done, took) = stopped(&[("inputs/", answer); 100], SHORT).await;
+        let e = done.err().unwrap();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        assert!(e.to_string().contains("nothing was run"), "{e}");
+        assert!(took < LONG / 2, "{took:?}");
+        assert!(bucket.objects.lock().unwrap().is_empty());
+    }
+    let (bucket, done, _) = stopped(&[("inputs/", Answer::Refuse(503))], LONG).await;
+    assert!(done.unwrap().record.interrupted);
+    assert_eq!(bucket.folder("inputs").len(), 1);
+}
+
+#[tokio::test]
+async fn results_that_may_be_stored_are_not_called_lost() {
+    // What the bucket does first, then always; how many reports and records it holds at least.
+    for (folder, first, then, reports, records) in [
+        ("experiments/", Answer::Refuse(500), 500, 0, 0),
+        ("runs/", Answer::Refuse(500), 500, 1, 0),
+        ("experiments/", Answer::Lose, 503, 1, 0),
+        ("runs/", Answer::Lose, 503, 1, 1),
     ] {
-        let (bucket, done, calls) = in_bucket(&[(folder, Answer::Refuse(500)); 100], SHORT).await;
+        let mut script = vec![(folder, first)];
+        script.extend([(folder, Answer::Refuse(then)); 100]);
+        let (bucket, done, calls) = in_bucket(&script, SHORT).await;
         let e = done.err().unwrap();
         assert_eq!((e.exit_code(), calls), (2, 2), "{e}");
-        assert!(e.to_string().contains(want), "{e}");
-        assert!(bucket.folder("experiments").len() >= stored);
+        let e = e.to_string();
+        assert!(!e.contains("lost") && !e.contains("but not"), "{e}");
+        assert!(e.contains("may still be in the bucket"), "{e}");
+        assert!(e.contains("gs://bucket/lab/experiments/x-"), "{e}");
+        assert!(e.contains("gs://bucket/lab/runs"), "{e}");
+        let (stored, stored_records) = (bucket.folder("experiments"), bucket.folder("runs"));
+        if reports == 0 {
+            assert!(stored.is_empty(), "{e}");
+        }
+        if records == 0 {
+            assert!(stored_records.is_empty(), "{e}");
+        }
+        assert!(stored.len() >= reports && stored_records.len() >= records);
+        // Only a report that was confirmed is called stored.
+        let confirmed = e.contains("the report is stored as");
+        assert_eq!(confirmed, folder == "runs/", "{e}");
+        for (name, _) in stored.iter().chain(&stored_records) {
+            assert!(e.contains(name.trim_end_matches(".json")), "{name}: {e}");
+        }
     }
 }

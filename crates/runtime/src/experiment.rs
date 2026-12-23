@@ -113,7 +113,7 @@ pub struct GitState {
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
-    /// How long runs in progress may go on after `stop`.
+    /// How long runs in progress, or storing the inputs before them, may go on after `stop`.
     pub grace: Duration,
     /// Default: what Git says about the agent folder.
     pub git: Option<GitState>,
@@ -261,7 +261,8 @@ impl ExperimentPlan {
     /// Like [`run`](Self::run), until `stop` is cancelled. From then on no run and no model call
     /// starts, because each checks `stop` before it does, also when that was during the setup. Runs
     /// in progress get `options.grace` to finish what they are doing and are then given up.
-    /// Everything that finished is stored.
+    /// Everything that finished is stored. Storing the inputs gets `options.grace` too; when that is
+    /// not enough, the experiment fails.
     pub async fn run_until(
         &self,
         team: &Team,
@@ -322,7 +323,11 @@ impl ExperimentPlan {
         let judge = build("judge", &self.judge).await?;
         let simulator = build("simulator", &self.simulator).await?;
         // Before the first model call: this also shows that the bucket can be written.
-        let stored_inputs = output.put_inputs(&self.name, &inputs).await?;
+        let interrupted = async {
+            stop.cancelled().await;
+            tokio::time::sleep(options.grace).await;
+        };
+        let stored_inputs = output.put_inputs(&self.name, &inputs, interrupted).await?;
         let turns = self.set.cases.iter().map(|c| match &c.simulation {
             Some(s) => s.max_turns,
             None => u32::try_from(c.turns.len()).unwrap_or(u32::MAX),

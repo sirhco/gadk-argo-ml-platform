@@ -266,6 +266,8 @@ pub enum Answer {
     Refuse(u16),
     /// Stores the object but fails to say so.
     Lose,
+    /// Stores nothing and never answers.
+    Hang,
 }
 
 /// A stand-in for Cloud Storage that only takes new objects.
@@ -286,15 +288,19 @@ impl Bucket {
             ..Self::default()
         };
         let state = bucket.clone();
-        let upload =
-            move |uri: axum::http::Uri, body: String| async move { state.upload(&uri, body) };
+        let upload = move |uri: axum::http::Uri, body: String| async move {
+            match state.upload(&uri, body) {
+                Some(answer) => answer,
+                None => std::future::pending().await,
+            }
+        };
         let app =
             axum::Router::new().route("/upload/storage/v1/b/bucket/o", axum::routing::post(upload));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         bucket
     }
 
-    fn upload(&self, uri: &axum::http::Uri, body: String) -> (StatusCode, &'static str) {
+    fn upload(&self, uri: &axum::http::Uri, body: String) -> Option<(StatusCode, &'static str)> {
         let query = url::form_urlencoded::parse(uri.query().unwrap().as_bytes());
         let name = query
             .into_iter()
@@ -305,19 +311,21 @@ impl Bucket {
         let mut script = self.script.lock().unwrap();
         let next = script.iter().position(|(part, _)| name.contains(part));
         let answer = next.map(|i| script.remove(i).1);
-        if let Some(Answer::Refuse(status)) = answer {
-            return (StatusCode::from_u16(status).unwrap(), "{}");
-        }
+        let status = match answer {
+            Some(Answer::Hang) => return None,
+            Some(Answer::Refuse(status)) => {
+                return Some((StatusCode::from_u16(status).unwrap(), "{}"));
+            }
+            Some(Answer::Lose) => StatusCode::SERVICE_UNAVAILABLE,
+            None => StatusCode::OK,
+        };
         let mut objects = self.objects.lock().unwrap();
         // What Cloud Storage says to an account that may only create objects.
         if objects.contains_key(&name) {
-            return (StatusCode::FORBIDDEN, "{}");
+            return Some((StatusCode::FORBIDDEN, "{}"));
         }
         objects.insert(name, body);
-        match answer {
-            Some(_) => (StatusCode::SERVICE_UNAVAILABLE, "{}"),
-            None => (StatusCode::OK, "{}"),
-        }
+        Some((status, "{}"))
     }
 
     pub fn env(&self) -> MapEnv {

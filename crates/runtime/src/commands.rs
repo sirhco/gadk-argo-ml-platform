@@ -35,8 +35,8 @@ const EXIT_FAILED: u8 = 2;
 const EXIT_INTERRUPTED: u8 = 4;
 /// The exit code after a second signal, with no report: what a shell gives for Ctrl-C.
 const EXIT_KILLED: i32 = 130;
-/// How long the runs in progress may go on after a signal or the time limit. Kubernetes allows 30
-/// seconds in all.
+/// How long the runs in progress, or storing the inputs before them, may go on after a signal or the
+/// time limit. Kubernetes allows 30 seconds in all by default, too few for an output in a bucket.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 
 /// Whether anyone still reads stdout.
