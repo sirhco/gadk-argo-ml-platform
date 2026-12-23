@@ -127,6 +127,18 @@ async fn every_file_with_a_problem_is_listed_once() {
 }
 
 #[tokio::test]
+async fn limits_in_a_file_with_another_name_are_one_problem() {
+    let t = TeamDir::new(&main_model(""));
+    t.write("agents/bot/agent.yaml", &agent("bot", ""))
+        .write("agents/bot/Deploy.yaml", "limits: {}\n");
+    expect(
+        &t,
+        &[("agents/bot/Deploy.yaml", "must be named deploy.yaml")],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn a_broken_team_file_causes_no_other_problems() {
     let t = TeamDir::new("models: 1\n");
     t.write(

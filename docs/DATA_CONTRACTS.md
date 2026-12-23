@@ -111,6 +111,8 @@ Optional, beside `models.yaml`. Says where `lab submit` runs experiments. `lab v
 | `experiments/<name>.yaml` | Variants to compare |
 | `deploy.yaml` | Optional limits |
 
+`agent.yaml`, `deploy.yaml`, `prompts`, `evals` and `experiments` have exactly these names. The same name in another case, such as `Deploy.yaml`, is refused, because only some disks would find it.
+
 **Names.** The folder of an agent that `lab` works with is in `agents/`. Its name has lowercase letters, digits and `-`, starts with a letter, does not end with `-`, has at most 40 characters and is not `user`, which gadk reserves. `lab new my-bot` writes `name: my_bot` in `agent.yaml`, because agent names have no `-`; clients of the HTTP API use `my_bot`. A prompt's name has at most 128 lowercase letters, digits, `.`, `_` and `-`, and starts with a letter or digit. It is the file's name without `.yaml`. A prompt in a folder under `prompts/` is named `<folder>/<name>`, and each part follows the same rule; `lab prompt save` does not write to such folders.
 
 The `versions` in a prompt file are in ascending order.

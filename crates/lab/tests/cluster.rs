@@ -2123,6 +2123,18 @@ fn a_name_that_leads_elsewhere_through_a_link_is_not_sent() {
 }
 
 #[test]
+fn limits_in_a_file_with_another_name_are_refused() {
+    let err = refused(|team| {
+        let path = team.join("agents/my-bot/Deploy.yaml");
+        std::fs::write(path, "limits: {max_model_calls: 1}\n").unwrap();
+    });
+    assert!(
+        err.contains("Deploy.yaml") && err.contains("must be named deploy.yaml"),
+        "{err}"
+    );
+}
+
+#[test]
 fn a_name_in_another_case_is_not_said_to_have_changed() {
     let err = refused(|team| {
         let experiment = format!("set: ../evals/Smoke.yaml\n{TWO}");

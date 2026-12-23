@@ -5,7 +5,7 @@ use std::path::Path;
 use gadk_prompts::{FileStore, Label, NewVersion, PromptStore as _, validate_name};
 use granit_parser::{Event, Parser};
 use runtime::commands::{print_note, print_result};
-use runtime::config::PromptDoc;
+use runtime::config::{PromptDoc, check_names};
 use runtime::{Error, Problem};
 
 /// Adds the text in `file` as a version of `prompt` in the agent's folder `dir`.
@@ -29,6 +29,7 @@ pub async fn save(
     if template.trim().is_empty() {
         return Err(Problem::new(file, "is empty").into());
     }
+    check_names(dir)?;
     let prompts = dir.join("prompts");
     let path = prompts.join(format!("{prompt}.yaml"));
     let is_new = !path.exists();

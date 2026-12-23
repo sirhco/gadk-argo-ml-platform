@@ -25,8 +25,8 @@ use gadk_prompts::{FileStore, PromptStore as _};
 
 use crate::agent::{AgentBundle, LoadOptions, Team, agent_file, config_problem, read_prompts};
 use crate::config::{
-    ClusterFile, DeployFile, ExperimentFile, ModelsFile, PromptDoc, ToolsFile, dir_of, parse_yaml,
-    read_yaml, yaml_files,
+    ClusterFile, DeployFile, ExperimentFile, ModelsFile, PromptDoc, ToolsFile, dir_of, is_named,
+    parse_yaml, read_yaml, yaml_files,
 };
 use crate::error::{Error, Problem, Problems};
 use crate::experiment::{ExperimentPlan, experiment_name, missing_price};
@@ -195,7 +195,7 @@ impl<'a> Folder<'a> {
                 && !leads_back(self.dir, d)
         };
         for path in yaml_files(self.dir, &other, self.problems) {
-            if !path.ends_with("deploy.yaml") {
+            if !is_named(&path, "deploy.yaml") {
                 self.check_agent(path.clone(), path).await;
             }
         }

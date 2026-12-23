@@ -308,6 +308,25 @@ fn only_an_absent_deploy_file_means_the_defaults() {
 }
 
 #[test]
+fn a_fixed_name_in_another_case_is_refused() {
+    for (name, right) in [
+        ("Deploy.yaml", "deploy.yaml"),
+        ("deploy.YAML", "deploy.yaml"),
+        ("Agent.yaml", "agent.yaml"),
+        ("Prompts", "prompts"),
+        ("EVALS", "evals"),
+        ("Experiments", "experiments"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), name, "limits: {max_model_calls: 1}\n");
+        let problem = DeployFile::load(dir.path()).unwrap_err();
+        assert_eq!(problem.file, dir.path().join(name));
+        let got = problem.to_string();
+        assert!(got.contains(&format!("must be named {right}")), "{got}");
+    }
+}
+
+#[test]
 fn concurrent_runs_have_a_maximum() {
     let dir = tempfile::tempdir().unwrap();
     let load = |runs: u64| {

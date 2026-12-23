@@ -1051,3 +1051,27 @@ fn a_second_signal_ends_at_once() {
     );
     assert!(tree(&dir.path().join(".lab/reports/runs")).is_empty());
 }
+
+#[test]
+fn every_command_refuses_limits_in_a_file_with_another_name() {
+    let dir = new_team();
+    let bot = dir.path().join("agents/my-bot");
+    std::fs::write(bot.join("Deploy.yaml"), "limits: {}\n").unwrap();
+    std::fs::write(dir.path().join("text"), "Hello.").unwrap();
+    for args in [
+        &["validate"][..],
+        &["run", "my-bot", "hi"],
+        &["serve", "my-bot"],
+        &["experiment", "my-bot", "first"],
+        &["prompt", "save", "my-bot", "greet", "--file", "text"],
+    ] {
+        let r = lab(dir.path(), args, "");
+        assert_eq!(r.code, 1, "{args:?}: {}{}", r.out, r.err);
+        assert!(
+            r.err.contains("Deploy.yaml: must be named deploy.yaml"),
+            "{args:?}: {}",
+            r.err
+        );
+    }
+    assert!(!bot.join("prompts/greet.yaml").exists());
+}

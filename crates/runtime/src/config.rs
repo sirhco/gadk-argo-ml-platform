@@ -679,9 +679,43 @@ const MAX_CONCURRENT_RUNS: usize = 10_000;
 /// the time to a clock panics.
 const MAX_SECONDS: u64 = 86_400;
 
+/// The names that an agent folder gives a meaning.
+const FIXED_NAMES: [&str; 5] = [
+    "agent.yaml",
+    "deploy.yaml",
+    "prompts",
+    "evals",
+    "experiments",
+];
+
+/// Whether `path` has the name `fixed`, in any case.
+pub fn is_named(path: &Path, fixed: &str) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(fixed))
+}
+
+/// Refuses a fixed name in another case. A disk that ignores case finds the file, and another one
+/// silently does without it.
+pub fn check_names(agent_dir: &Path) -> Result<(), Problem> {
+    let entries = match std::fs::read_dir(agent_dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        entries => entries.map_err(|e| Problem::new(agent_dir, e))?,
+    };
+    for entry in entries {
+        let path = entry.map_err(|e| Problem::new(agent_dir, e))?.path();
+        let wrong = |fixed: &&str| is_named(&path, fixed) && !path.ends_with(fixed);
+        if let Some(fixed) = FIXED_NAMES.into_iter().find(wrong) {
+            return Err(Problem::new(&path, format!("must be named {fixed}")));
+        }
+    }
+    Ok(())
+}
+
 impl DeployFile {
-    /// The file in `agent_dir`, or the defaults when there is none.
+    /// The file in `agent_dir`, or the defaults when there is none. Also checks the names in the
+    /// folder, because an absent file is no error.
     pub fn load(agent_dir: &Path) -> Result<Self, Problem> {
+        check_names(agent_dir)?;
         let path = agent_dir.join("deploy.yaml");
         // A broken link or a folder that cannot be read is an error, not an absent file.
         if let Err(e) = std::fs::symlink_metadata(&path)
