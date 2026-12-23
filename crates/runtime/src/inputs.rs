@@ -1,6 +1,6 @@
 //! The files an experiment depends on: their hash, and a copy to keep.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
@@ -32,32 +32,15 @@ impl Inputs {
         Ok(())
     }
 
-    /// Adds the files in `dir` and below, without the folders in `skip` and without names that start
-    /// with a `.`: hidden files, and the copies `..data` and `..<timestamp>` in a Kubernetes
-    /// ConfigMap volume, whose names change with every update.
+    /// Adds the [`folder_files`] of `dir`.
     pub(crate) fn add_folder(
         &mut self,
         name: &str,
         dir: &Path,
         skip: &[PathBuf],
     ) -> Result<(), Problem> {
-        let failed = |e| Problem::new(dir, e);
-        if skip.contains(&dir.canonicalize().map_err(failed)?) {
-            return Ok(());
-        }
-        for entry in std::fs::read_dir(dir).map_err(failed)? {
-            let path = entry.map_err(failed)?.path();
-            let file = path.file_name().and_then(|n| n.to_str());
-            let file = file.ok_or_else(|| Problem::new(&path, "the file name must be UTF-8"))?;
-            if file.starts_with('.') {
-                continue;
-            }
-            let name = format!("{name}/{file}");
-            if path.is_dir() {
-                self.add_folder(&name, &path, skip)?;
-            } else {
-                self.add(name, &path)?;
-            }
+        for (name, path) in folder_files(name, dir, skip)? {
+            self.add(name, &path)?;
         }
         Ok(())
     }
@@ -92,6 +75,42 @@ impl Inputs {
             .collect();
         json!({ "inputs_sha256": self.sha256(), "files": files }).to_string()
     }
+}
+
+/// The files in `dir` and below, without the folders in `skip` and without names that start with a
+/// `.`: hidden files, and the copies `..data` and `..<timestamp>` in a Kubernetes ConfigMap volume,
+/// whose names change with every update.
+pub(crate) fn folder_files(
+    name: &str,
+    dir: &Path,
+    skip: &[PathBuf],
+) -> Result<Vec<(String, PathBuf)>, Problem> {
+    let failed = |e| Problem::new(dir, e);
+    let mut files = Vec::new();
+    if skip.contains(&dir.canonicalize().map_err(failed)?) {
+        return Ok(files);
+    }
+    for entry in std::fs::read_dir(dir).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        let file = path.file_name().and_then(|n| n.to_str());
+        let file = file.ok_or_else(|| Problem::new(&path, "the file name must be UTF-8"))?;
+        if file.starts_with('.') {
+            continue;
+        }
+        let name = format!("{name}/{file}");
+        if path.is_dir() {
+            files.extend(folder_files(&name, &path, skip)?);
+        } else {
+            files.push((name, path));
+        }
+    }
+    Ok(files)
+}
+
+/// Where the paths lead, without those that lead nowhere.
+pub(crate) fn real_paths<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> BTreeSet<PathBuf> {
+    let real = paths.into_iter().map(|p| p.canonicalize());
+    real.filter_map(Result::ok).collect()
 }
 
 /// Whether a part of `path`, as it is written, starts with a `.`. The parts `.` and `..` do not

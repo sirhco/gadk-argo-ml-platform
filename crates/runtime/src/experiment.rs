@@ -27,7 +27,7 @@ use crate::agent::{AgentBundle, LoadOptions, RootHeader, Team, agent_file};
 use crate::config::{ExperimentFile, Limits, ToolsFile, VariantEntry, dir_of};
 use crate::cost::{CostMeter, INTERRUPTED};
 use crate::error::{Error, Problem, Problems};
-use crate::inputs::{HIDDEN, Inputs, is_hidden};
+use crate::inputs::{HIDDEN, Inputs, folder_files, is_hidden, real_paths};
 use crate::limits;
 use crate::models::ModelOptions;
 use crate::tools::EndpointKind;
@@ -121,6 +121,9 @@ impl ExperimentPlan {
             .map_err(|e| Problem::new(path, format!("set: {}: {e}", file.set.display())))?;
         inputs.add("set", &set_path)?;
 
+        // The output is not known yet; `inputs` checks again without it.
+        let visible = folder_files("agent", agent_dir, &[])?;
+        let visible = real_paths(visible.iter().map(|(_, path)| path));
         let mut problems = Problems::default();
         let mut variants = Vec::new();
         let mut used = BTreeSet::new();
@@ -135,7 +138,7 @@ impl ExperimentPlan {
             };
             match AgentBundle::load(agent_dir, team, &options).await {
                 Ok(b) => {
-                    if let Err(e) = refuse_hidden_files(&agent_file(agent_dir, &options.file)?) {
+                    if let Err(e) = check_agent_files(agent_dir, &options.file, &visible) {
                         problems.push(path, at(&e));
                     }
                     used.extend(b.models);
@@ -349,10 +352,15 @@ impl ExperimentPlan {
     }
 
     /// Every file the experiment depends on, without the folders in `written`. The experiment, its
-    /// set and the team files are as they were when the plan was loaded.
+    /// set and the team files are as they were when the plan was loaded. An agent file that a variant
+    /// uses and that is not among them is an error.
     pub fn inputs(&self, team: &Team, written: &[PathBuf]) -> Result<Inputs, Error> {
         let mut inputs = self.inputs.clone();
         inputs.add_folder("agent", &self.agent_dir, written)?;
+        let real = real_paths(inputs.files().map(|f| &f.path));
+        for variant in &self.variants {
+            check_agent_files(&self.agent_dir, &variant.file, &real)?;
+        }
         let tools = ToolsFile::load(&team.tools_path).map_err(Error::Invalid)?;
         for spec in tools.tools.values().filter_map(|t| t.spec.as_ref()) {
             let name = spec
@@ -544,29 +552,46 @@ fn variant_options(agent_dir: &Path, v: &VariantEntry) -> Result<LoadOptions, Pr
     Ok(options)
 }
 
-/// Refuses an agent file that refers to a hidden file, directly or through others. gadk has loaded
-/// them all, so they can be read and form no cycle.
-fn refuse_hidden_files(root: &Path) -> Result<(), Problem> {
-    let mut open = vec![root.to_path_buf()];
+/// Checks that the agent file `file` and all it refers to are among `inputs`, which has real paths.
+/// The written name is not enough: a reference is relative to where a link leads. gadk has loaded
+/// the files, so they can be read.
+fn check_agent_files(
+    agent_dir: &Path,
+    file: &Path,
+    inputs: &BTreeSet<PathBuf>,
+) -> Result<(), Problem> {
     let mut seen = BTreeSet::new();
-    while let Some(path) = open.pop() {
+    // Each with the file or folder that names it, and the path gadk opens.
+    let mut open = vec![(
+        agent_dir.to_path_buf(),
+        file.to_path_buf(),
+        agent_file(agent_dir, file)?,
+    )];
+    while let Some((by, file, path)) = open.pop() {
+        let refuse = |why| Problem::new(&by, format!("agent file {file:?}: {why}"));
+        if is_hidden(&file) {
+            return Err(refuse(HIDDEN));
+        }
+        let real = path.canonicalize().map_err(|e| Problem::new(&path, e))?;
+        if !inputs.contains(&real) {
+            return Err(refuse(NOT_AN_INPUT));
+        }
+        if !seen.insert(real) {
+            continue;
+        }
         let data = std::fs::read(&path).map_err(|e| Problem::new(&path, e))?;
         let config = unmarshal(&data).map_err(|e| Problem::new(&path, e))?;
         for file in referred_files(&config) {
-            if is_hidden(Path::new(&file)) {
-                let message = format!("agent file {file:?}: {HIDDEN}");
-                return Err(Problem::new(&path, message));
-            }
-            // The path gadk opens: a reference is relative to where a link leads.
             let (target, _) =
                 safe_subpath(dir_of(&path), &file).map_err(|e| Problem::new(&path, e))?;
-            if seen.insert(target.clone()) {
-                open.push(target);
-            }
+            open.push((path.clone(), file.into(), target));
         }
     }
     Ok(())
 }
+
+const NOT_AN_INPUT: &str = "is not among the files of the experiment: it needs a name in the agent \
+     folder that is not hidden, outside the output";
 
 fn model_records<'a>(
     team: &'a Team,

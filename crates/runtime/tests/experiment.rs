@@ -674,6 +674,63 @@ async fn a_visible_link_to_a_hidden_file_is_an_input() {
     assert!(sub.contains("Linked."), "{copy}");
 }
 
+/// References are relative to where a link leads, so a visible link can lead to a file that has no
+/// visible name.
+#[cfg(unix)]
+#[tokio::test]
+async fn every_agent_file_is_an_input_or_refused() {
+    let sub = |name: &str, file: &str| {
+        format!("agent_class: LoopAgent\nname: {name}\nsub_agents: [{{config_path: {file}}}]\n")
+    };
+    let leaf = "name: leaf\nmodel: main\ninstruction: Hi.\n";
+    let linked = |folder: &str| {
+        let t = team(
+            &main_model(""),
+            "judge: main\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+        );
+        t.write("agents/bot/agent.yaml", &sub("bot", "mid.yaml"));
+        t.write(
+            &format!("agents/bot/{folder}/mid.yaml"),
+            &sub("mid", "leaf.yaml"),
+        );
+        t.write(&format!("agents/bot/{folder}/leaf.yaml"), leaf);
+        let link = t.agent_dir().join("mid.yaml");
+        std::os::unix::fs::symlink(format!("{folder}/mid.yaml"), link).unwrap();
+        t
+    };
+    let want = "agent file \"leaf.yaml\": is not among the files of the experiment";
+
+    let t = linked(".hid");
+    let e = plan(&t).await.err().expect("a leaf without a visible name");
+    assert_eq!(e.exit_code(), 1);
+    assert!(e.to_string().contains("variants[0] (a)"), "{e}");
+    assert!(e.to_string().contains(want), "{e}");
+
+    // With a visible name of its own, as in a ConfigMap volume, it is an input.
+    let link = t.agent_dir().join("leaf.yaml");
+    std::os::unix::fs::symlink(".hid/leaf.yaml", link).unwrap();
+    let hash = async |t: &TeamDir| {
+        let inputs = plan(t).await.unwrap().inputs(&t.team(), &[]);
+        inputs.unwrap().sha256()
+    };
+    let before = hash(&t).await;
+    t.write("agents/bot/.hid/leaf.yaml", &leaf.replace("Hi", "Ho"));
+    assert_ne!(hash(&t).await, before);
+
+    // The name can be in another folder.
+    hash(&linked("shared")).await;
+
+    // The output is not an input, which only the run knows.
+    let t = linked("out/runs");
+    let team = t.team();
+    let plan = plan(&t).await.unwrap();
+    let e = plan.run(&team, &t.agent_dir().join("out")).await;
+    let e = e.err().expect("a leaf in the output");
+    assert_eq!(e.exit_code(), 1);
+    assert!(e.to_string().contains(want), "{e}");
+    assert_eq!(calls(&team, "main"), 0);
+}
+
 #[tokio::test]
 async fn an_output_that_cannot_be_written_is_refused_before_any_call() {
     let t = team(
