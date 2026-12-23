@@ -1,6 +1,12 @@
 //! `lab`: create, check, try, compare and serve agents from a team folder.
 
 mod chat;
+mod cluster;
+mod files;
+mod follow;
+mod job;
+mod known;
+mod kubectl;
 mod new;
 mod prompt;
 
@@ -8,15 +14,22 @@ use std::io::IsTerminal as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use runtime::agent::{AgentBundle, LoadOptions};
 use runtime::chat::Chat;
-use runtime::commands::{print_note, print_result, there_are};
+use runtime::commands::{ExperimentRun, print_note, print_result, shutdown_signal, there_are};
+use runtime::config::{ClusterFile, read_yaml};
+use runtime::experiment::git_state;
+use runtime::output::random_hex;
 use runtime::tools::EndpointKind;
 use runtime::validate::validate;
 use runtime::{Error, commands};
 use tokio::io::BufReader;
+
+use crate::job::Submission;
+use crate::kubectl::Kubectl;
 
 #[derive(Parser)]
 #[command(name = "lab", version, about = "Build and compare agents")]
@@ -65,15 +78,63 @@ enum Command {
         agent: String,
         /// A file in the agent's experiments/, without .yaml.
         name: String,
-        /// Where to store the report [default: .lab/reports in the team folder].
+        /// Where to store the report: a folder or gs://<bucket>[/<prefix>] [default: .lab/reports in the team folder].
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Run an experiment on the cluster, with the files as they are now, and follow it. Ctrl-C ends
+    /// only the following.
+    Submit {
+        /// The agent's folder in agents/.
+        agent: String,
+        /// A file in the agent's experiments/, without .yaml.
+        name: String,
+        /// Print the job's name and do not follow it.
+        #[arg(long)]
+        detach: bool,
+        #[command(flatten)]
+        cluster: ClusterArgs,
+    },
+    /// List the jobs on the cluster.
+    Jobs {
+        #[command(flatten)]
+        cluster: ClusterArgs,
+    },
+    /// Print a job's output, and follow it to its end. Ctrl-C ends only this command.
+    Logs {
+        /// The job's name, as `lab jobs` shows it.
+        job: String,
+        #[command(flatten)]
+        cluster: ClusterArgs,
+    },
+    /// Stop a job, which stores a partial report, and print its output to the end.
+    Stop {
+        /// The job's name, as `lab jobs` shows it.
+        job: String,
+        #[command(flatten)]
+        cluster: ClusterArgs,
     },
     /// Manage prompts.
     Prompt {
         #[command(subcommand)]
         command: PromptCommand,
     },
+}
+
+#[derive(clap::Args)]
+struct ClusterArgs {
+    /// The kubectl context to use instead of the current one.
+    #[arg(long)]
+    context: Option<String>,
+    /// How many seconds the cluster may be out of reach. Tests shorten it.
+    #[arg(long, hide = true, default_value_t = 300)]
+    give_up_after: u64,
+}
+
+impl ClusterArgs {
+    fn limit(&self) -> Duration {
+        Duration::from_secs(self.give_up_after)
+    }
 }
 
 #[derive(Subcommand)]
@@ -175,13 +236,68 @@ async fn run(command: Command) -> Result<u8, Error> {
             Ok(0)
         }
         Command::Experiment { agent, name, out } => {
-            let (dir, team) = (agent_dir(&root, &agent)?, team()?);
+            let dir = agent_dir(&root, &agent)?;
+            // Before the reports folder is made.
+            team()?;
             let out = match out {
                 Some(out) => out,
                 // Git ignores the reports, so they do not mark the next run as changed.
                 None => new::reports_folder(&root.join(".lab"))?,
             };
-            commands::experiment(&team, &dir, &name, &out).await
+            commands::experiment(ExperimentRun {
+                models: &root.join("models.yaml"),
+                tools: &root.join("tools.yaml"),
+                agent_dir: &dir,
+                name: &name,
+                out: &out,
+                time_limit: None,
+                git: None,
+            })
+            .await
+        }
+        Command::Submit {
+            agent,
+            name,
+            detach,
+            cluster,
+        } => {
+            let dir = agent_dir(&root, &agent)?;
+            let file = cluster_file(&root)?;
+            let sent = files::collect(&root, &agent, &name).await?;
+            job::check_env(&file, &sent.env_names)?;
+            // The image has no Git, and the pod no checkout.
+            let (git, warnings) = git_state("git", &dir);
+            warnings.iter().for_each(print_note);
+            let kube = connect(&file, &cluster).await?;
+            let job = job::job_name(&agent, &name, &random_hex()[..6]);
+            // One listener from here to the end, so that no Ctrl-C is lost.
+            let mut interrupt = std::pin::pin!(shutdown_signal());
+            let Some(user) = cluster::user(&kube, &job, interrupt.as_mut()).await? else {
+                return Ok(cluster::INTERRUPTED);
+            };
+            let submission = Submission {
+                cluster: &file,
+                agent: &agent,
+                experiment: &name,
+                user: &user,
+                mark: &random_hex(),
+                git: git.commit.as_deref().zip(git.dirty),
+                env_names: &sent.env_names,
+                files: &sent.files,
+            };
+            let limit = cluster.limit();
+            cluster::submit(&kube, &submission, &job, limit, !detach, interrupt).await
+        }
+        Command::Jobs { cluster } => {
+            cluster::jobs(&connect(&cluster_file(&root)?, &cluster).await?).await
+        }
+        Command::Logs { job, cluster } => {
+            let kube = connect(&cluster_file(&root)?, &cluster).await?;
+            cluster::logs(&kube, &job, cluster.limit()).await
+        }
+        Command::Stop { job, cluster } => {
+            let kube = connect(&cluster_file(&root)?, &cluster).await?;
+            cluster::stop(&kube, &job, cluster.limit()).await
         }
         Command::Prompt {
             command:
@@ -205,6 +321,30 @@ fn endpoints(live: bool) -> EndpointKind {
     } else {
         EndpointKind::Test
     }
+}
+
+fn cluster_file(root: &Path) -> Result<ClusterFile, Error> {
+    let path = root.join("cluster.yaml");
+    // A broken link is a problem with the file, not an absent one.
+    if path.symlink_metadata().is_err() {
+        return Err(Error::Setup(format!(
+            "no {}, which says where experiments run; docs/CLUSTER.md in the platform's repository explains it",
+            path.display()
+        )));
+    }
+    Ok(read_yaml(&path)?)
+}
+
+/// Says which cluster is about to be used, before it is.
+async fn connect(file: &ClusterFile, args: &ClusterArgs) -> Result<Kubectl, Error> {
+    let (context, namespace) = (args.context.clone(), file.namespace.clone());
+    let kube = Kubectl::new(context, namespace, args.limit()).await?;
+    print_note(format_args!(
+        "context {}, namespace {}",
+        job::printable(&kube.context),
+        kube.namespace
+    ));
+    Ok(kube)
 }
 
 /// The nearest folder, upward, with a `models.yaml`.

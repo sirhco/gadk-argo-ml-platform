@@ -60,6 +60,24 @@ jobs:
       - run: task test:integration
       - run: task test:race
 
+  ClusterTest:
+    name: Cluster Test
+    needs: QualityAndLint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cluster-${{ runner.os }}-${{ hashFiles('mise.toml', 'Cargo.lock') }}
+          restore-keys: cluster-${{ runner.os }}-
+      - run: task test:cluster
+
   FuzzAndSecurity:
     name: Fuzz Smoke, Vulnerability & Secret Scanning
     needs: UnitAndIntegrationTests

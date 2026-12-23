@@ -25,12 +25,14 @@ use gadk_prompts::{FileStore, PromptStore as _};
 
 use crate::agent::{AgentBundle, LoadOptions, Team, agent_file, config_problem, read_prompts};
 use crate::config::{
-    DeployFile, ExperimentFile, ModelsFile, PromptDoc, ToolsFile, dir_of, parse_yaml, yaml_files,
+    ClusterFile, DeployFile, ExperimentFile, ModelsFile, PromptDoc, ToolsFile, dir_of, is_named,
+    parse_yaml, read_yaml, yaml_files,
 };
 use crate::error::{Error, Problem, Problems};
 use crate::experiment::{ExperimentPlan, experiment_name, missing_price};
+use crate::inputs::leads_back;
 use crate::models::{ModelCatalog, ModelOptions};
-use crate::tools::{ALLOWED_TOOLS, EndpointKind, ToolCatalog};
+use crate::tools::{ALLOWED_TOOLS, EndpointKind, ToolCatalog, UsedTools};
 
 type FoundTool = (Option<Arc<dyn Tool>>, Option<Arc<dyn Toolset>>);
 
@@ -49,6 +51,11 @@ pub async fn validate(models: &Path, tools: &Path, agents: &[PathBuf]) -> Result
         } else {
             problems.push(&dir, "no such folder");
         }
+    }
+    let cluster = dir_of(&absolute(models)?).join("cluster.yaml");
+    // A broken link is a problem, not an absent file.
+    if cluster.symlink_metadata().is_ok() {
+        let _: Option<ClusterFile> = problems.check(read_yaml(&cluster));
     }
     // Two agents or experiments can lead to the same problem.
     let mut seen = HashSet::new();
@@ -88,7 +95,7 @@ impl TeamNames {
         let remote_tools = match ToolsFile::load(tools) {
             Ok(file) => {
                 let catalog = ToolCatalog::new(file, dir_of(tools).to_path_buf(), env.clone());
-                Arc::new(catalog).factory(EndpointKind::Live, true)
+                Arc::new(catalog).factory(EndpointKind::Live, true, UsedTools::default())
             }
             Err(_) => any_tool()?,
         };
@@ -185,9 +192,10 @@ impl<'a> Folder<'a> {
             !["prompts", "evals", "experiments"]
                 .iter()
                 .any(|k| d.ends_with(k))
+                && !leads_back(self.dir, d)
         };
         for path in yaml_files(self.dir, &other, self.problems) {
-            if !path.ends_with("deploy.yaml") {
+            if !is_named(&path, "deploy.yaml") {
                 self.check_agent(path.clone(), path).await;
             }
         }
@@ -319,6 +327,7 @@ impl<'a> Folder<'a> {
         let mut own = Own {
             is_agent: !["FunctionNode", "JoinNode", "ToolNode"]
                 .contains(&base.agent_class.as_str()),
+            refers_to: referred_files(&base),
             ..Own::default()
         };
         match base.agent_class.as_str() {
@@ -326,9 +335,7 @@ impl<'a> Folder<'a> {
                 for node in edge_nodes(base.additional_properties.get("edges")) {
                     match node {
                         GoValue::String(s) if s == "START" => {}
-                        GoValue::String(s) if s.ends_with(".yaml") || s.ends_with(".yml") => {
-                            own.refers_to.push(s.clone());
-                        }
+                        GoValue::String(s) if is_node_file(s) => {}
                         GoValue::String(s) => own.no_code("edges", s),
                         _ => own.problems.push("edges: a node must be a file".to_owned()),
                     }
@@ -371,9 +378,7 @@ impl<'a> Folder<'a> {
                     own.prompt = agent.instruction_prompt;
                 }
                 for agent in base.sub_agents {
-                    if !agent.config_path.is_empty() {
-                        own.refers_to.push(agent.config_path);
-                    } else if !agent.code.is_empty() {
+                    if agent.config_path.is_empty() && !agent.code.is_empty() {
                         own.no_code("sub_agents", &agent.code);
                     }
                 }
@@ -519,6 +524,30 @@ impl Own {
     }
 }
 
+/// The files that an agent file refers to: its sub-agents, or the nodes of a workflow. As written,
+/// relative to the file. No allowed tool refers to a file.
+pub(crate) fn referred_files(file: &BaseAgentConfig) -> Vec<String> {
+    match file.agent_class.as_str() {
+        "Workflow" => edge_nodes(file.additional_properties.get("edges"))
+            .into_iter()
+            .filter_map(|node| match node {
+                GoValue::String(s) if is_node_file(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        "FunctionNode" | "JoinNode" | "ToolNode" => Vec::new(),
+        _ => {
+            let paths = file.sub_agents.iter().map(|a| &a.config_path);
+            paths.filter(|p| !p.is_empty()).cloned().collect()
+        }
+    }
+}
+
+/// Whether a workflow's node is a file and not a function, by gadk's rule.
+fn is_node_file(node: &str) -> bool {
+    node.ends_with(".yaml") || node.ends_with(".yml")
+}
+
 /// The nodes in `edges`: a list of lists of nodes and of maps from a route to a node.
 fn edge_nodes(edges: Option<&GoValue>) -> Vec<&GoValue> {
     match edges {
@@ -538,7 +567,7 @@ fn any_tool() -> Result<ToolsetFactory, Error> {
         PathBuf::new(),
         Arc::new(MapEnv::default()),
     );
-    let factory = Arc::new(catalog).factory(EndpointKind::Live, true);
+    let factory = Arc::new(catalog).factory(EndpointKind::Live, true, UsedTools::default());
     Ok(Arc::new(move |registry, ctx, _| {
         let args = GoMap::from([("endpoint".to_owned(), GoValue::String("any".to_owned()))]);
         factory(registry, ctx, Some(args))

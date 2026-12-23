@@ -85,6 +85,22 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | `drain_delay_seconds` | Default 5, at most 86400. New requests are still served during this time. |
 | `drain_timeout_seconds` | Default 300, at most 86400. Active runs and live sessions are ended after it. |
 
+### `cluster.yaml`
+
+Optional, beside `models.yaml`. Says where `lab submit` runs experiments. `lab validate` checks it.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `namespace` | required | The team's namespace |
+| `image` | required | The runner image, `<name>@sha256:<digest>` |
+| `reports` | required | `gs://<bucket>[/<prefix>]` |
+| `service_account` | `experiment` | What the job runs as |
+| `keys_secret` | `experiment-keys` | The Secret whose keys are environment variable names |
+| `google_credentials_secret` | none | For clusters without Workload Identity: a Secret with the key `credentials.json`, mounted as a file and named in `GOOGLE_APPLICATION_CREDENTIALS` |
+| `cpu`, `memory` | `1`, `1Gi` | Request and limit |
+| `time_limit_seconds` | 3600 | 60 to 86400 |
+| `env` | none | Plain settings. Only `GOOGLE_CLOUD_PROJECT`, `STORAGE_EMULATOR_HOST`, `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_PROTOCOL` are allowed, so that no key ends up here. |
+
 ### Agent folder
 
 | File | Contents |
@@ -94,6 +110,8 @@ A `fake` model answers from its script and is refused outside local mode. A repl
 | `evals/<name>.yaml` | [Test conversations](https://github.com/sirhco/gadk-rust/tree/main/crates/gadk-eval#eval-set-format) |
 | `experiments/<name>.yaml` | Variants to compare |
 | `deploy.yaml` | Optional limits |
+
+`agent.yaml`, `deploy.yaml`, `prompts`, `evals` and `experiments` have exactly these names. The same name in another case, such as `Deploy.yaml`, is refused, because only some disks would find it.
 
 **Names.** The folder of an agent that `lab` works with is in `agents/`. Its name has lowercase letters, digits and `-`, starts with a letter, does not end with `-`, has at most 40 characters and is not `user`, which gadk reserves. `lab new my-bot` writes `name: my_bot` in `agent.yaml`, because agent names have no `-`; clients of the HTTP API use `my_bot`. A prompt's name has at most 128 lowercase letters, digits, `.`, `_` and `-`, and starts with a letter or digit. It is the file's name without `.yaml`. A prompt in a folder under `prompts/` is named `<folder>/<name>`, and each part follows the same rule; `lab prompt save` does not write to such folders.
 
@@ -134,16 +152,26 @@ In agent files:
 
 A variant has a `name` and any of `model` (the root agent's), `prompt: { version, name }` (default: the root agent's prompt) and `agent` (another agent file, relative to the agent folder and inside it: no absolute path, no `..`, no link that leads out).
 
+`set`, a variant's `agent`, the `spec` of a tool, and the sub-agents and workflow nodes that an agent file names, at any depth, may not be a hidden file, one with a part that starts with `.` (`.` and `..` themselves do not count). The rule looks at names: a link with a visible name is followed, wherever it leads, so its content is part of the experiment. What an agent file behind a link names is relative to where the link leads. An experiment is refused when it uses an agent file that has no visible name in the agent folder, or only one in the folders of the output that `inputs_sha256` leaves out. It is also refused when a link in the agent folder leads back to a folder the link is in.
+
 In an experiment every prompt, sub-agents' included, stays at the version its `production` label has at the start, or the version the variant sets. Rollouts do not apply.
 
 ## 3. Experiment output
 
 Reports go to `.lab/reports`, which Git ignores, or to `--out`:
 
-- `experiments/<report>.json` is gadk's report. Browse it with `gadk-console --reports <folder>`.
+- `experiments/<report>.json` is gadk's report. Browse it with `gadk-console --project <project> --reports <folder>`.
 - `runs/<report>.json` records what ran and what it cost.
 
-The output must be a folder, not a URL. An experiment that cannot write there fails before its first model call.
+`--out` takes a folder or `gs://<bucket>[/<prefix>]`, with Google's default credentials. An experiment that cannot write there fails with exit code 1 before its first model call.
+
+A bucket also gets `inputs/<experiment>-<time>-<random>.json`, a copy of the inputs, before the first model call. It has `inputs_sha256` and `files`: for each name that the hash covers, `text`, or `base64` for a file that is not UTF-8. Whoever can read the bucket can read these prompts and conversations. To get a file back:
+
+    gcloud storage cat gs://<bucket>/<prefix>/inputs/<name> | jq -j '.files["agent/agent.yaml"].text'
+
+To check the hash: for each name in byte order, hash the length of the name as 8 bytes, big-endian, the name, the length of the content in the same way, and the content, all in one SHA-256.
+
+Uploads to a bucket are tried for up to 30 seconds, once for the inputs and once for the report with its run record. One attempt takes at most 15 seconds. When storing the results fails, the exit code is 2, and the message says whether the report or only its run record was not confirmed. An upload can succeed without an answer, so look in the bucket for the names in the message before you run the experiment again. The account needs only the permission to create objects. When an answer is lost, a report can be stored a few times under different names.
 
 Results go to stdout, and warnings to stderr. For each variant with failed runs, a warning gives the number and the kind of the first error. It never quotes the error's text, which can hold message content and is only in the report. The exit code is:
 
@@ -153,25 +181,61 @@ Results go to stdout, and warnings to stderr. For each variant with failed runs,
 | 1 | The files or the setup are wrong; nothing ran |
 | 2 | Something failed, or every run ended in an error, its own or a scorer's, so there is nothing to compare. In the second case the report is stored. |
 | 3 | The cost reached `max_cost_usd`; the partial report is stored |
-| 4 | A signal stopped it; the partial report is stored |
+| 4 | A signal or the time limit stopped it; the partial report is stored |
 | 130 | A second signal ended it at once; what was not stored yet is lost. A first signal that comes after the report is stored does not change the exit code, and a second one still ends the sending of telemetry. |
 
-**Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 15 seconds, for these and for sending telemetry; the default in Kubernetes is 30.
+**Stopping.** After the first Ctrl-C or SIGTERM no run and no model call starts. Runs in progress have 10 seconds to finish their calls. Then they are given up, and calls still open are charged as estimates. Runs that did not finish have the error `interrupted` in the report. If every run could still finish, the report is complete and the exit code is not 4. A container needs a termination grace period of more than 15 seconds, for these and for sending telemetry; the default in Kubernetes is 30. With a bucket, storing the results can take 30 seconds more, so allow 60. A signal that comes while the inputs are being stored leaves 10 seconds for that. If they are stored by then, every run is `interrupted`; if not, the exit code is 1 and nothing was run. `runner experiment --time-limit <seconds>` does the same when the time is over, counted from the start of the program. A signal that comes while the files are loading also counts: every run is then `interrupted`.
 
 | Key in `runs/<report>.json` | Meaning |
 |---|---|
 | `report`, `experiment`, `agent` | The report's file name, the experiment's name and the first variant's root agent |
 | `inputs_sha256` | Hash of the inputs, see below |
-| `git_commit`, `git_dirty` | `null` when Git cannot say, for example outside a checkout |
+| `inputs` | The copy of the inputs in `inputs/`; `null` for a folder |
+| `git_commit`, `git_dirty` | `null` when Git cannot say, for example outside a checkout. `runner experiment --git-commit <sha> --git-dirty <bool>` sets both, for files that are not in a checkout. |
 | `runner_version` | The version of the platform |
 | `total_cost_usd` | The cost of all model calls at the prices in `models.yaml` |
 | `estimated_calls` | How many calls ended without token counts, for example at a timeout. Each is in the total at an estimate of the most it can have cost: the bytes of its request as input tokens and its output limit as output tokens. The estimate leaves out the contents of files given by URI, text that a search or a URL tool adds, further attempts that gadk makes of the same call, and all candidates after the first when `candidatecount` asks for more. Above 0, the total is partly an estimate. A call is free when every attempt got an error response or could not connect, so that nothing was sent. |
 | `cost_cap_reached` | Whether the total reached `max_cost_usd` |
-| `interrupted` | Whether a signal kept runs from starting or finishing |
+| `interrupted` | Whether a signal or the time limit kept runs from starting or finishing |
 | `judge`, `simulator` | The models that grade and play the user: `provider` and `model` by `models.yaml` name, fallbacks included |
 | `variants` | For each variant its `name`, `agent_file`, `prompts` (the version of each) and `models` (as for `judge`) |
 
-`inputs_sha256` covers the experiment file and its eval set, wherever they are, every file in the agent folder except entries whose name starts with `..`, `models.yaml`, `tools.yaml` and the OpenAPI documents it names. It does not depend on where the checkout is. It leaves out `experiments/` and `runs/` in the output folder, also when that is in the agent folder.
+`inputs_sha256` covers the experiment file and its eval set, wherever they are, every file in the agent folder except entries whose name starts with `.`, `models.yaml`, `tools.yaml` and the OpenAPI documents it names. It does not depend on where the checkout is. It leaves out `experiments/` and `runs/` in the output folder, also when that is in the agent folder.
+
+### On a cluster
+
+`lab submit <agent> <experiment>` sends the files that `inputs_sha256` covers, at most 1,000,000 bytes and all inside the team folder, as a ConfigMap to one Kubernetes Job, which stores its output in the bucket of `cluster.yaml`. The paths of the files, with 100 bytes more for each file, may also take at most 1,000,000 bytes, which is enough for some thousands of files. The hash is the same as for a local run.
+
+A local run follows a link with a visible name wherever it leads. `lab submit` refuses, with exit code 1, a file that a link takes from outside the team folder or from a hidden file or folder in it, so that neither leaves the laptop unseen. It also refuses a path whose `..` leads elsewhere through a link, and a file that is named in two ways, such as `Smoke.yaml` for `smoke.yaml`: in the pod, which has no links, these would be other files.
+
+For the same reason, `lab submit` refuses an agent file that the experiment loads (a variant's, a sub-agent or a workflow node, at any depth) when a link inside the agent folder leads to it, or when its name is written in another case than the file's own. The agent folder itself may be a link, and so may prompts, eval sets and other files that refer to nothing.
+
+The Job and the ConfigMap are removed 24 hours after the end; the files in the bucket stay.
+
+`lab submit`, `lab logs <job>` and `lab stop <job>` print the job's output and end with the exit code of the experiment, as above. Besides:
+
+| Code | Meaning |
+|---|---|
+| 1 | The files or the setup are wrong, `kubectl` or the cluster refused, the job could not be created, or `lab stop` found a job that had already ended |
+| 2 | The job was lost, could not start or was deleted before it started, the cluster was out of reach for 5 minutes, or the result is unknown and may be in the bucket. A job that is out of reach goes on. |
+| 130 | Ctrl-C ended `lab`; the job goes on, unless `lab submit` had not printed its name yet or was deleting it. `lab` says what is known. |
+
+A call of `kubectl` that has no answer after 45 seconds, for example because it waits for a login, counts as one without a connection.
+
+`lab stop` exits 0 when the job had not started. `lab submit --detach` exits 0 once the job exists, and `lab submit` deletes a job that cannot start, unless it starts after all. It also deletes a job whose files could not be sent, and one whose creation was not confirmed. When it cannot, it names the job, and `lab stop` deletes it.
+
+A variable may not be both a key that the experiment needs and a setting in `cluster.yaml`: `lab submit` refuses that with exit code 1.
+
+Kubernetes joins a container's stdout and stderr. `lab` prints log lines, which are JSON, to stderr and everything else to stdout, so the runner's notes are on stdout, unlike in a local run.
+
+| State | Meaning |
+|---|---|
+| `done`, `failed`, `over budget`, `stopped` | The experiment ended with 0, with 1 or 2, with 3, with 4 |
+| `lost` | It was killed or its pod is gone; the results are lost, unless the bucket has a report |
+| `stopping`, `running`, `starting` | |
+| `waiting for room` | The namespace has as many unfinished jobs as it may have |
+| `waiting for a node` | No node has room yet; the cluster may be adding one |
+| `cannot start` | A cause that has lasted 2 minutes, such as a missing key or image |
 
 ## 4. Telemetry
 

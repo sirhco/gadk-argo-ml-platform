@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -10,27 +9,31 @@ use std::time::Duration;
 
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use gadk_agent::Agent;
+use gadk_configurable::config::unmarshal;
 use gadk_engine::runner::PluginConfig;
 use gadk_eval::{
     CaseRun, EvalCase, EvalReport, EvalSet, Evaluator, MeasuredReport, RunMetrics, RunTranscript,
     Variant, VariantReport,
 };
-use gadk_eval_monitor::{ExperimentReport, ReportStore};
+use gadk_eval_monitor::ExperimentReport;
 use gadk_guard::ModelPrice;
+use gadk_platform::env::ProcessEnv;
+use gadk_platform::{go_path_clean, safe_subpath};
 use gadk_prompts::Selector;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentBundle, LoadOptions, RootHeader, Team, agent_file};
 use crate::config::{ExperimentFile, Limits, ToolsFile, VariantEntry, dir_of};
 use crate::cost::{CostMeter, INTERRUPTED};
 use crate::error::{Error, Problem, Problems};
+use crate::inputs::{HIDDEN, Inputs, folder_files, is_hidden, real_paths};
 use crate::limits;
 use crate::models::ModelOptions;
-use crate::telemetry::hex;
+use crate::output::Output;
 use crate::tools::EndpointKind;
+use crate::validate::referred_files;
 
 /// How many conversations run at the same time.
 const CONCURRENCY: usize = 4;
@@ -45,13 +48,12 @@ pub struct ExperimentPlan {
     judge: String,
     simulator: String,
     prices: BTreeMap<String, ModelPrice>,
+    /// Every `tools.yaml` name that a variant uses.
+    tools: BTreeSet<String>,
     variants: Vec<LoadOptions>,
     /// The files read by now, for the hash.
     inputs: Inputs,
 }
-
-/// File contents by a name that does not depend on where the checkout is.
-type Inputs = BTreeMap<OsString, Vec<u8>>;
 
 /// Written beside each stored report, so a result can be traced to its inputs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,6 +64,8 @@ pub struct RunRecord {
     /// SHA-256 of the agent folder, the experiment, its eval set, `models.yaml`, `tools.yaml` and
     /// the OpenAPI specs.
     pub inputs_sha256: String,
+    /// The copy of the inputs in the bucket's `inputs/`; `null` for a folder.
+    pub inputs: Option<String>,
     pub git_commit: Option<String>,
     pub git_dirty: Option<bool>,
     pub runner_version: String,
@@ -99,28 +103,55 @@ pub struct Outcome {
     pub warnings: Vec<String>,
 }
 
+/// The state of the checkout the files came from; `None` where Git cannot say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitState {
+    pub commit: Option<String>,
+    /// Whether there were uncommitted changes.
+    pub dirty: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// How long runs in progress, or storing the inputs before them, may go on after `stop`.
+    pub grace: Duration,
+    /// Default: what Git says about the agent folder.
+    pub git: Option<GitState>,
+}
+
 impl ExperimentPlan {
     /// Loads and checks the experiment at `path`, contacting nothing.
     pub async fn load(agent_dir: &Path, team: &Team, path: &Path) -> Result<Self, Error> {
-        let mut inputs = Inputs::new();
-        for (name, path) in [
-            ("experiment", path),
-            ("models.yaml", &team.models_path),
-            ("tools.yaml", &team.tools_path),
-        ] {
-            inputs.insert(name.into(), read_input(path)?);
-        }
+        // As in `validate`. gadk would make it absolute with `PWD`, where a `..` can lead elsewhere.
+        let agent_dir = &std::path::absolute(agent_dir).map_err(|e| Problem::new(agent_dir, e))?;
+        let mut inputs = Inputs::default();
+        inputs.add("experiment", path)?;
+        inputs.add("models.yaml", &team.models_path)?;
+        inputs.add("tools.yaml", &team.tools_path)?;
         let file = ExperimentFile::load(path)?;
         let name = experiment_name(path)?;
+        if is_hidden(&file.set) {
+            return Err(Problem::new(path, format!("set: {HIDDEN}")).into());
+        }
+        let tools = ToolsFile::load(&team.tools_path).map_err(Error::Invalid)?;
+        for (tool, entry) in &tools.tools {
+            if entry.spec.as_deref().is_some_and(is_hidden) {
+                let message = format!("tools.{tool}.spec: {HIDDEN}");
+                return Err(Problem::new(&team.tools_path, message).into());
+            }
+        }
         let set_path = dir_of(path).join(&file.set);
         let set = EvalSet::load(&set_path)
             .map_err(|e| Problem::new(path, format!("set: {}: {e}", file.set.display())))?;
+        inputs.add("set", &set_path)?;
 
-        inputs.insert("set".into(), read_input(&set_path)?);
-
+        // The output is not known yet; `inputs` checks again without it.
+        let visible = folder_files("agent", agent_dir, &[])?;
+        let visible = real_paths(visible.iter().map(|(_, path)| path));
         let mut problems = Problems::default();
         let mut variants = Vec::new();
         let mut used = BTreeSet::new();
+        let mut tools_used = BTreeSet::new();
         for (i, entry) in file.variants.iter().enumerate() {
             let at = |e: &dyn std::fmt::Display| format!("variants[{i}] ({}): {e}", entry.name);
             let options = match variant_options(agent_dir, entry) {
@@ -132,7 +163,11 @@ impl ExperimentPlan {
             };
             match AgentBundle::load(agent_dir, team, &options).await {
                 Ok(b) => {
+                    if let Err(e) = check_agent_files(agent_dir, &options.file, &visible) {
+                        problems.push(path, at(&e));
+                    }
                     used.extend(b.models);
+                    tools_used.extend(b.tools);
                     variants.push(options);
                 }
                 Err(Error::Invalid(p)) => {
@@ -190,6 +225,7 @@ impl ExperimentPlan {
             judge,
             simulator,
             prices,
+            tools: tools_used,
             variants,
             inputs,
         })
@@ -204,30 +240,46 @@ impl ExperimentPlan {
         self.file.max_cost_usd
     }
 
-    /// Runs every variant and stores the report and its run record in `out`.
-    pub async fn run(&self, team: &Team, out: &Path) -> Result<Outcome, Error> {
-        let never = CancellationToken::new();
-        self.run_until(team, out, &never, Duration::ZERO).await
+    /// The environment variables with the keys that the experiment's models and tools need.
+    pub fn env_names(&self, team: &Team) -> BTreeSet<String> {
+        let models = self
+            .prices
+            .keys()
+            .filter_map(|m| team.models.entry(m)?.key_env());
+        let tools = self.tools.iter().filter_map(|t| team.tools.bearer_env(t));
+        models.chain(tools).map(str::to_owned).collect()
     }
 
-    /// Like [`run`](Self::run), until `stop` is cancelled. From then on no run and no model call starts,
-    /// because each checks `stop` before it does, also when that was during the setup. Runs in progress get `grace` to finish what they are doing and are then given up.
-    /// Everything that finished is stored.
+    /// Runs every variant and stores the report and its run record in the folder or bucket `out`.
+    pub async fn run(&self, team: &Team, out: &Path) -> Result<Outcome, Error> {
+        let output = Output::open(out, &ProcessEnv)?;
+        let never = CancellationToken::new();
+        self.run_until(team, &output, &never, &RunOptions::default())
+            .await
+    }
+
+    /// Like [`run`](Self::run), until `stop` is cancelled. From then on no run and no model call
+    /// starts, because each checks `stop` before it does, also when that was during the setup. Runs
+    /// in progress get `options.grace` to finish what they are doing and are then given up.
+    /// Everything that finished is stored. Storing the inputs gets `options.grace` too; when that is
+    /// not enough, the experiment fails.
     pub async fn run_until(
         &self,
         team: &Team,
-        out: &Path,
+        output: &Output,
         stop: &CancellationToken,
-        grace: Duration,
+        options: &RunOptions,
     ) -> Result<Outcome, Error> {
-        let (store, written) = open_output(out)?;
         let meter = Arc::new(CostMeter::new(
             self.file.max_cost_usd,
             self.prices.clone(),
             stop.clone(),
         ));
-        let (git_commit, git_dirty, warnings) = git_state("git", &self.agent_dir);
-        let inputs_sha256 = self.hash_inputs(team, &written)?;
+        let (git, warnings) = match &options.git {
+            Some(git) => (git.clone(), Vec::new()),
+            None => git_state("git", &self.agent_dir),
+        };
+        let inputs = self.inputs(team, output.written())?;
 
         // Every variant has these limits: they are the folder's.
         let mut limits = Limits::default();
@@ -270,6 +322,12 @@ impl ExperimentPlan {
         };
         let judge = build("judge", &self.judge).await?;
         let simulator = build("simulator", &self.simulator).await?;
+        // Before the first model call: this also shows that the bucket can be written.
+        let interrupted = async {
+            stop.cancelled().await;
+            tokio::time::sleep(options.grace).await;
+        };
+        let stored_inputs = output.put_inputs(&self.name, &inputs, interrupted).await?;
         let turns = self.set.cases.iter().map(|c| match &c.simulation {
             Some(s) => s.max_turns,
             None => u32::try_from(c.turns.len()).unwrap_or(u32::MAX),
@@ -302,7 +360,7 @@ impl ExperimentPlan {
         };
         let interruption = async {
             stop.cancelled().await;
-            tokio::time::sleep(grace).await;
+            tokio::time::sleep(options.grace).await;
             jobs.give_up.cancel();
             std::future::pending::<Infallible>().await
         };
@@ -310,20 +368,17 @@ impl ExperimentPlan {
             done = jobs.run_all(&self.set, self.file.runs) => done?,
             never = interruption => match never {},
         };
-        let report = ExperimentReport::new(&self.name, Timestamp::now(), &variants, report);
+        let mut report = ExperimentReport::new(&self.name, Timestamp::now(), &variants, report);
         meter.close();
 
-        let stored = store
-            .put_experiment(&report)
-            .await
-            .map_err(Error::runtime)?;
-        let record = RunRecord {
-            report: stored.clone(),
+        let mut record = RunRecord {
+            report: String::new(),
             experiment: self.name.clone(),
             agent,
-            inputs_sha256,
-            git_commit,
-            git_dirty,
+            inputs_sha256: inputs.sha256(),
+            inputs: stored_inputs,
+            git_commit: git.commit,
+            git_dirty: git.dirty,
             runner_version: env!("CARGO_PKG_VERSION").to_owned(),
             total_cost_usd: meter.total_usd(),
             estimated_calls: meter.estimated_calls(),
@@ -333,8 +388,7 @@ impl ExperimentPlan {
             simulator: model_records(team, [self.simulator.as_str()]),
             variants: records,
         };
-        let text = serde_json::to_string_pretty(&record).map_err(Error::runtime)?;
-        std::fs::write(out.join(RUNS).join(&stored), text).map_err(Error::runtime)?;
+        output.put(&mut report, &mut record).await?;
         Ok(Outcome {
             report,
             record,
@@ -342,26 +396,46 @@ impl ExperimentPlan {
         })
     }
 
-    /// Hashes names, lengths and contents, so that moving bytes between files changes the result.
-    /// Skips the folders in `written`.
-    fn hash_inputs(&self, team: &Team, written: &[PathBuf]) -> Result<String, Error> {
-        let mut files = self.inputs.clone();
-        collect_files(&self.agent_dir, Path::new("agent"), written, &mut files)?;
-        let tools_dir = dir_of(&team.tools_path);
+    /// Every file the experiment depends on, without the folders in `written`. The experiment, its
+    /// set and the team files are as they were when the plan was loaded. An agent file that a variant
+    /// uses and that is not among them is an error.
+    pub fn inputs(&self, team: &Team, written: &[PathBuf]) -> Result<Inputs, Error> {
+        let mut inputs = self.inputs.clone();
+        inputs.add_folder("agent", &self.agent_dir, written)?;
+        let real = real_paths(inputs.files().map(|f| &f.path));
+        for variant in &self.variants {
+            check_agent_files(&self.agent_dir, &variant.file, &real)?;
+        }
         let tools = ToolsFile::load(&team.tools_path).map_err(Error::Invalid)?;
         for spec in tools.tools.values().filter_map(|t| t.spec.as_ref()) {
-            let mut name = OsString::from("tools/");
-            name.push(spec);
-            files.insert(name, read_input(&tools_dir.join(spec))?);
+            let name = spec
+                .to_str()
+                .ok_or_else(|| Problem::new(&team.tools_path, "spec: must be UTF-8"))?;
+            inputs.add(
+                format!("tools/{name}"),
+                &dir_of(&team.tools_path).join(spec),
+            )?;
         }
-        let mut hash = Sha256::new();
-        for (name, content) in files {
-            for bytes in [name.as_encoded_bytes(), &content] {
-                hash.update((bytes.len() as u64).to_be_bytes());
-                hash.update(bytes);
+        Ok(inputs)
+    }
+
+    /// The agent files of the variants that are not where their name says, by that place, with where
+    /// they really are: a link leads there, or the disk ignores case. In a copy without links, such a
+    /// name, or what the file refers to, can be another file.
+    pub fn moved_agent_files(&self) -> Result<BTreeMap<PathBuf, PathBuf>, Error> {
+        // The agent folder itself may be a link.
+        let dir = self.agent_dir.canonicalize();
+        let dir = dir.map_err(|e| Problem::new(&self.agent_dir, e))?;
+        let mut moved = BTreeMap::new();
+        for variant in &self.variants {
+            for file in agent_files(&dir, &variant.file)? {
+                if file.place != file.real {
+                    let place = file.place.strip_prefix(&dir).unwrap_or(&file.place);
+                    moved.insert(self.agent_dir.join(place), file.real);
+                }
             }
         }
-        Ok(hex(&hash.finalize()))
+        Ok(moved)
     }
 }
 
@@ -461,36 +535,6 @@ impl Jobs<'_> {
     }
 }
 
-/// The folders in the output: gadk's reports, and the run records.
-const REPORTS: &str = "experiments";
-const RUNS: &str = "runs";
-
-/// Opens the output folder and checks that it can be written, before anything is paid for.
-/// Returns the folders that get written.
-fn open_output(out: &Path) -> Result<(ReportStore, Vec<PathBuf>), Error> {
-    let setup = |path: &Path, e: &dyn std::fmt::Display| {
-        Error::Setup(format!("output {}: {e}", path.display()))
-    };
-    // gadk would take a URL, but the run records are files.
-    let url = out
-        .to_str()
-        .filter(|s| !s.contains("://"))
-        .ok_or_else(|| setup(out, &"must be a folder with a UTF-8 path, not a URL"))?;
-    let mut written = Vec::new();
-    for name in [REPORTS, RUNS] {
-        let dir = out.join(name);
-        let probe = dir.join(format!(".write-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&probe, "test"))
-            .and_then(|()| std::fs::remove_file(&probe))
-            .and_then(|()| dir.canonicalize())
-            .map(|dir| written.push(dir))
-            .map_err(|e| setup(&dir, &e))?;
-    }
-    let store = ReportStore::open(url).map_err(|e| setup(out, &e))?;
-    Ok((store, written))
-}
-
 /// The experiment's name, which is its file's.
 pub(crate) fn experiment_name(path: &Path) -> Result<String, Problem> {
     let name = path
@@ -517,6 +561,12 @@ fn variant_options(agent_dir: &Path, v: &VariantEntry) -> Result<LoadOptions, Pr
     options.stand_ins = true;
     options.pin_prompts = true;
     if let Some(file) = &v.agent {
+        if is_hidden(file) {
+            return Err(Problem::new(
+                agent_dir,
+                format!("agent file {file:?}: {HIDDEN}"),
+            ));
+        }
         options.file.clone_from(file);
     }
     options.root_model.clone_from(&v.model);
@@ -536,6 +586,78 @@ fn variant_options(agent_dir: &Path, v: &VariantEntry) -> Result<LoadOptions, Pr
     Ok(options)
 }
 
+/// An agent file that a variant loads, by one of its names.
+struct NamedFile {
+    /// The file or folder that names it.
+    by: PathBuf,
+    /// As it is written there.
+    name: PathBuf,
+    /// Where the name leads when no link is followed after `by`.
+    place: PathBuf,
+    /// Where it really is.
+    real: PathBuf,
+}
+
+/// The agent file `file` and all it refers to, each by every name it is given. gadk has loaded the
+/// files, so they can be read.
+fn agent_files(agent_dir: &Path, file: &Path) -> Result<Vec<NamedFile>, Problem> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    let root = agent_file(agent_dir, file)?;
+    let clean = |path: PathBuf| PathBuf::from(go_path_clean(&path.to_string_lossy()));
+    // gadk drops `x/..` from the path of the root file without following a link `x`.
+    let root = clean(root);
+    // Each with the file or folder that names it, its place, and the path gadk opens.
+    let mut open = vec![(
+        agent_dir.to_path_buf(),
+        file.to_path_buf(),
+        root.clone(),
+        root,
+    )];
+    while let Some((by, name, place, path)) = open.pop() {
+        let real = path.canonicalize().map_err(|e| Problem::new(&path, e))?;
+        if seen.insert(real.clone()) {
+            let data = std::fs::read(&path).map_err(|e| Problem::new(&path, e))?;
+            let config = unmarshal(&data).map_err(|e| Problem::new(&path, e))?;
+            for file in referred_files(&config) {
+                let dir = dir_of(&path);
+                let (target, _) = safe_subpath(dir, &file).map_err(|e| Problem::new(&path, e))?;
+                let place = clean(dir.join(&file));
+                open.push((path.clone(), file.into(), place, target));
+            }
+        }
+        found.push(NamedFile {
+            by,
+            name,
+            place,
+            real,
+        });
+    }
+    Ok(found)
+}
+
+/// Checks that the agent file `file` and all it refers to are among `inputs`, which has real paths.
+/// The written name is not enough: a reference is relative to where a link leads.
+fn check_agent_files(
+    agent_dir: &Path,
+    file: &Path,
+    inputs: &BTreeSet<PathBuf>,
+) -> Result<(), Problem> {
+    for NamedFile { by, name, real, .. } in agent_files(agent_dir, file)? {
+        let refuse = |why| Problem::new(&by, format!("agent file {name:?}: {why}"));
+        if is_hidden(&name) {
+            return Err(refuse(HIDDEN));
+        }
+        if !inputs.contains(&real) {
+            return Err(refuse(NOT_AN_INPUT));
+        }
+    }
+    Ok(())
+}
+
+const NOT_AN_INPUT: &str = "is not among the files of the experiment: it needs a name in the agent \
+     folder that is not hidden, outside the output";
+
 fn model_records<'a>(
     team: &'a Team,
     used: impl IntoIterator<Item = &'a str>,
@@ -553,9 +675,9 @@ fn model_records<'a>(
         .collect()
 }
 
-/// The commit, whether there are uncommitted changes, and why Git could not say. Outside a
+/// The state of the checkout that `dir` is in, and why Git could not say. Outside a
 /// checkout there is no commit and nothing to warn about.
-fn git_state(program: &str, dir: &Path) -> (Option<String>, Option<bool>, Vec<String>) {
+pub fn git_state(program: &str, dir: &Path) -> (GitState, Vec<String>) {
     let git = |args: &[&str]| {
         let out = Command::new(program)
             .env("LC_ALL", "C")
@@ -576,33 +698,11 @@ fn git_state(program: &str, dir: &Path) -> (Option<String>, Option<bool>, Vec<St
     let warnings = error
         .filter(|e| !e.contains("not a git repository (or any"))
         .map(|e| format!("the Git state is not recorded in full: {e}"));
-    (commit.ok(), dirty.ok(), warnings.into_iter().collect())
-}
-
-fn read_input(path: &Path) -> Result<Vec<u8>, Problem> {
-    std::fs::read(path).map_err(|e| Problem::new(path, e))
-}
-
-fn collect_files(dir: &Path, name: &Path, skip: &[PathBuf], out: &mut Inputs) -> Result<(), Error> {
-    let real = dir.canonicalize().map_err(|e| Problem::new(dir, e))?;
-    if skip.contains(&real) {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir).map_err(|e| Problem::new(dir, e))? {
-        let entry = entry.map_err(|e| Problem::new(dir, e))?;
-        // The copies in a Kubernetes ConfigMap volume. Their names change with every update, and the
-        // links beside them lead to the files in use.
-        if entry.file_name().as_encoded_bytes().starts_with(b"..") {
-            continue;
-        }
-        let (path, name) = (entry.path(), name.join(entry.file_name()));
-        if path.is_dir() {
-            collect_files(&path, &name, skip, out)?;
-        } else {
-            out.insert(name.into_os_string(), read_input(&path)?);
-        }
-    }
-    Ok(())
+    let state = GitState {
+        commit: commit.ok(),
+        dirty: dirty.ok(),
+    };
+    (state, warnings.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -612,8 +712,8 @@ mod tests {
 
     #[test]
     fn a_missing_git_is_a_warning() {
-        let (commit, dirty, warnings) = git_state("no-such-git", Path::new("."));
-        assert_eq!((commit, dirty), (None, None));
+        let (state, warnings) = git_state("no-such-git", Path::new("."));
+        assert_eq!((state.commit, state.dirty), (None, None));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 }

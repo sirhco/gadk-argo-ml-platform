@@ -954,3 +954,329 @@ fn the_first_error_of_each_variant_is_named_without_its_text() {
     assert!(!stderr.contains("variant \"a\""), "{stderr}");
     assert!(!stderr.contains("private-text") && !stdout.contains("private-text"));
 }
+
+/// Runs `name` for the agent folder `agent`, as it is written, from the folder `from`.
+fn run_from(from: &Path, name: &str, agent: &str, team: &Path) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_runner"));
+    c.current_dir(from)
+        // What a shell sets. gadk makes paths absolute with it.
+        .env("PWD", from)
+        .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .args([name, "--agent", agent])
+        .arg("--models")
+        .arg(team.join("models.yaml"))
+        .arg("--tools")
+        .arg(team.join("tools.yaml"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if name == "experiment" {
+        c.args(["--name", "x", "--out"]).arg(team.join("out"));
+    }
+    output(c)
+}
+
+/// The `inputs_sha256` of the only run record, which is then removed.
+fn take_hash(team: &Path) -> String {
+    let mut runs = std::fs::read_dir(team.join("out/runs")).unwrap();
+    let path = runs.next().unwrap().unwrap().path();
+    let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    record["inputs_sha256"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn an_experiment_takes_the_agent_folder_as_it_is_written() {
+    use std::os::unix::fs::symlink;
+
+    let dir = experiment("{text: hi}", "1");
+    let root = dir.path();
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "bot/agent.yaml",
+        "agent_class: LoopAgent\nname: bot\nmax_iterations: 1\nsub_agents: [{config_path: subs/mid.yaml}]\n",
+    );
+    write(
+        "bot/subs/mid.yaml",
+        "agent_class: SequentialAgent\nname: mid\nsub_agents: [{config_path: deep/leaf.yaml}]\n",
+    );
+    let leaf = "name: leaf\nmodel: main\ninstruction: Hi.\n";
+    write("bot/subs/deep/leaf.yaml", leaf);
+    write("bot/node.yaml", leaf);
+    write(
+        "bot/flow.yaml",
+        "agent_class: Workflow\nname: bot\nedges: [[START, node.yaml]]\n",
+    );
+    write(
+        "bot/experiments/x.yaml",
+        "set: ../evals/s.yaml\njudge: main\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b, agent: flow.yaml}]\n",
+    );
+    symlink("bot", root.join("link")).unwrap();
+    write("elsewhere/inner/file", "");
+    symlink("elsewhere/inner", root.join("inner")).unwrap();
+    symlink("../bot", root.join("elsewhere/bot")).unwrap();
+
+    let bot = root.join("bot");
+    let mut hashes = Vec::new();
+    for (from, agent) in [
+        (root, bot.to_str().unwrap()),
+        (root, "bot"),
+        (root, "./bot/"),
+        (root, "link"),
+        (root, "bot/../bot"),
+        (&bot, "."),
+        (&bot, "../bot"),
+        // The folder above is `elsewhere`, and by the name in `PWD` it is `root`.
+        (&root.join("inner"), "../bot"),
+    ] {
+        for command in ["validate", "experiment"] {
+            let ran = run_from(from, command, agent, root);
+            let err = text(ran.stderr);
+            assert_eq!(ran.status.code(), Some(0), "{command} {agent}: {err}");
+        }
+        hashes.push(take_hash(root));
+    }
+    hashes.dedup();
+    assert_eq!(hashes.len(), 1, "{hashes:?}");
+
+    // gadk drops `inner/..` from the path, while the system follows the link first. What would run
+    // is then not what is hashed.
+    std::fs::remove_file(root.join("elsewhere/bot")).unwrap();
+    for name in [
+        "evals/s.yaml",
+        "experiments/x.yaml",
+        "agent.yaml",
+        "flow.yaml",
+    ] {
+        let text = std::fs::read_to_string(bot.join(name)).unwrap();
+        write(&format!("elsewhere/bot/{name}"), &text);
+    }
+    write("elsewhere/bot/node.yaml", leaf);
+    write("elsewhere/bot/subs/mid.yaml", leaf);
+    let ran = run_from(root, "experiment", "inner/../bot", root);
+    let err = text(ran.stderr);
+    assert_eq!(ran.status.code(), Some(1), "{err}");
+    assert!(err.contains("is not among the files"), "{err}");
+}
+
+#[test]
+fn a_cycle_of_folder_links_ends_an_experiment() {
+    use std::os::unix::fs::symlink;
+
+    let dir = experiment("{text: hi}", "1");
+    let bot = dir.path().join("bot");
+    std::fs::create_dir(bot.join("sub")).unwrap();
+    // Each path has two ways on, so the walk doubles with every level.
+    symlink("..", bot.join("sub/l1")).unwrap();
+    symlink("../sub", bot.join("sub/l2")).unwrap();
+    for command in ["experiment", "validate"] {
+        let ran = run_from(dir.path(), command, "bot", dir.path());
+        let err = text(ran.stderr);
+        assert_eq!(ran.status.code(), Some(1), "{command}: {err}");
+        assert!(err.contains("/bot/sub/l"), "{command}: {err}");
+        assert!(err.contains("the link leads back"), "{command}: {err}");
+    }
+    // Only an experiment reads every folder.
+    std::fs::remove_dir_all(bot.join("experiments")).unwrap();
+    let ran = run_from(dir.path(), "validate", "bot", dir.path());
+    assert_eq!(ran.status.code(), Some(0), "{}", text(ran.stderr));
+}
+
+/// The only file in `out/<folder>`.
+fn stored(dir: &Path, folder: &str) -> Value {
+    let mut files = std::fs::read_dir(dir.join("out").join(folder)).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_time_limit_stops_an_experiment_like_a_signal() {
+    let dir = experiment("{text: hi, delay_ms: 1500}", "1");
+    std::fs::write(
+        dir.path().join("bot/evals/s.yaml"),
+        "name: s\ncases: [{id: long, turns: [hi, ho], expect: [{regex: '.'}]}]\n",
+    )
+    .unwrap();
+    let mut c = run_experiment(dir.path(), "x");
+    c.args(["--time-limit", "1"]);
+    c.args(["--git-commit", "abc", "--git-dirty", "true"]);
+    let ran = output(c);
+    let stderr = text(ran.stderr);
+    assert_eq!(ran.status.code(), Some(4), "{stderr}");
+    assert!(
+        stderr.contains("the time limit of 1 seconds is reached"),
+        "{stderr}"
+    );
+    let record = stored(dir.path(), "runs");
+    assert_eq!(record["interrupted"], true);
+    assert_eq!(
+        (&record["git_commit"], &record["git_dirty"]),
+        (&json!("abc"), &json!(true))
+    );
+}
+
+#[test]
+fn a_signal_after_the_time_limit_says_what_is_left_of_the_time() {
+    let dir = experiment("{hang: true}", "1");
+    let mut c = run_experiment(dir.path(), "x");
+    c.args(["--time-limit", "1"]);
+    let mut child = c.spawn().unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("the time limit of 1 seconds is reached") {
+        line.clear();
+        assert_ne!(err.read_line(&mut line).unwrap(), 0);
+    }
+    assert!(line.contains("have 10 seconds"), "{line}");
+    std::thread::sleep(Duration::from_secs(3));
+    signal(child.id(), "-TERM");
+    line.clear();
+    err.read_line(&mut line).unwrap();
+    signal(child.id(), "-TERM");
+    assert_eq!(child.wait().unwrap().code(), Some(130), "{line}");
+    let left = line.split_once("in progress have ").unwrap().1;
+    let left: u64 = left.split(' ').next().unwrap().parse().unwrap();
+    assert!((1..=7).contains(&left), "{line}");
+}
+
+/// An experiment that waits for the content of `models.yaml`, and the pipe to write that to.
+fn loading_experiment(dir: &Path) -> (Child, std::fs::File) {
+    let models = dir.join("models.yaml");
+    std::fs::remove_file(&models).unwrap();
+    // Reading a named pipe waits until something is written to it.
+    let made = Command::new("mkfifo").arg(&models).status().unwrap();
+    assert!(made.success());
+    let mut c = run_experiment(dir, "x");
+    // Longer than a clock can count, which must not keep signals from working.
+    c.args(["--time-limit", &u64::MAX.to_string()]);
+    let child = c.spawn().unwrap();
+    // Opening it waits for the runner to read, and by then the runner catches signals.
+    let (tx, opened) = mpsc::channel();
+    std::thread::spawn(move || tx.send(std::fs::OpenOptions::new().write(true).open(models)));
+    let pipe = opened.recv_timeout(DEADLINE).unwrap();
+    (child, pipe.unwrap())
+}
+
+#[test]
+fn a_signal_while_the_files_are_loading_is_not_lost() {
+    let dir = experiment("{text: hi}", "1");
+    let models = dir.path().join("models.yaml");
+    let content = std::fs::read(&models).unwrap();
+    let (mut child, mut pipe) = loading_experiment(dir.path());
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    signal(child.id(), "-TERM");
+    let mut stderr = String::new();
+    // At the end of the output, if the signal has ended the runner.
+    err.read_line(&mut stderr).unwrap();
+    // Whoever opens it from now on gets a normal file.
+    std::fs::remove_file(&models).unwrap();
+    std::fs::write(&models, &content).unwrap();
+    // This fails if the signal has ended the runner, which the exit code shows.
+    let _ = pipe.write_all(&content);
+    drop(pipe);
+    err.read_to_string(&mut stderr).unwrap();
+    let ran = child.wait_with_output().unwrap();
+    let stdout = text(ran.stdout);
+    assert_eq!(ran.status.code(), Some(4), "{stdout}{stderr}");
+    assert!(stdout.contains("cost: $0.0000\n"), "{stdout}");
+    let report = stored(dir.path(), "experiments");
+    let variants = report["report"]["variants"].as_array().unwrap();
+    assert_eq!(variants.len(), 2);
+    for variant in variants {
+        assert_eq!(variant["runs"][0]["transcript"]["error"], "interrupted");
+    }
+}
+
+#[test]
+fn a_second_signal_while_the_files_are_loading_ends_the_process() {
+    let dir = experiment("{text: hi}", "1");
+    let (mut child, _pipe) = loading_experiment(dir.path());
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    signal(child.id(), "-INT");
+    let mut line = String::new();
+    // By then it waits for the second one.
+    err.read_line(&mut line).unwrap();
+    assert!(
+        line.contains("a second signal ends it at once, without a report"),
+        "{line}"
+    );
+    signal(child.id(), "-INT");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > DEADLINE {
+            child.kill().unwrap();
+            panic!("still loading");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(130));
+}
+
+#[test]
+fn an_experiment_stores_its_output_in_a_bucket() {
+    let dir = experiment("{text: hi}", "1");
+    let (host, uploads) = collector();
+    let mut c = command(
+        dir.path(),
+        "experiment",
+        &["--name", "x", "--out", "gs://evals/lab"],
+    );
+    c.env("STORAGE_EMULATOR_HOST", host);
+    let ran = output(c);
+    let (stdout, stderr) = (text(ran.stdout), text(ran.stderr));
+    assert_eq!(ran.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("\nreport: gs://evals/lab/experiments/x-"),
+        "{stdout}"
+    );
+    let paths: Vec<_> = uploads.try_iter().map(|(path, _)| path).collect();
+    let folders = ["inputs", "experiments", "runs"];
+    assert_eq!(paths.len(), folders.len(), "{paths:?}");
+    for (path, folder) in paths.iter().zip(folders) {
+        assert!(
+            path.contains(&format!("name=lab%2f{folder}%2fx-")),
+            "{paths:?}"
+        );
+    }
+}
+
+#[test]
+fn hidden_files_are_refused() {
+    let spec = "openapi: 3.0.0\ninfo: {title: O, version: '1'}\npaths: {/x: {get: {operationId: x, responses: {}}}}\n";
+    for hidden in ["set", "agent", "spec"] {
+        let dir = experiment("{text: hi}", "1");
+        let bot = dir.path().join("bot");
+        let file = bot.join("experiments/x.yaml");
+        let before = std::fs::read_to_string(&file).unwrap();
+        match hidden {
+            "set" => {
+                std::fs::copy(bot.join("evals/s.yaml"), bot.join("evals/.s.yaml")).unwrap();
+                std::fs::write(&file, before.replace("/s.yaml", "/.s.yaml")).unwrap();
+            }
+            "agent" => {
+                std::fs::copy(bot.join("agent.yaml"), bot.join(".alt.yaml")).unwrap();
+                std::fs::write(
+                    &file,
+                    before.replace("{name: b}", "{name: b, agent: .alt.yaml}"),
+                )
+                .unwrap();
+            }
+            _ => {
+                std::fs::write(dir.path().join(".spec.yaml"), spec).unwrap();
+                let tools = "tools:\n  o: {type: openapi, spec: .spec.yaml, endpoints: {live: 'http://x', test: 'http://x'}}\n";
+                std::fs::write(dir.path().join("tools.yaml"), tools).unwrap();
+            }
+        }
+        let ran = output(run_experiment(dir.path(), "x"));
+        let stderr = text(ran.stderr);
+        assert_eq!(ran.status.code(), Some(1), "{hidden}: {stderr}");
+        assert!(stderr.contains("hidden file"), "{hidden}: {stderr}");
+    }
+}

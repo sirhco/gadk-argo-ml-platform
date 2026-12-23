@@ -113,6 +113,29 @@ The runner prints the reason to stderr and exits 1.
 | `… is fake` | The agent uses a test model. Name a real one. |
 | `auth: is required` or `sessions: is required` | Complete `platform.yaml`. |
 
+## Experiment Job Does Not Finish
+
+For jobs of `lab submit`. `lab jobs` shows the state and its cause, and `lab logs <job>` the output, until the job is removed 24 hours after its end. [The contract](DATA_CONTRACTS.md#on-a-cluster) lists the states, and [the guide](CLUSTER.md) covers the setup.
+
+| State or message | Do |
+|---|---|
+| `waiting for room` | Wait, or stop another job. Kubernetes tries again with growing pauses, so it can take minutes after a place is free. |
+| `waiting for a node` | Wait for the cluster to add one. If none comes, `cpu` or `memory` in `cluster.yaml` may be more than any node has. |
+| `cannot start` with `couldn't find key` | Add the key to the Secret, or fix its name in `models.yaml` or `tools.yaml`. |
+| `cannot start` with `secret "…" not found` | Create the Secret, or fix `keys_secret` or `google_credentials_secret` in `cluster.yaml`. |
+| `cannot start` with `ErrImagePull` or `ImagePullBackOff` | Check the digest in `cluster.yaml`, and whether the cluster may pull the image. |
+| `failed` | `lab logs <job>` has the runner's message. `unexpected argument` means that the image is older than `lab`. |
+| `failed` with `storing the inputs` | No model was called. The message has the cause: often the service account cannot sign in or may not create objects in the bucket, or the bucket's name is wrong. |
+| `failed` with `storing the report failed` or `storing its run record failed` | The upload was not confirmed, but the files may be in the bucket. Look there for the names in the message before you run the experiment again. The model calls are paid for. |
+| `lost` | Look in the bucket first, in `experiments/` under `reports`, for a report that starts with the experiment's name and has the time of this job. Without one, the results are lost. The model calls are paid for either way. |
+| `lost` with `OOMKilled` | The same, and raise `memory` in `cluster.yaml` before you run it again. |
+| `lost` with `DeadlineExceeded` | The pod was still there 10 minutes after the time limit. If `lab logs <job>` has no output, its image took too long to arrive and nothing ran. Otherwise the runner did not stop: look in the bucket as above, keep the log and report it. |
+| `lab` says that the result is unknown | The job or its pod was deleted. Look in the bucket, as for `lost`. |
+
+`lab submit` deletes a job of its own that cannot start, so submit it again after the fix. A job that was submitted with `--detach` stays, and can start by itself after a fix in the cluster. A change in the team's files needs a new job.
+
+`lab stop <job>` removes a job whose image or pod is stuck. If its node is lost, `lab stop` follows the pod for as long as Kubernetes keeps it. Ctrl-C ends the waiting, and the job goes once the pod does.
+
 ## Roll Back
 
 Needs a person's approval.

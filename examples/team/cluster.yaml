@@ -1,0 +1,7 @@
+# Where `lab submit` runs experiments. The operator gives you these values: docs/CLUSTER.md.
+namespace: experiments
+# From the release notes. This digest is only an example.
+image: ghcr.io/sirhco/gadk-ml-platform/runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+reports: gs://my-bucket/lab
+env:
+  GOOGLE_CLOUD_PROJECT: my-project

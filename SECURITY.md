@@ -28,7 +28,7 @@ Do not open a public issue. Use **Security > Report a vulnerability** on this re
 - **A tool's token does not come back.** When a tool's server repeats it, it is replaced by `<redacted>`. The rest of a tool's result stays in the events of a run.
 - **Secrets stay in the environment.** Files name environment variables. `task sec` scans the Git history and the working tree.
 - **Small image.** The container runs as a non-root user and has no shell.
-- **Supply chain.** CI fails on known vulnerabilities in dependencies. Releases have checksums, an SBOM and build provenance.
+- **Supply chain.** CI fails on known vulnerabilities in dependencies. Releases have checksums, an SBOM and build provenance, and the runner image has build provenance too.
 
 ## What stays with each team
 

@@ -53,18 +53,22 @@ REQUIRED_FILES=(
   "Cargo.toml"
   "Dockerfile"
   "examples/team/models.yaml"
+  "examples/team/cluster.yaml"
+  "deploy/experiments/kustomization.yaml"
   "Cargo.lock"
   "Taskfile.yml"
   "mise.toml"
   ".devcontainer/devcontainer.json"
   "api/openapi.yaml"
   "docs/ARCHITECTURE.md"
+  "docs/CLUSTER.md"
   "docs/DATA_CONTRACTS.md"
   "docs/RUNBOOK.md"
   "docs/HANDOFF_ACCEPTANCE.md"
   "docs/adr/0002-ai-service-guardrails.md"
   "docs/adr/0003-config-first-agents.md"
   "docs/adr/0004-four-stages.md"
+  "docs/adr/0005-argo-cd-or-flux.md"
   "ops/alerts.yaml"
   "ops/dashboard.json"
   "ops/docker-compose.yml"
@@ -77,6 +81,7 @@ REQUIRED_FILES=(
   ".github/dependabot.yml"
   ".github/ruleset.json"
   "scripts/apply-gh-rulesets.sh"
+  "scripts/cluster-test.sh"
   "scripts/image-test.sh"
   "scripts/smoke-test.sh"
   "scripts/verify-handoff.sh"
@@ -195,7 +200,7 @@ import pathlib, re, sys
 
 required = [
     "setup", "fmt", "lint", "test:unit", "test:integration",
-    "test:race", "fuzz", "sec", "build", "ci", "verify-handoff", "smoke",
+    "test:race", "test:cluster", "fuzz", "sec", "build", "ci", "verify-handoff", "smoke",
 ]
 text = pathlib.Path("Taskfile.yml").read_text(encoding="utf-8")
 tasks = text.split("\ntasks:\n", 1)[-1]

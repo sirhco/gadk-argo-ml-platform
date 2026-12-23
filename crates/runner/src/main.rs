@@ -3,10 +3,12 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use runtime::Error;
-use runtime::commands;
+use runtime::commands::{self, ExperimentRun};
+use runtime::experiment::GitState;
 use runtime::tools::EndpointKind;
 use runtime::validate::validate;
 
@@ -61,9 +63,18 @@ enum Command {
         /// The experiment: a file name in `experiments/`, without `.yaml`.
         #[arg(long)]
         name: String,
-        /// Where to store the report.
+        /// Where to store the report: a folder or gs://<bucket>[/<prefix>].
         #[arg(long)]
         out: PathBuf,
+        /// Stop after this many seconds, with a partial report.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        time_limit: Option<u64>,
+        /// The commit of the checkout the files come from, when they are not in one.
+        #[arg(long, requires = "git_dirty")]
+        git_commit: Option<String>,
+        /// Whether that checkout had uncommitted changes.
+        #[arg(long, requires = "git_commit", action = clap::ArgAction::Set)]
+        git_dirty: Option<bool>,
     },
 }
 
@@ -112,9 +123,27 @@ async fn run(command: Command) -> Result<u8, Error> {
             commands::print_result(format_args!("{}: ok", files.agent.display()))?;
             Ok(0)
         }
-        Command::Experiment { files, name, out } => {
-            let team = commands::load_team(&files.models, &files.tools)?;
-            commands::experiment(&team, &files.agent, &name, &out).await
+        Command::Experiment {
+            files,
+            name,
+            out,
+            time_limit,
+            git_commit,
+            git_dirty,
+        } => {
+            commands::experiment(ExperimentRun {
+                models: &files.models,
+                tools: &files.tools,
+                agent_dir: &files.agent,
+                name: &name,
+                out: &out,
+                time_limit: time_limit.map(Duration::from_secs),
+                git: git_commit.map(|commit| GitState {
+                    commit: Some(commit),
+                    dirty: git_dirty,
+                }),
+            })
+            .await
         }
     }
 }

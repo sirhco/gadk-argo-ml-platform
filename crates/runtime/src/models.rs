@@ -198,7 +198,7 @@ impl ModelCatalog {
 
     /// A custom `base_url` speaks Chat Completions, which most compatible servers implement.
     fn openai_config(&self, e: &ModelEntry) -> Result<gadk_openai::ClientConfig, String> {
-        let key = e.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
+        let key = e.key_env().unwrap_or_default();
         let api_key = self
             .env
             .var(key)
@@ -677,7 +677,8 @@ mod tests {
     #[tokio::test]
     async fn a_call_is_free_only_when_nothing_was_sent() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        // What the server answers to its first connection, after which it refuses all others.
+        // What the server answers to the first connection of the call, after which it refuses all
+        // others. `None`: it refuses the first one too.
         for (first, estimated) in [
             (None, 0),
             (Some("HTTP/1.1 503 X\r\ncontent-length: 0\r\n\r\n"), 0),
@@ -686,14 +687,23 @@ mod tests {
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                if let Some(first) = first {
-                    let (mut c, _) = listener.accept().await.unwrap();
-                    drop(listener);
+            // Closes the listener after one connection. While that is open, the port refuses others
+            // and no other process gets it.
+            let accept = async move { listener.accept().await.unwrap().0 };
+            let _open = if let Some(first) = first {
+                tokio::spawn(async move {
+                    let mut c = accept.await;
                     let _ = c.read(&mut [0; 4096]).await;
                     let _ = c.write_all(first.as_bytes()).await;
-                }
-            });
+                    let _ = c.shutdown().await;
+                    c
+                })
+            } else {
+                // The call itself must never connect, so the test takes the one connection.
+                let _own = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let c = accept.await;
+                tokio::spawn(async move { c })
+            };
             let yaml = format!("models:\n  m: {}\n", openai(&format!("http://{addr}")));
             assert_eq!(charged(&yaml, 1).await.1, estimated, "{first:?}");
         }

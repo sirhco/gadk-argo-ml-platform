@@ -1,6 +1,6 @@
 //! `ToolCatalog`: the remote tools of `tools.yaml`, and the `RemoteTool` factory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,6 +8,7 @@ use gadk_agent::Toolset;
 use gadk_agent::tool::ToolPredicate;
 use gadk_configurable::{ConfigError, GoMap, GoValue, ToolsetFactory};
 use gadk_platform::env::EnvProvider;
+use parking_lot::Mutex;
 
 use crate::config::{ToolEntry, ToolType, ToolsFile};
 use crate::error::{Problem, Problems};
@@ -28,6 +29,9 @@ pub enum EndpointKind {
     Live,
     Test,
 }
+
+/// The names of the tools that agents were given.
+pub type UsedTools = Arc<Mutex<BTreeSet<String>>>;
 
 /// Builds toolsets by their `tools.yaml` name.
 pub struct ToolCatalog {
@@ -95,15 +99,26 @@ impl ToolCatalog {
     }
 
     /// The factory registered as `RemoteTool`. With `stand_ins` it checks the arguments and
-    /// contacts nothing.
-    pub fn factory(self: &Arc<Self>, kind: EndpointKind, stand_ins: bool) -> ToolsetFactory {
+    /// contacts nothing. It adds the name of each tool it builds to `used`.
+    pub fn factory(
+        self: &Arc<Self>,
+        kind: EndpointKind,
+        stand_ins: bool,
+        used: UsedTools,
+    ) -> ToolsetFactory {
         let catalog = self.clone();
         Arc::new(move |_registry, _ctx, args| {
             let result = catalog
-                .build(args.as_ref(), kind, stand_ins)
+                .build(args.as_ref(), kind, stand_ins, &used)
                 .map_err(ConfigError::msg);
             Box::pin(async move { result })
         })
+    }
+
+    /// The environment variable with the token of `tool`.
+    pub fn bearer_env(&self, tool: &str) -> Option<&str> {
+        let auth = self.entries.get(tool)?.auth.as_ref()?;
+        Some(&auth.bearer_env)
     }
 
     fn build(
@@ -111,6 +126,7 @@ impl ToolCatalog {
         args: Option<&GoMap>,
         kind: EndpointKind,
         stand_ins: bool,
+        used: &UsedTools,
     ) -> Result<Arc<dyn Toolset>, String> {
         let RemoteArgs {
             endpoint: name,
@@ -120,6 +136,7 @@ impl ToolCatalog {
             .entries
             .get(&name)
             .ok_or_else(|| format!("unknown tool {name:?} (not in tools.yaml)"))?;
+        used.lock().insert(name.clone());
         let url = match kind {
             EndpointKind::Live => &entry.endpoints.live,
             EndpointKind::Test => entry.endpoints.test.as_ref().ok_or_else(|| {

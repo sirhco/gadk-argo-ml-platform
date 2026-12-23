@@ -13,6 +13,8 @@ RUN --mount=type=cache,id=runner-cargo-registry,sharing=locked,target=/usr/local
     cargo build --locked --release --package runner && cp target/release/runner /runner
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+# Connects the package on ghcr.io to this repository.
+LABEL org.opencontainers.image.source=https://github.com/sirhco/gadk-ml-platform
 ARG GIT_SHA=unknown
 ARG BUILD_ID=unknown
 ENV GIT_SHA=$GIT_SHA BUILD_ID=$BUILD_ID

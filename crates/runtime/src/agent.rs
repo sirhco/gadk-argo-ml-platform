@@ -23,7 +23,7 @@ use crate::config::{
 use crate::cost::CostMeter;
 use crate::error::{Error, Problem, Problems};
 use crate::models::{CatalogResolver, ModelCatalog, ModelOptions};
-use crate::tools::{ALLOWED_TOOLS, EndpointKind, ToolCatalog, check_specs};
+use crate::tools::{ALLOWED_TOOLS, EndpointKind, ToolCatalog, UsedTools, check_specs};
 
 /// The files agents of a team share.
 pub struct Team {
@@ -157,6 +157,8 @@ pub struct AgentBundle {
     pub limits: Limits,
     /// Every `models.yaml` name the agent uses, without fallbacks.
     pub models: BTreeSet<String>,
+    /// Every `tools.yaml` name the agent uses.
+    pub tools: BTreeSet<String>,
     /// Every prompt the agent uses, with the version in use at load.
     pub prompts: BTreeMap<String, u32>,
 }
@@ -190,6 +192,7 @@ impl AgentBundle {
             .map_err(|e| Problem::new(dir.join("prompts"), e))?;
 
         let used_models = Arc::new(Mutex::new(BTreeSet::new()));
+        let used_tools = UsedTools::default();
         let registry = Registry::builder()
             .model_resolver(Arc::new(CatalogResolver {
                 catalog: team.models.clone(),
@@ -213,7 +216,8 @@ impl AgentBundle {
         registry
             .register_toolset_factory(
                 "RemoteTool",
-                team.tools.factory(options.endpoints, options.stand_ins),
+                team.tools
+                    .factory(options.endpoints, options.stand_ins, used_tools.clone()),
             )
             .map_err(Error::runtime)?;
         let agent = registry
@@ -236,10 +240,12 @@ impl AgentBundle {
             );
         }
         let models = used_models.lock().clone();
+        let tools = used_tools.lock().clone();
         Ok(Self {
             agent,
             limits,
             models,
+            tools,
             prompts: versions,
         })
     }

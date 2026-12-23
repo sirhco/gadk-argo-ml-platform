@@ -9,9 +9,12 @@ use std::time::Duration;
 
 use common::{TeamDir, main_model};
 use gadk_eval_monitor::ReportStore;
+use gadk_platform::env::MapEnv;
 use runtime::Error;
-use runtime::agent::Team;
-use runtime::experiment::{ExperimentPlan, Outcome};
+use runtime::agent::{AgentBundle, LoadOptions, Team};
+use runtime::experiment::{ExperimentPlan, Outcome, RunOptions};
+use runtime::output::Output;
+use runtime::tools::EndpointKind;
 use tokio_util::sync::CancellationToken;
 
 const SET: &str = "name: s\ncases: [{id: c, turns: [hi], expect: [{regex: '.'}]}]\n";
@@ -409,18 +412,21 @@ async fn a_rollout_does_not_mix_prompt_versions() {
     }
 }
 
-#[tokio::test]
+// The paused time moves only while every run waits, so four calls start before the first reply.
+#[tokio::test(start_paused = true)]
 async fn a_fallback_does_not_start_after_the_cap() {
-    // Three calls spend the cap while the first one is failing.
+    // The second call spends the cap while the first one is failing. The other two are in progress
+    // by then, so they finish and are paid for.
     let t = team(
         "models:\n  main: {provider: fake, model: f, price: {input: 1, output: 1}, fallback: spare, \
-         replies: [{delay_ms: 200, error: {code: 503, message: x}}, {text: hi, delay_ms: 20}]}\n  \
+         replies: [{delay_ms: 200, error: {code: 503, message: x}}, \
+         {text: hi, delay_ms: 20, tokens: {input: 30, output: 15}}, {text: hi, delay_ms: 40}]}\n  \
          spare: {provider: fake, model: g, price: {input: 1, output: 1}}\n",
         "runs: 20\nmax_cost_usd: 0.000045\nvariants: [{name: a}, {name: b}]\n",
     );
     let (o, team) = run_team(&t).await;
     assert_eq!((calls(&team, "main"), calls(&team, "spare")), (4, 0));
-    assert!((o.record.total_cost_usd - 45e-6).abs() < 1e-12);
+    assert!((o.record.total_cost_usd - 75e-6).abs() < 1e-12);
     assert_eq!(o.record.estimated_calls, 0);
     let error = run_error(&o, 0);
     assert!(error.contains("cost cap reached: max_cost_usd"), "{error}");
@@ -528,6 +534,209 @@ async fn the_hash_covers_every_input_and_no_output() {
 }
 
 #[tokio::test]
+async fn hidden_files_are_not_inputs() {
+    let t = team(
+        &main_model(""),
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    let inputs = async || plan(&t).await.unwrap().inputs(&t.team(), &[]).unwrap();
+    let before = inputs().await.sha256();
+    t.write("agents/bot/.env", "KEY=secret");
+    t.write("agents/bot/.idea/x.yaml", "secret");
+    let after = inputs().await;
+    assert_eq!(after.sha256(), before);
+    assert!(!after.to_json().contains("secret"));
+    // Not `..`, which the path of the eval set has.
+    let hidden = |p: &std::path::Path| {
+        let is_hidden = |c| matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.'));
+        p.components().any(is_hidden)
+    };
+    // The temporary folder itself can have a hidden name.
+    let own = |p: &std::path::Path| p.strip_prefix(t.dir.path()).unwrap().to_owned();
+    assert!(!after.files().any(|f| hidden(&own(&f.path))));
+}
+
+#[tokio::test]
+async fn an_experiment_that_needs_a_hidden_file_is_refused() {
+    let two = "max_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n";
+    let refused = async |t: &TeamDir, want: &str| {
+        let e = plan(t).await.err().unwrap();
+        assert_eq!(e.exit_code(), 1);
+        assert!(e.to_string().contains(want), "{want}: {e}");
+    };
+    for set in ["../evals/.s.yaml", "../.evals/s.yaml", ".././.evals/s.yaml"] {
+        let t = team(&main_model(""), two);
+        t.write("agents/bot/evals/.s.yaml", SET);
+        t.write("agents/bot/.evals/s.yaml", SET);
+        t.write(
+            "agents/bot/experiments/x.yaml",
+            &format!("set: {set}\n{two}"),
+        );
+        refused(&t, "set: a hidden file").await;
+    }
+    let t = team(
+        &main_model(""),
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b, agent: .alt.yaml}]\n",
+    );
+    t.write("agents/bot/.alt.yaml", common::AGENT);
+    refused(&t, "variants[1] (b)").await;
+
+    let t = team(&main_model(""), two);
+    t.write("specs/.orders.yaml", SPEC);
+    t.write(
+        "tools.yaml",
+        "tools:\n  orders: {type: openapi, spec: specs/.orders.yaml, endpoints: {live: 'http://localhost', test: 'http://localhost'}}\n",
+    );
+    refused(&t, "tools.orders.spec: a hidden file").await;
+}
+
+#[tokio::test]
+async fn an_agent_file_that_refers_to_a_hidden_file_is_refused() {
+    let with_sub = |name: &str, sub: &str| {
+        format!("agent_class: LoopAgent\nname: {name}\nsub_agents: [{{config_path: {sub}}}]\n")
+    };
+    let workflow = "agent_class: Workflow\nname: bot\nedges: [[START, .sub.yaml]]\n".to_owned();
+    let leaf = "name: leaf\nmodel: main\ninstruction: Hi.\n".to_owned();
+    let bot = common::AGENT.to_owned();
+    // The files beside `agent.yaml`, and the message.
+    for (files, want) in [
+        (
+            vec![
+                ("agent.yaml", with_sub("bot", ".sub.yaml")),
+                (".sub.yaml", leaf.clone()),
+            ],
+            "variants[0] (a): {dir}/agent.yaml: agent file \".sub.yaml\": a hidden file",
+        ),
+        (
+            vec![
+                ("agent.yaml", with_sub("bot", "subs/mid.yaml")),
+                ("subs/mid.yaml", with_sub("mid", ".deep/leaf.yaml")),
+                ("subs/.deep/leaf.yaml", leaf.clone()),
+            ],
+            "/subs/mid.yaml: agent file \".deep/leaf.yaml\": a hidden file",
+        ),
+        (
+            vec![
+                ("agent.yaml", bot),
+                ("alt.yaml", with_sub("bot", ".sub.yaml")),
+                (".sub.yaml", leaf.clone()),
+            ],
+            "variants[1] (b): {dir}/alt.yaml: agent file \".sub.yaml\": a hidden file",
+        ),
+        (
+            vec![("agent.yaml", workflow), (".sub.yaml", leaf.clone())],
+            "variants[0] (a): {dir}/agent.yaml: agent file \".sub.yaml\": a hidden file",
+        ),
+    ] {
+        let alt = files.iter().any(|(name, _)| *name == "alt.yaml");
+        let b = if alt {
+            "{name: b, agent: alt.yaml}"
+        } else {
+            "{name: b}"
+        };
+        let t = team(
+            &main_model(""),
+            &format!("judge: main\nmax_cost_usd: 1\nvariants: [{{name: a}}, {b}]\n"),
+        );
+        for (name, text) in &files {
+            t.write(&format!("agents/bot/{name}"), text);
+        }
+        let want = want.replace("{dir}", t.agent_dir().to_str().unwrap());
+        let e = plan(&t).await.err().expect(&want);
+        assert_eq!(e.exit_code(), 1);
+        assert!(e.to_string().contains(&want), "{want}: {e}");
+        // Only an experiment refuses it.
+        let options = LoadOptions::new(EndpointKind::Test);
+        let served = AgentBundle::load(&t.agent_dir(), &t.team(), &options).await;
+        assert!(served.is_ok(), "{:?}", served.err());
+    }
+}
+
+/// A Kubernetes ConfigMap volume: each file is a link through the hidden `..data`.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_visible_link_to_a_hidden_file_is_an_input() {
+    use std::os::unix::fs::symlink;
+    let t = team(
+        &main_model(""),
+        "judge: main\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+    );
+    t.write(
+        "agents/bot/..data/agent.yaml",
+        "agent_class: LoopAgent\nname: bot\nsub_agents: [{config_path: sub.yaml}]\n",
+    );
+    t.write(
+        "agents/bot/..data/sub.yaml",
+        "name: sub\nmodel: main\ninstruction: Linked.\n",
+    );
+    std::fs::remove_file(t.agent_dir().join("agent.yaml")).unwrap();
+    for name in ["agent.yaml", "sub.yaml"] {
+        symlink(format!("..data/{name}"), t.agent_dir().join(name)).unwrap();
+    }
+    let inputs = plan(&t).await.unwrap().inputs(&t.team(), &[]).unwrap();
+    let copy: serde_json::Value = serde_json::from_str(&inputs.to_json()).unwrap();
+    let sub = copy["files"]["agent/sub.yaml"]["text"].as_str().unwrap();
+    assert!(sub.contains("Linked."), "{copy}");
+}
+
+/// References are relative to where a link leads, so a visible link can lead to a file that has no
+/// visible name.
+#[cfg(unix)]
+#[tokio::test]
+async fn every_agent_file_is_an_input_or_refused() {
+    let sub = |name: &str, file: &str| {
+        format!("agent_class: LoopAgent\nname: {name}\nsub_agents: [{{config_path: {file}}}]\n")
+    };
+    let leaf = "name: leaf\nmodel: main\ninstruction: Hi.\n";
+    let linked = |folder: &str| {
+        let t = team(
+            &main_model(""),
+            "judge: main\nmax_cost_usd: 1\nvariants: [{name: a}, {name: b}]\n",
+        );
+        t.write("agents/bot/agent.yaml", &sub("bot", "mid.yaml"));
+        t.write(
+            &format!("agents/bot/{folder}/mid.yaml"),
+            &sub("mid", "leaf.yaml"),
+        );
+        t.write(&format!("agents/bot/{folder}/leaf.yaml"), leaf);
+        let link = t.agent_dir().join("mid.yaml");
+        std::os::unix::fs::symlink(format!("{folder}/mid.yaml"), link).unwrap();
+        t
+    };
+    let want = "agent file \"leaf.yaml\": is not among the files of the experiment";
+
+    let t = linked(".hid");
+    let e = plan(&t).await.err().expect("a leaf without a visible name");
+    assert_eq!(e.exit_code(), 1);
+    assert!(e.to_string().contains("variants[0] (a)"), "{e}");
+    assert!(e.to_string().contains(want), "{e}");
+
+    // With a visible name of its own, as in a ConfigMap volume, it is an input.
+    let link = t.agent_dir().join("leaf.yaml");
+    std::os::unix::fs::symlink(".hid/leaf.yaml", link).unwrap();
+    let hash = async |t: &TeamDir| {
+        let inputs = plan(t).await.unwrap().inputs(&t.team(), &[]);
+        inputs.unwrap().sha256()
+    };
+    let before = hash(&t).await;
+    t.write("agents/bot/.hid/leaf.yaml", &leaf.replace("Hi", "Ho"));
+    assert_ne!(hash(&t).await, before);
+
+    // The name can be in another folder.
+    hash(&linked("shared")).await;
+
+    // The output is not an input, which only the run knows.
+    let t = linked("out/runs");
+    let team = t.team();
+    let plan = plan(&t).await.unwrap();
+    let e = plan.run(&team, &t.agent_dir().join("out")).await;
+    let e = e.err().expect("a leaf in the output");
+    assert_eq!(e.exit_code(), 1);
+    assert!(e.to_string().contains(want), "{e}");
+    assert_eq!(calls(&team, "main"), 0);
+}
+
+#[tokio::test]
 async fn an_output_that_cannot_be_written_is_refused_before_any_call() {
     let t = team(
         &main_model(""),
@@ -539,7 +748,6 @@ async fn an_output_that_cannot_be_written_is_refused_before_any_call() {
     for (out, want) in [
         (format!("{root}/file"), "file"),
         (format!("{root}/half"), "runs"),
-        ("gs://bucket/reports".to_owned(), "must be a folder"),
         (format!("file://{root}/x"), "must be a folder"),
     ] {
         let team = t.team();
@@ -650,9 +858,11 @@ async fn nothing_starts_after_an_interruption() {
             .await
             .unwrap();
         let out = t.dir.path().join("out");
+        let output = Output::open(&out, &MapEnv::default()).unwrap();
         let stop = CancellationToken::new();
         stop.cancel();
-        let done = plan.run_until(&team, &out, &stop, Duration::ZERO);
+        let options = RunOptions::default();
+        let done = plan.run_until(&team, &output, &stop, &options);
         let o = done.await.unwrap();
         assert!(o.record.interrupted);
         assert_eq!(calls(&team, "main"), 0);
@@ -674,6 +884,7 @@ async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
         .await
         .unwrap();
     let out = t.dir.path().join("out");
+    let output = Output::open(&out, &MapEnv::default()).unwrap();
     let main = team.models.fake("main").unwrap();
     let stop = CancellationToken::new();
     let busy = async {
@@ -682,8 +893,11 @@ async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
         }
         stop.cancel();
     };
-    let grace = Duration::from_millis(100);
-    let run = plan.run_until(&team, &out, &stop, grace);
+    let options = RunOptions {
+        grace: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let run = plan.run_until(&team, &output, &stop, &options);
     let done = async { tokio::join!(run, busy).0 };
     let o = tokio::time::timeout(Duration::from_secs(30), done)
         .await
@@ -707,4 +921,85 @@ async fn an_interruption_keeps_finished_runs_and_gives_up_the_others() {
     assert!(out.join("experiments").join(&o.record.report).is_file());
     let text = std::fs::read_to_string(out.join("runs").join(&o.record.report)).unwrap();
     assert!(text.contains("\"interrupted\": true"), "{text}");
+}
+
+#[tokio::test]
+async fn only_the_keys_of_used_models_and_tools_are_needed() {
+    let price = "price: {input: 1, output: 1}";
+    let t = team(
+        &format!(
+            "models:\n  main: {{provider: openai, model: m, {price}, fallback: spare}}\n  \
+             spare: {{provider: openai, model: m, base_url: 'http://x/v1', api_key_env: SPARE_KEY, {price}}}\n  \
+             judge: {{provider: openai, model: m, api_key_env: JUDGE_KEY, {price}}}\n  \
+             user: {{provider: openai, model: m, api_key_env: USER_KEY, {price}}}\n  \
+             fake: {{provider: fake, model: m, {price}}}\n  \
+             unused: {{provider: openai, model: m, api_key_env: UNUSED_KEY, {price}}}\n"
+        ),
+        "max_cost_usd: 1\njudge: judge\nsimulator: user\nvariants: [{name: a}, {name: b, model: fake}]\n",
+    );
+    let tool = |name: &str| {
+        format!(
+            "  {name}: {{type: mcp, endpoints: {{live: 'http://x', test: 'http://x'}}, auth: {{bearer_env: {}_TOKEN}}}}\n",
+            name.to_uppercase()
+        )
+    };
+    t.write(
+        "tools.yaml",
+        &format!("tools:\n{}{}", tool("used"), tool("idle")),
+    );
+    t.write(
+        "agents/bot/agent.yaml",
+        &format!(
+            "{}tools: [{{name: RemoteTool, args: {{endpoint: used}}}}]\n",
+            common::AGENT
+        ),
+    );
+    let names = plan(&t).await.unwrap().env_names(&t.team());
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "JUDGE_KEY",
+            "OPENAI_API_KEY",
+            "SPARE_KEY",
+            "USED_TOKEN",
+            "USER_KEY"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_keys_of_every_variant_and_sub_agent_are_needed() {
+    let t = team(
+        &main_model(""),
+        "max_cost_usd: 1\nvariants: [{name: a}, {name: b, agent: alt.yaml}]\n",
+    );
+    let endpoints = "type: mcp, endpoints: {live: 'http://x', test: 'http://x'}";
+    t.write(
+        "tools.yaml",
+        &format!(
+            "tools:\n  one: {{{endpoints}, auth: {{bearer_env: ONE}}}}\n  \
+             two: {{{endpoints}, auth: {{bearer_env: TWO}}}}\n  open: {{{endpoints}}}\n"
+        ),
+    );
+    let remote = |name: &str| format!("{{name: RemoteTool, args: {{endpoint: {name}}}}}");
+    let agent = common::AGENT;
+    t.write(
+        "agents/bot/agent.yaml",
+        &format!("{agent}tools: [{}, {}]\n", remote("one"), remote("open")),
+    );
+    t.write(
+        "agents/bot/alt.yaml",
+        &format!("{agent}sub_agents: [{{config_path: sub.yaml}}]\n"),
+    );
+    t.write(
+        "agents/bot/sub.yaml",
+        &format!(
+            "name: sub\nmodel: main\ninstruction: Hi.\ntools: [{}]\n",
+            remote("two")
+        ),
+    );
+    let names = plan(&t).await.unwrap().env_names(&t.team());
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    assert_eq!(names, ["ONE", "TWO"]);
 }

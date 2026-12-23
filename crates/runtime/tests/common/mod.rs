@@ -1,6 +1,7 @@
 //! A team folder in a temporary directory, and a server for it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -255,5 +256,90 @@ impl McpStub {
             .iter()
             .filter_map(|(_, m)| m.strip_prefix("tools/call "));
         calls.map(str::to_owned).collect()
+    }
+}
+
+/// How a [`Bucket`] answers an upload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Answer {
+    /// Stores nothing.
+    Refuse(u16),
+    /// Stores the object but fails to say so.
+    Lose,
+    /// Stores nothing and never answers.
+    Hang,
+}
+
+/// A stand-in for Cloud Storage that only takes new objects.
+#[derive(Clone, Default)]
+pub struct Bucket {
+    pub host: String,
+    pub objects: Arc<Mutex<BTreeMap<String, String>>>,
+    /// The answers to the next uploads whose name contains the text; then it works.
+    pub script: Arc<Mutex<Vec<(&'static str, Answer)>>>,
+}
+
+impl Bucket {
+    pub async fn start(script: &[(&'static str, Answer)]) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bucket = Self {
+            host: listener.local_addr().unwrap().to_string(),
+            script: Arc::new(Mutex::new(script.to_vec())),
+            ..Self::default()
+        };
+        let state = bucket.clone();
+        let upload = move |uri: axum::http::Uri, body: String| async move {
+            match state.upload(&uri, body) {
+                Some(answer) => answer,
+                None => std::future::pending().await,
+            }
+        };
+        let app =
+            axum::Router::new().route("/upload/storage/v1/b/bucket/o", axum::routing::post(upload));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        bucket
+    }
+
+    fn upload(&self, uri: &axum::http::Uri, body: String) -> Option<(StatusCode, &'static str)> {
+        let query = url::form_urlencoded::parse(uri.query().unwrap().as_bytes());
+        let name = query
+            .into_iter()
+            .find(|(k, _)| k == "name")
+            .unwrap()
+            .1
+            .into_owned();
+        let mut script = self.script.lock().unwrap();
+        let next = script.iter().position(|(part, _)| name.contains(part));
+        let answer = next.map(|i| script.remove(i).1);
+        let status = match answer {
+            Some(Answer::Hang) => return None,
+            Some(Answer::Refuse(status)) => {
+                return Some((StatusCode::from_u16(status).unwrap(), "{}"));
+            }
+            Some(Answer::Lose) => StatusCode::SERVICE_UNAVAILABLE,
+            None => StatusCode::OK,
+        };
+        let mut objects = self.objects.lock().unwrap();
+        // What Cloud Storage says to an account that may only create objects.
+        if objects.contains_key(&name) {
+            return Some((StatusCode::FORBIDDEN, "{}"));
+        }
+        objects.insert(name, body);
+        Some((status, "{}"))
+    }
+
+    pub fn env(&self) -> MapEnv {
+        MapEnv([("STORAGE_EMULATOR_HOST".to_owned(), self.host.clone())].into())
+    }
+
+    /// The objects under `lab/<folder>/`, by the rest of their name.
+    pub fn folder(&self, folder: &str) -> Vec<(String, Value)> {
+        let objects = self.objects.lock().unwrap();
+        let prefix = format!("lab/{folder}/");
+        let of_folder = objects.iter().filter_map(|(name, text)| {
+            let rest = name.strip_prefix(&prefix)?;
+            Some((rest.to_owned(), serde_json::from_str(text).unwrap()))
+        });
+        of_folder.collect()
     }
 }

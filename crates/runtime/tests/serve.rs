@@ -360,7 +360,8 @@ fn big_reply() -> String {
     format!("{{text: {}}}", "x".repeat(20_000_000))
 }
 
-/// Repeats a run until it gets a slot, for up to ten seconds.
+/// Repeats a run until it gets a slot. The server frees one after about six seconds, on a busy
+/// machine after twice that. Without its limit for unread answers it would take over ten minutes.
 async fn run_when_free(s: &TestServer, session: &str) -> String {
     let started = Instant::now();
     loop {
@@ -368,7 +369,7 @@ async fn run_when_free(s: &TestServer, session: &str) -> String {
         if r.status() != 503 {
             return r.text().await.unwrap();
         }
-        assert!(started.elapsed() < Duration::from_secs(10), "no free slot");
+        assert!(started.elapsed() < Duration::from_secs(30), "no free slot");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

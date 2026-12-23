@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: experiments
+spec:
+  hard:
+    # Unfinished pods. Jobs beyond that wait.
+    pods: "10"
+    # Finished jobs count until they are removed after a day.
+    count/jobs.batch: "200"
