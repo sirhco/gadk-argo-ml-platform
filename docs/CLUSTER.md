@@ -114,7 +114,7 @@ env: { GOOGLE_CLOUD_PROJECT: my-project }                # the project for Verte
 
 ### The image
 
-Take the image and `lab` from the same release. The cluster must be able to pull the image. If the package on ghcr.io is not public, add a pull secret. The token needs only the scope `read:packages`. In an editor, write a file `ghcr.json` outside the team folder, with your GitHub user and the token:
+Take the image and `lab` from the same release. The image is for `linux/amd64` only, so the cluster needs nodes of that kind. The cluster must be able to pull the image. If the package on ghcr.io is not public, add a pull secret. The token needs only the scope `read:packages`. In an editor, write a file `ghcr.json` outside the team folder, with your GitHub user and the token:
 
 ```json
 { "auths": { "ghcr.io": { "username": "USER", "password": "TOKEN" } } }

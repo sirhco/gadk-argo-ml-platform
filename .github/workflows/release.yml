@@ -9,6 +9,7 @@ permissions:
   contents: write
   id-token: write
   attestations: write
+  packages: write
 
 jobs:
   ReleaseAndAttest:
@@ -47,7 +48,46 @@ jobs:
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: "dist/*"
+      - name: Build and test the image
+        env:
+          IMAGE: ghcr.io/sirhco/gadk-ml-platform/runner:${{ github.ref_name }}
+        run: |
+          docker build --load --platform linux/amd64 --tag "$IMAGE" \
+            --build-arg GIT_SHA="$GITHUB_SHA" --build-arg BUILD_ID="$GITHUB_RUN_ID" .
+          ./scripts/image-test.sh
+          ./scripts/cluster-test.sh
+      - name: Push the image
+        id: image
+        env:
+          IMAGE: ghcr.io/sirhco/gadk-ml-platform/runner
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Run again after the release exists, this would move its tag to another image.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "The release $GITHUB_REF_NAME exists already" >&2
+            exit 1
+          fi
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_REF_NAME"
+          digest=$(docker image inspect "$IMAGE:$GITHUB_REF_NAME" --format '{{range .RepoDigests}}{{println .}}{{end}}' |
+            sed -n "s|^$IMAGE@||p")
+          test -n "$digest"
+          # The registry must have the image that was tested here.
+          pushed=$(docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" --format '{{.Manifest.Digest}}')
+          if [ "$pushed" != "$digest" ]; then
+            echo "The registry has $pushed, but $digest was tested" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/sirhco/gadk-ml-platform/runner
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${GITHUB_REF_NAME}" dist/* --title "${GITHUB_REF_NAME}" --generate-notes
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          printf "Runner image, for \`cluster.yaml\`:\n\n    ghcr.io/sirhco/gadk-ml-platform/runner@%s\n" "$DIGEST" > notes.md
+          gh release create "${GITHUB_REF_NAME}" dist/* --title "${GITHUB_REF_NAME}" --notes-file notes.md --generate-notes
