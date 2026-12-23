@@ -34,6 +34,13 @@ jobs:
         with:
           # A poisoned cache must not reach a published release.
           cache: false
+      - name: Compare the tag with the version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[].version] | unique | join(" ")')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag is $GITHUB_REF_NAME, but Cargo.toml has the version $version" >&2
+            exit 1
+          fi
       - run: task verify-handoff
       - run: task ci
       - name: Collect the binaries, and write the SBOM and checksums
@@ -63,8 +70,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Run again after the release exists, this would move its tag to another image.
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          if answer=$(gh release view "$GITHUB_REF_NAME" 2>&1 >/dev/null); then
             echo "The release $GITHUB_REF_NAME exists already" >&2
+            exit 1
+          elif [ "$answer" != "release not found" ]; then
+            echo "Whether the release $GITHUB_REF_NAME exists is not known: $answer" >&2
             exit 1
           fi
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
