@@ -39,6 +39,11 @@ tasks:
     cmds:
       - cargo test --workspace --locked -- --test-threads=8
 
+  test:cluster:
+    desc: Run experiments on a kind cluster made for the test, when Docker is available
+    cmds:
+      - ./scripts/cluster-test.sh
+
   fuzz:
     desc: Replay the parser seeds
     cmds:

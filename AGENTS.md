@@ -9,6 +9,7 @@ Run checks through `Taskfile.yml`, which CI uses too. `mise.toml` pins the tools
 ```bash
 task ci               # lint, tests, seeds, security, build
 task verify-handoff   # docs, runbook anchors, seeds, tasks, skills, no placeholders
+task test:cluster     # experiments on a kind cluster of its own; needs Docker
 ```
 
 Never weaken a lint, skip a test, ignore a failed security check or bypass `scripts/verify-handoff.sh`.
@@ -32,7 +33,8 @@ Never weaken a lint, skip a test, ignore a failed security check or bypass `scri
 | A metric or its labels | `docs/DATA_CONTRACTS.md`, `ops/alerts.yaml`, `ops/dashboard.json` |
 | An alert | Its section in `docs/RUNBOOK.md` |
 | A limit | `docs/DATA_CONTRACTS.md`, and tests for `/run`, `/run_sse` and experiments |
-| A task in `Taskfile.yml` | Keep the standard names (`setup`, `fmt`, `lint`, `test:unit`, `test:integration`, `test:race`, `fuzz`, `sec`, `build`, `ci`). Update the list in `scripts/verify-handoff.sh`, `.github/workflows/ci.yml`, and the docs and skills that name the task |
+| A task in `Taskfile.yml` | Keep the standard names (`setup`, `fmt`, `lint`, `test:unit`, `test:integration`, `test:race`, `test:cluster`, `fuzz`, `sec`, `build`, `ci`). Update the list in `scripts/verify-handoff.sh`, `.github/workflows/ci.yml`, and the docs and skills that name the task |
+| `cluster.yaml`, the job or the researcher role | `docs/DATA_CONTRACTS.md`, `docs/CLUSTER.md`, `deploy/experiments/`, `scripts/cluster-test.sh` |
 | A CI job's name | `.github/ruleset.json` |
 | How the platform is split or delivered | An ADR in `docs/adr/` |
 
@@ -46,6 +48,6 @@ Load the matching skill from `.agents/skills/` before you start:
 
 ## 5. What an agent may do alone
 
-- **Alone:** read code, run the tasks above, use `lab` with `fake` models only and without `--live-tools`, read `/healthz` and `/readyz`, draft pull requests.
-- **With a person's approval:** anything that changes production, including deployments, rollbacks, moving a deployed `production` prompt label, rotating secrets, applying `scripts/apply-gh-rulesets.sh` without `--dry-run`, and deleting resources. Also anything that calls a paid model or uses `--live-tools`.
+- **Alone:** read code, run the tasks above, use `lab` with `fake` models only and without `--live-tools`, use `lab submit` with `fake` models only, on a cluster it created for a test, read `/healthz` and `/readyz`, draft pull requests.
+- **With a person's approval:** anything that changes production, including deployments, rollbacks, moving a deployed `production` prompt label, rotating secrets, applying `scripts/apply-gh-rulesets.sh` without `--dry-run`, and deleting resources. Also anything that calls a paid model or uses `--live-tools`, and `lab submit`, `lab stop` and `kubectl` on any other cluster.
 - **Never:** paste conversations, personal data, tokens or secrets into prompts, issues or logs. Share only `trace_id`, session ID, agent name, outcome and limit name.
