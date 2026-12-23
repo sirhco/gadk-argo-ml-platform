@@ -4,7 +4,7 @@ Define an AI agent as a folder of files, try it, compare versions of it and serv
 
 The platform is built on [gadk](https://github.com/sirhco/gadk-rust), a community Rust agent development kit. One small compiled runner loads any agent folder, so a prompt or model change never needs a rebuild.
 
-> Stage 1 of 4: everything here runs on your machine. Later stages add experiments on a cluster, GitOps delivery with Argo CD or Flux, canary releases, and Google Cloud infrastructure. See [ADR-0004](docs/adr/0004-four-stages.md).
+> Stage 2 of 4: experiments run on your machine or on a Kubernetes cluster. Later stages add GitOps delivery with Argo CD or Flux, canary releases, and Google Cloud infrastructure. See [ADR-0004](docs/adr/0004-four-stages.md).
 
 ## Try it
 
@@ -38,6 +38,7 @@ One variant passes and the other fails, because it answers without looking the o
 ```text
 models.yaml                 the models agents may use, with prices
 tools.yaml                  the remote tools agents may use
+cluster.yaml                optional: where experiments run on a cluster
 agents/my-bot/
   agent.yaml                the agent: model, prompt, tools, sub-agents
   prompts/main.yaml         prompt versions and which one is in production
@@ -46,7 +47,7 @@ agents/my-bot/
   deploy.yaml               optional limits
 ```
 
-[docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md) describes every file.
+[docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md) describes every file. To run experiments on a cluster, see [docs/CLUSTER.md](docs/CLUSTER.md).
 
 | Command | Result |
 |---|---|
@@ -87,7 +88,8 @@ curl -X POST localhost:8080/run_sse -H 'Content-Type: application/json' -d '{
 | `crates/runner` | The container's binary: `serve`, `validate`, `experiment` |
 | `crates/lab` | The researcher's command |
 | `examples/team` | An example team folder |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [contracts](docs/DATA_CONTRACTS.md), [runbook](docs/RUNBOOK.md), decisions and the [handoff checklist](docs/HANDOFF_ACCEPTANCE.md) |
+| `deploy/experiments` | What an operator applies for each team that runs experiments on a cluster |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [experiments on a cluster](docs/CLUSTER.md), [contracts](docs/DATA_CONTRACTS.md), [runbook](docs/RUNBOOK.md), decisions and the [handoff checklist](docs/HANDOFF_ACCEPTANCE.md) |
 | `ops/` | Alerts, a dashboard and a local telemetry viewer |
 
 ```bash

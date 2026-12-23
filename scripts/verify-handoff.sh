@@ -61,6 +61,7 @@ REQUIRED_FILES=(
   ".devcontainer/devcontainer.json"
   "api/openapi.yaml"
   "docs/ARCHITECTURE.md"
+  "docs/CLUSTER.md"
   "docs/DATA_CONTRACTS.md"
   "docs/RUNBOOK.md"
   "docs/HANDOFF_ACCEPTANCE.md"

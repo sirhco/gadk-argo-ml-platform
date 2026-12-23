@@ -158,7 +158,7 @@ In an experiment every prompt, sub-agents' included, stays at the version its `p
 
 Reports go to `.lab/reports`, which Git ignores, or to `--out`:
 
-- `experiments/<report>.json` is gadk's report. Browse it with `gadk-console --reports <folder>`.
+- `experiments/<report>.json` is gadk's report. Browse it with `gadk-console --project <project> --reports <folder>`.
 - `runs/<report>.json` records what ran and what it cost.
 
 `--out` takes a folder or `gs://<bucket>[/<prefix>]`, with Google's default credentials. An experiment that cannot write there fails with exit code 1 before its first model call.
@@ -227,7 +227,7 @@ Kubernetes joins a container's stdout and stderr. `lab` prints log lines, which 
 | State | Meaning |
 |---|---|
 | `done`, `failed`, `over budget`, `stopped` | The experiment ended with 0, with 1 or 2, with 3, with 4 |
-| `lost` | It was killed or its pod is gone; the results are lost |
+| `lost` | It was killed or its pod is gone; the results are lost, unless the bucket has a report |
 | `stopping`, `running`, `starting` | |
 | `waiting for room` | The namespace has as many unfinished jobs as it may have |
 | `waiting for a node` | No node has room yet; the cluster may be adding one |

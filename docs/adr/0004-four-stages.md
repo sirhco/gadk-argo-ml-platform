@@ -11,7 +11,7 @@ The goal is a platform like Kubeflow but much lighter: experiments, delivery and
 
 Build it in four stages. Each is useful alone.
 
-1. **Local lab (this stage).** The agent format, the runner, `lab` and the image.
+1. **Local lab.** The agent format, the runner, `lab` and the image.
 2. **Cluster experiments.** The same experiments as Kubernetes jobs, with reports in Cloud Storage.
 3. **Delivery.** Helm, Argo CD or Flux ([ADR-0005](0005-argo-cd-or-flux.md)), and canary releases, tested on a local cluster.
 4. **Google Cloud.** Terraform for GKE, Workload Identity, promotion between environments, and evals that block a merge.

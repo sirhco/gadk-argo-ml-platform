@@ -8,13 +8,15 @@ An agent is a folder of files. One compiled program, the runner, loads a folder 
 flowchart LR
   Files["Agent folder, models.yaml, tools.yaml"] --> Runtime["crates/runtime"]
   Lab["lab (laptop)"] --> Runtime
+  Lab -->|"kubectl"| Job["Job (runner)"]
+  Job --> Runtime
   Runner["runner (container)"] --> Runtime
   Runtime --> gadk["gadk crates"]
   gadk --> Models["Vertex AI, OpenAI-compatible servers"]
   gadk --> Tools["MCP and OpenAPI tools"]
   Runtime --> Sessions["Postgres sessions"]
   Runtime --> OTLP["OTLP collector"]
-  Runtime --> Reports["Experiment reports"]
+  Runtime --> Reports["Experiment reports: folder or bucket"]
 ```
 
 | Module of `crates/runtime` | Purpose |
@@ -59,6 +61,8 @@ Set the pod's `terminationGracePeriodSeconds` to the sum of both plus at least 1
 An experiment runs the same conversations against 2 to 10 variants, which differ in the root agent's model, a prompt version or the agent file. The cost of every model call is added up, the judge's included. When it reaches `max_cost_usd`, no new call starts. Calls already in flight finish, so the total can exceed the cap by up to four conversations' calls.
 
 Each report has a run record beside it with a hash of the inputs, the Git commit, and the prompt versions and models of each variant.
+
+On a cluster the same runner does the same work. `lab submit` creates one Job and sends the files as a ConfigMap. Kubernetes does not run a failed Job again, and removes it a day after its end. `lab` talks to the cluster only through `kubectl`. The runner stores a copy of the inputs in the bucket before the first model call, and the report at the end. [The guide](CLUSTER.md) covers the setup.
 
 ## Decisions
 

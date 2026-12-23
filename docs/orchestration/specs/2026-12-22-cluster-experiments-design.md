@@ -38,12 +38,12 @@ Let a researcher run an experiment on a Kubernetes cluster from a laptop, with t
 
 - R1: `cluster.yaml`, beside `models.yaml`, is read strictly, as in the table under Design. `lab validate` checks it when it exists and still contacts nothing.
 - R2: `lab submit` sends exactly the files that the input hash covers, in their places in the team folder. `inputs_sha256` in the run record is the same for a local run and a cluster run of the same files.
-- R3: Entries of the agent folder whose name starts with `.` are neither sent nor hashed, so a `.env` file never leaves the laptop. `lab validate`, `lab experiment`, `runner experiment` and `lab submit` refuse, with exit code 1, an experiment whose eval set, agent file or OpenAPI document has such a name or is in such a folder. They check the path as it is written in `set`, `agent` or `spec`: no part of it may start with `.`, except `.` and `..` themselves.
-- R4: Files over 1,000,000 bytes in total are refused with exit code 1 before anything is created. The message gives the total, the limit and the five largest files. `lab submit` refuses in the same way any input outside the team folder: an eval set, or an OpenAPI document that `tools.yaml` names.
+- R3: Entries of the agent folder whose name starts with `.` are neither sent nor hashed, so a `.env` file never leaves the laptop. `lab validate`, `lab experiment`, `runner experiment` and `lab submit` refuse, with exit code 1, an experiment whose eval set, agent file or OpenAPI document has such a name or is in such a folder. They check the path as it is written in `set`, `agent` or `spec`: no part of it may start with `.`, except `.` and `..` themselves. `lab submit` also refuses a link that leads to a hidden file or outside the team folder, and an agent file that a link inside the agent folder leads to.
+- R4: Files over 1,000,000 bytes in total are refused with exit code 1 before anything is created. The message gives the total, the limit and the five largest files. `lab submit` refuses in the same way any input outside the team folder: an eval set, or an OpenAPI document that `tools.yaml` names. The paths, with 100 bytes more for each file, may also take at most 1,000,000 bytes.
 
 ### Submitting and following
 
-- R5: `lab submit <agent> <experiment>` checks the files, then creates one Job and one ConfigMap that the Job owns, so that deleting the Job deletes both. When the ConfigMap cannot be created, or Ctrl-C comes before it is, the Job is deleted again.
+- R5: `lab submit <agent> <experiment>` checks the files, then creates one Job and one ConfigMap that the Job owns, so that deleting the Job deletes both. When the ConfigMap cannot be created, or Ctrl-C comes before it is, the Job is deleted again. The Job's annotation `lab/submission` holds a random text, by which `lab submit` knows its own Job when the answer to its creation was lost.
 - R6: Every command that contacts a cluster first prints the kubectl context and the namespace to stderr. `--context` chooses another context.
 - R7: `lab submit` prints the job's name to stdout, each change of state to stderr, and then the job's output. It exits with the runner's exit code, or 2 when the pod was killed or lost. `--detach` exits 0 once Job and ConfigMap exist.
 - R8: Ctrl-C while following ends only `lab`; the job goes on. The message says so and names `lab logs` and `lab stop`. The exit code is 130.
@@ -65,7 +65,7 @@ Let a researcher run an experiment on a Kubernetes cluster from a laptop, with t
 
 - R19: `--out` accepts `gs://<bucket>[/<prefix>]` as well as a folder. The bucket gets `experiments/<report>.json` and `runs/<report>.json`, in the same format as in a folder.
 - R20: With a `gs://` output, the inputs are stored under `inputs/` before the first model call, with retries for up to 30 seconds. If that fails, the experiment ends with exit code 1 and no model call has been made. The run record names the file in `inputs`, which is `null` for a folder.
-- R21: Storing the report and the run record is retried, as a pair, for up to 30 seconds in total, requests in progress included. It needs only the permission to create objects. When it fails for good, the exit code is 2, and the message says what is missing: the report and so the results, or only the run record.
+- R21: Storing the report and the run record is retried, as a pair, for up to 30 seconds in total, requests in progress included. It needs only the permission to create objects. When it fails for good, the exit code is 2, and the message says what may be missing, the report or only its run record, and which names to look for in the bucket. (Changed on 2026-12-23, during the work: the message was to say what is missing, but the runner often cannot know whether an upload without an answer was stored.)
 - R22: The run record has the Git commit and state of the laptop's checkout.
 
 ### Setup and release
@@ -226,7 +226,7 @@ The job may create objects but not replace or delete them, and Cloud Storage can
 - R18 → manifest test for 86400; the kind test sets a short time on one Job and sees it and its ConfigMap go.
 - R19 → a test against a stand-in bucket reads back both files and compares them with a folder run, except for times, names and `inputs`.
 - R20 → a stand-in bucket that fails twice: the run goes on. One that always refuses: exit code 1 and no `fake` call; otherwise the inputs give the recorded hash.
-- R21 → stand-in buckets that fail twice, answer 403 for a taken name, and always fail: stored; stored under a new name; exit code 2. One that loses the answer to the run record's upload: a second pair is stored, exit code 0.
+- R21 → stand-in buckets that fail twice, answer 403 for a taken name, and always fail: stored; stored under a new name; exit code 2 and a message with the names to look for. One that loses the answer to the run record's upload: a second pair is stored, exit code 0.
 - R22 → a process test with both options finds them in the run record.
 - R23 → the kind test applies the folder, through an overlay with another namespace, and nothing else but what the guide lists. A pod that breaks the `restricted` level is refused.
 - R24 → the kind test runs every command as a researcher, and `kubectl auth can-i` denies the rest.
