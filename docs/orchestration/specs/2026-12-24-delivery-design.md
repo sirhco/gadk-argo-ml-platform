@@ -29,7 +29,16 @@ On 2026-12-24 a throwaway kind cluster ran Argo CD 3.6.7, Flux 2.10.2, Argo Roll
 | A prompt in a ConfigMap with a fixed name, mounted in one projected volume with the other files, reached running pods without a restart | R13 |
 | When an agent is removed, Argo CD deletes the kept ConfigMaps too, Flux leaves them | The cleanup script (R21) |
 
-Not tried yet: the narrow accounts, Flux's flags for them, the root objects that create each agent's `Application` or `Kustomization`, and Kustomize folders with every object below. Folders with the main ones were rendered, not applied.
+A second trial the same day, on another throwaway cluster, used the files that a prototype of `lab` wrote. A small stand-in ran instead of the runner.
+
+| Finding | Consequence |
+|---|---|
+| With both tools, the root objects created each agent's `Application` or `Kustomization`, and all objects below were applied with the narrow accounts | |
+| An agent folder with a ClusterRole, one with an object in another namespace, and with Flux an entry without an account and one with a source elsewhere were all refused | R17, R18 |
+| With an empty list in `gitops/`, Flux removes the last agent. Argo CD does so without one | |
+| Argo CD repeats a refused sync for about five minutes and applies no fix before that. With `retry.refresh: true`, a merged fix arrived after 21 seconds | Every `Application` sets it (R17) |
+| An `Application` that was refused can take those five minutes to go away after its folder is removed | The runbook says so |
+| Without its notification-controller, Flux waits 40 seconds or more for each change | The guide requires it |
 
 ## Scope and Non-Goals
 
@@ -75,7 +84,7 @@ Not tried yet: the narrow accounts, Flux's flags for them, the root objects that
 - R14: Hashed ConfigMaps carry `argocd.argoproj.io/sync-options: Prune=false`, `argocd.argoproj.io/compare-options: IgnoreExtraneous` and `kustomize.toolkit.fluxcd.io/prune: disabled`.
 - R15: Each agent has a Rollout with 3 replicas by default, a Service of type ClusterIP, a ServiceAccount, a PodDisruptionBudget with `maxUnavailable: 1`, an AnalysisTemplate when the environment has a canary, and a NetworkPolicy that admits only port 8080. Its pods have no Kubernetes token and the security settings of stage 2's Job, spread over nodes when possible, use `/healthz` and `/readyz`, and get `terminationGracePeriodSeconds` of the drain delay plus the drain timeout plus 10.
 - R16: From the Secret `<agent>-keys`, pods get exactly the variables that the agent's models, fallbacks, tools and `sessions.url_env` name, each as a reference. Besides these they get only `env` from `environment.yaml` and the variables of the canary section. Git holds no value of them.
-- R17: With Argo CD, one `ApplicationSet` in `setup/` makes one `Application` for each folder in `agents/`. Its template fixes the `AppProject`, which admits only this repository, the environment's namespace and the kinds of R15 and ConfigMaps. So a merged change cannot choose another project. Each `Application` has automated sync with pruning and self-healing, without `allowEmpty`, so that a folder that renders nothing by mistake does not delete a running agent. It has the option `ServerSideApply=true` and the finalizer `resources-finalizer.argocd.argoproj.io`. There is no `gitops/` folder.
+- R17: With Argo CD, one `ApplicationSet` in `setup/` makes one `Application` for each folder in `agents/`. Its template fixes the `AppProject`, which admits only this repository, the environment's namespace and the kinds of R15 and ConfigMaps. So a merged change cannot choose another project. Each `Application` has automated sync with pruning and self-healing, without `allowEmpty`, so that a folder that renders nothing by mistake does not delete a running agent. It has the option `ServerSideApply=true`, `retry` with `refresh: true`, and the finalizer `resources-finalizer.argocd.argoproj.io`. There is no `gitops/` folder.
 - R18: With Flux, each agent is one `Kustomization` in `gitops/` with `prune: true`, `wait: true`, a timeout of 45 minutes and the health rule under Design. Its service account may only manage the kinds of R15 and ConfigMaps in the environment's namespace. The root `Kustomization` has `prune: true` and `wait: false`.
 - R19: One agent that is broken, or in a canary, does not keep another from being deployed. A revert that is merged during a canary, during a pause or after a stop is applied without waiting for the canary.
 
@@ -102,7 +111,7 @@ deploy/<env>/
   tools.yaml, specs/     a person's
   setup/                 applied once by the operator: namespace, access, root object
   base/                  written by lab: Kubernetes files shared by the agents
-  gitops/                Flux only, written by lab: one entry per agent, and a kustomization.yaml that lists them
+  gitops/                Flux only, written by lab: `agent-<agent>.yaml` for each agent, and a kustomization.yaml that lists them
   agents/<agent>/
     kustomization.yaml   the team's: replicas, CPU and memory, thresholds
     files/               written by lab
@@ -268,7 +277,7 @@ Scenarios, for each tool:
 8. A version that is slower: goes back. Prometheus switched off: goes back.
 9. An agent folder, and with Flux an entry in `gitops/` without an account, that asks for a ClusterRole or for an object in another namespace: refused.
 
-Each tool's run has a limit of 20 minutes. CI runs them on two machines, and "Delivery Test" succeeds only when both do.
+Each tool's run has a limit of 20 minutes after the cluster and the image are there, because building the image depends on what is cached. CI runs them on two machines, and "Delivery Test" succeeds only when both do.
 
 ### Documents
 
@@ -310,5 +319,4 @@ Each tool's run has a limit of 20 minutes. CI runs them on two machines, and "De
 - **Shares follow from pods.** With 3 pods the first step is about a quarter of new connections, and long connections shift it.
 - **Flux depends on flags that the operator sets.** The guide puts them first, with a command that checks them, and the test runs with them.
 - **Whoever can merge decides what runs** in the environment's namespace. Reviews bound this, and R17 and R18 keep it inside that namespace, for Flux only with the last two flags.
-- **Not yet tried:** the narrow accounts, Flux's last three flags and the root objects. The plan starts with them, on a kind cluster, before the commands that write them.
 - **CI time** grows by up to 20 minutes on two machines.
