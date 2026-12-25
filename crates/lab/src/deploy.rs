@@ -214,6 +214,15 @@ fn split_prompts(files: &mut Files) -> Files {
     prompts
 }
 
+const LOST: &str = "which Kustomize refuses or changes";
+
+/// The first character that Kustomize refuses, or, as U+0085, turns into another.
+fn unwritable(text: &str) -> Option<String> {
+    let is_lost = |c: &char| matches!(c, '\u{7f}'..='\u{9f}' | '\u{fffe}' | '\u{ffff}');
+    let c = text.chars().find(is_lost)?;
+    Some(format!("U+{:04X}", u32::from(c)))
+}
+
 /// What Kustomize and ConfigMaps can hold.
 fn check(files: &Files, prompts: &Files, own: &Path) -> Result<(), Error> {
     check_size(files)?;
@@ -222,21 +231,20 @@ fn check(files: &Files, prompts: &Files, own: &Path) -> Result<(), Error> {
         let path = own.join("files").join(place);
         match std::str::from_utf8(content) {
             Err(_) => problems.push(&path, "is not UTF-8 text, and only text can be deployed"),
-            Ok(text) if text.contains('\u{7f}') => {
-                problems.push(
-                    &path,
-                    "has the character U+007F, which Kustomize cannot write",
-                );
+            Ok(text) => {
+                if let Some(c) = unwritable(text) {
+                    problems.push(&path, format!("has the character {c}, {LOST}"));
+                }
+                if text.starts_with('\t') {
+                    problems.push(&path, format!("starts with a tab, {LOST}"));
+                }
             }
-            Ok(_) => {}
         }
         if place.contains('=') {
             problems.push(&path, "Kustomize does not take a '=' in the name of a file");
         }
-        if place.contains(['\u{7f}', '\u{85}']) {
-            let why =
-                "Kustomize does not take the character U+007F or U+0085 in the name of a file";
-            problems.push(&path, why);
+        if let Some(c) = unwritable(place) {
+            problems.push(&path, format!("has the character {c} in its name, {LOST}"));
         }
         if prompt_key(place).is_some_and(|key| key.len() > MAX_KEY) {
             problems.push(&path, "the prompt's name is too long for a ConfigMap");

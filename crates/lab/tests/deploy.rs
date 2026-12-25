@@ -187,6 +187,12 @@ fn render(dir: &Path) -> Option<BTreeMap<String, Value>> {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{}: {err}", dir.display());
     let text = String::from_utf8(out.stdout).unwrap();
+    // To Kustomize, Argo CD and Flux, which read YAML 1.1, U+2028 ends a line, and the indent of the
+    // next line is not text. To the parser here it is.
+    let lines = text
+        .split('\u{2028}')
+        .map(|line| line.trim_start_matches(' '));
+    let text = lines.collect::<Vec<_>>().join("\u{2028}");
     let docs = text.split("\n---\n").filter(|d| !d.trim().is_empty());
     let objects = docs.map(|doc| {
         let object: Value = serde_saphyr::from_str(doc).unwrap();
@@ -531,21 +537,6 @@ fn a_refused_deploy_changes_nothing() {
         ("agents/my-bot/big.txt".to_owned(), big.as_str(), "1000000"),
         ("agents/my-bot/a=b".to_owned(), "", "'='"),
         (
-            "agents/my-bot/del.txt".to_owned(),
-            "a\u{7f}b",
-            "del.txt: has the character U+007F",
-        ),
-        (
-            "agents/my-bot/a\u{7f}b".to_owned(),
-            "",
-            "U+007F or U+0085 in the name",
-        ),
-        (
-            "agents/my-bot/a\u{85}b".to_owned(),
-            "",
-            "U+007F or U+0085 in the name",
-        ),
-        (
             "agents/my-bot/prompts/main.yaml".to_owned(),
             &many,
             "900 KiB",
@@ -711,19 +702,107 @@ fn a_folder_that_is_no_agent_stops_a_deploy() {
 }
 
 #[test]
-fn unusual_text_that_kustomize_can_write_is_deployed() {
+fn text_that_kustomize_would_change_is_refused() {
+    let dir = deployed();
+    let p = dir.path();
+    let before = tree(p);
+    let refused = |name: &str, text: &str, want: &str| {
+        let path = p.join("agents/my-bot").join(name);
+        // Not every disk takes every name.
+        if std::fs::write(&path, text).is_err() {
+            return;
+        }
+        let (code, _, err) = lab(p, &["deploy", "my-bot", "staging"]);
+        std::fs::remove_file(path).unwrap();
+        let want = format!("{name}: {want}");
+        assert!(code == 1 && err.contains(&want), "{want:?}: {code}: {err}");
+        assert!(!err.contains("secret"), "{err}");
+        assert_eq!(tree(p), before);
+    };
+    for c in [
+        '\u{7f}', '\u{80}', '\u{85}', '\u{9f}', '\u{fffe}', '\u{ffff}',
+    ] {
+        let code = format!("U+{:04X}", u32::from(c));
+        let text = format!("secret{c}\n");
+        refused("odd.txt", &text, &format!("has the character {code}"));
+        let name = format!("odd{c}.txt");
+        refused(&name, "", &format!("has the character {code} in its name"));
+    }
+    refused("odd.txt", "\tsecret\n", "starts with a tab");
+}
+
+#[test]
+fn accepted_text_reaches_the_pod_byte_for_byte() {
+    let texts = [
+        "",
+        "\n",
+        "no line break",
+        "a line break\n",
+        "two\n\n",
+        "a\tb\n\tc\t\n",
+        "\n\ta\n",
+        " \ta\n",
+        "  spaces  \n   \nand more  ",
+        "a\r\nb\r\n",
+        "a\rb",
+        "a\u{2028}b\n",
+        "\u{feff}a\n",
+        "\u{feff}",
+        "'a' \"b\"\n",
+        "{a: [b]}\n",
+        "---\n",
+        "a\n---\nb\n...\n",
+        "$(NAME) $$ ${NAME}\n",
+        "@@name@@\n",
+        "# a\n- b: |\n",
+        "null",
+        "\0\u{1}\u{1b}\n",
+        "\u{a0}\u{fffd}\u{e000}\u{1f600}\n",
+    ];
+    // By their names in the pod.
+    let mut want: BTreeMap<_, _> = (texts.iter().enumerate())
+        .map(|(i, text)| (format!("agent/{i}.txt"), *text))
+        .collect();
+    let names = [
+        "a b",
+        " a ",
+        "a\tb",
+        "a\nb",
+        "a\r\nb",
+        "a\u{2028}b",
+        "\u{feff}a",
+        "'a' \"b\"",
+        "{a: [b]}, #c",
+        "---",
+        "$(NAME)",
+        "@@name@@",
+        "a\\b",
+    ];
+    want.extend(names.map(|name| (format!("agent/{name}"), "")));
+
     let dir = team();
     let p = dir.path();
-    let text = "a\tb\0\u{2028} \"'{}\n";
-    write(p, "agents/my-bot/odd '{}\u{2028}.txt", text);
+    for (place, text) in &want {
+        write(p, &format!("agents/my-bot/{}", &place[6..]), text);
+    }
     new_env(p, "staging", "flux", &CANARY);
     ok(p, &["deploy", "my-bot", "staging"]);
     let Some(objects) = render(&p.join("deploy/staging/agents/my-bot")) else {
         return;
     };
     let mut maps = objects.iter().filter(|(n, _)| n.contains("-files-"));
-    let data = maps.next().unwrap().1["data"].as_object().unwrap();
-    assert!(data.values().any(|v| v == text), "{data:?}");
+    let data = &maps.next().unwrap().1["data"];
+    let pod = &objects["Rollout/my-bot-agent"]["spec"]["template"]["spec"];
+    let items = &pod["volumes"][0]["projected"]["sources"][0]["configMap"]["items"];
+    let got: BTreeMap<_, _> = (items.as_array().unwrap().iter())
+        .map(|item| {
+            let text = &data[item["key"].as_str().unwrap()];
+            (item["path"].as_str().unwrap(), text.as_str().unwrap())
+        })
+        .collect();
+    for (place, text) in &want {
+        assert_eq!(got.get(place.as_str()), Some(text), "{place:?}");
+    }
 }
 
 #[test]
