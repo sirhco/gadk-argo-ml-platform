@@ -27,6 +27,8 @@ Also: work on branch `feat/delivery`, made from `docs/delivery-design`. Run comm
 
 **The delivery test has run.** On 2026-12-24, on a machine with 2 CPUs for Docker, the scripts below passed every scenario with both tools, image build included: 11 minutes with Flux and 11 with Argo CD after the preparation, which took up to 5 minutes. They have not run on GitHub's machines, and nothing here has run on Google Cloud.
 
+**From phase 2.** The code became stricter than its plan: read `git log ce6faa5..7bc679a`. The texts of Task 11 below have the new rules; when a message or a rule differs from them, the code is right.
+
 **From phase 1.** Nothing has tested the sign-in of the example `test_server` yet. In Task 10, the delivery test must also check that a request without a token and one with a wrong token get 401.
 
 ## Spec Coverage
@@ -1239,23 +1241,18 @@ Expected: `support-bot: ok`, `deploy/production: ok`, `deploy/staging: ok`. The 
 
 - [ ] **Step 2: Keep it current with a test**
 
-Change `crates/lab/tests/deploy.rs`:
+Append to the end of `crates/lab/tests/deploy.rs`:
 
-```diff
-@@ -996,3 +996,13 @@ fn a_new_environment_is_whole_or_absent() {
-     assert_eq!(lab(p, &["deploy", "my-bot", "nope"]).0, 1);
-     assert_eq!(lab(p, &["deploy", "nope", "other"]).0, 1);
- }
-+
-+/// After a change to the templates: `lab env update` and `lab deploy … --from <env>` in the folder.
-+#[test]
-+fn the_example_is_what_lab_writes() {
-+    let said = ok(&repository().join("examples/team"), &["validate"]);
-+    assert_eq!(
-+        said,
-+        "support-bot: ok\ndeploy/production: ok\ndeploy/staging: ok\n"
-+    );
-+}
+```rust
+/// After a change to the templates: `lab env update` and `lab deploy … --from <env>` in the folder.
+#[test]
+fn the_example_is_what_lab_writes() {
+    let said = ok(&repository().join("examples/team"), &["validate"]);
+    assert_eq!(
+        said,
+        "support-bot: ok\ndeploy/production: ok\ndeploy/staging: ok\n"
+    );
+}
 ```
 
 Run: `cargo test --package lab --test deploy the_example`
@@ -1355,7 +1352,9 @@ lab deploy my-bot staging
 git add deploy/staging && git commit -m "deploy my-bot to staging"
 ```
 
-Open a pull request. `files/` holds the agent as its pods will read it, so the review shows every change. CI should run `lab validate`, which also checks that nobody edited these files by hand.
+Open a pull request. `files/` holds the agent as its pods will read it, so the review shows every change. CI should run `lab validate`, which also checks that nobody edited these files by hand, and then `kubectl kustomize deploy/<env>/agents/<agent>` for each agent. That contacts no cluster, and finds mistakes in your own `kustomization.yaml`, of which `lab validate` reads only `resources`.
+
+Nothing in `deploy/<env>/` may be a link. Argo CD and Flux do not follow links in a repository, and Argo CD would delete the agents that it no longer finds.
 
 The first deploy also writes `deploy/staging/agents/my-bot/kustomization.yaml`. It is yours: change the replicas, CPU, memory and the thresholds of the canary there. No command changes it again.
 
@@ -1396,7 +1395,7 @@ lab prompt use my-bot main 2 --in staging
 
 Commit it and open a pull request. There is no canary for a prompt: every conversation gets the new version. Try it in staging first.
 
-Versions never change, so a deploy refuses one that has another text than the environment's. A prompt that the agent no longer has stays in the environment, because old pods may still read it.
+Versions never change, so a deploy refuses one that has another text than the environment's. Put the old text of that version back in `agents/`, then save the new text with `lab prompt save`; the message has the details. When files of an environment are missing or were edited by hand, get them back from Git: a deploy does not know which versions and labels were there. A prompt that the agent no longer has stays in the environment, because old pods may still read it.
 
 ## Go on, stop or go back
 
@@ -1420,6 +1419,10 @@ lab env update staging --image ghcr.io/sirhco/gadk-ml-platform/runner@sha256:<di
 ```
 
 It writes `base/`, `setup/` and, for Flux, `gitops/` again. Every agent of the environment then gets new pods, each with its own canary. Do the same without `--image` after you change `environment.yaml` or install another version of `lab`. When it says that `setup/` changed, the operator must apply it again. When it names an agent that needs a new deploy, run the command it prints.
+
+A change to an environment's `platform.yaml`, `tools.yaml` or `specs/` reaches an agent only with a new deploy: `lab deploy my-bot staging --from staging`. `lab validate` prints a note until then.
+
+After a change of `gitops` or `namespace`, the old root objects stay in the cluster and go on managing the agents. Delete them by hand: the `ApplicationSet` and `AppProject` named `agents.<old namespace>`, or Flux's `GitRepository` `agents` and `Kustomization` `root` in the old namespace. Plan it as a move: deleting them can also delete the agents they manage. In one cluster, never give two environments the same namespace: they would overwrite each other's objects. `lab` cannot see that.
 
 **Argo CD:** do not change `path` in `environment.yaml` without care. A path that matches nothing deletes every agent of the environment.
 
@@ -1567,7 +1570,7 @@ Change `docs/DATA_CONTRACTS.md`:
 +
 +`files/lab.json` has the version of `lab`, the source (`agents` or an environment), and the SHA-256 of every other file in `files/`.
 +
-+**What a deploy refuses:** a `fake` model that the agent uses, fallbacks included; files that are not UTF-8 or have a `=` in their path; more than 1,000,000 bytes without the prompts, or 900 KiB of prompts; the links and hidden files that `lab submit` refuses; an OpenAPI document outside `deploy/<env>/`; a prompt version with another text or config than the environment's; a variable that is both a key and a setting, or a key with a name that the platform sets itself, such as `POD_NAME`. A command that fails changes no file.
++**What a deploy refuses:** a `fake` model that the agent uses, fallbacks included; files that are not UTF-8, start with a tab, or have a `=` in their path; the characters U+007F to U+009F, U+FFFE and U+FFFF in a file or its name, because Kustomize refuses or changes them; a prompt name too long for a key of a ConfigMap; more than 1,000,000 bytes without the prompts, or 900 KiB of prompts; the links and hidden files that `lab submit` refuses; any link in `deploy/<env>/`, or `deploy/` itself as one; an OpenAPI document outside `deploy/<env>/` or with the name of an agent's file; a folder in `agents/` whose name is no agent name; an agent's folder without its `kustomization.yaml`, `files/`, `lab.json` or a prompt that `lab.json` lists; prompt files edited by hand, and with `--from` any file of the source edited by hand; a prompt version with another text or config than the environment's; a variable that is both a key and a setting, or a key with a name that the platform sets itself, such as `POD_NAME`. A command that fails changes no file. `lab validate` also requires `files` in `resources` of an agent's own `kustomization.yaml`, and refuses a second file named `kustomization.yml` or `Kustomization`.
 +
 +**In the cluster.** The names are fixed:
 +
