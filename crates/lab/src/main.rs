@@ -2,6 +2,7 @@
 
 mod chat;
 mod cluster;
+mod env;
 mod files;
 mod follow;
 mod job;
@@ -9,6 +10,8 @@ mod known;
 mod kubectl;
 mod new;
 mod prompt;
+mod render;
+mod stage;
 
 use std::io::IsTerminal as _;
 use std::net::SocketAddr;
@@ -16,11 +19,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use runtime::agent::{AgentBundle, LoadOptions};
 use runtime::chat::Chat;
 use runtime::commands::{ExperimentRun, print_note, print_result, shutdown_signal, there_are};
-use runtime::config::{ClusterFile, read_yaml};
+use runtime::config::{ClusterFile, GitopsTool, read_yaml};
 use runtime::experiment::git_state;
 use runtime::output::random_hex;
 use runtime::tools::EndpointKind;
@@ -28,6 +31,7 @@ use runtime::validate::validate;
 use runtime::{Error, commands};
 use tokio::io::BufReader;
 
+use crate::env::NewEnvironment;
 use crate::job::Submission;
 use crate::kubectl::Kubectl;
 
@@ -114,6 +118,11 @@ enum Command {
         #[command(flatten)]
         cluster: ClusterArgs,
     },
+    /// Manage environments: the Kubernetes files in deploy/ that agents share.
+    Env {
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
     /// Manage prompts.
     Prompt {
         #[command(subcommand)]
@@ -135,6 +144,59 @@ impl ClusterArgs {
     fn limit(&self) -> Duration {
         Duration::from_secs(self.give_up_after)
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Gitops {
+    ArgoCd,
+    Flux,
+}
+
+#[derive(clap::Args)]
+struct NewEnv {
+    /// Its name, by the rule for agent names.
+    env: String,
+    /// The tool that brings what is merged to the cluster.
+    #[arg(long)]
+    gitops: Gitops,
+    /// The URL of this repository, as the cluster reaches it.
+    #[arg(long)]
+    repository: String,
+    /// The runner: <name>@sha256:<digest>, from the release notes.
+    #[arg(long)]
+    image: String,
+    /// The folder with models.yaml in the repository.
+    #[arg(long, default_value = ".")]
+    path: String,
+    /// The branch that is deployed.
+    #[arg(long, default_value = "main")]
+    branch: String,
+    /// The Kubernetes namespace [default: agents-<env>].
+    #[arg(long)]
+    namespace: Option<String>,
+    /// The URL of Prometheus, which decides on a canary.
+    #[arg(long, required_unless_present = "no_canary")]
+    prometheus: Option<String>,
+    /// The URL of the OpenTelemetry collector that agents send metrics to.
+    #[arg(long, required_unless_present = "no_canary")]
+    otlp_endpoint: Option<String>,
+    /// Replace pods one after the other as new ones get ready, without comparing them.
+    #[arg(long)]
+    no_canary: bool,
+}
+
+#[derive(Subcommand)]
+enum EnvCommand {
+    /// Create an environment in deploy/.
+    New(NewEnv),
+    /// Write base/, setup/ and gitops/ again, after a change to environment.yaml or a new `lab`.
+    Update {
+        /// The environment's folder in deploy/.
+        env: String,
+        /// Another runner: <name>@sha256:<digest>.
+        #[arg(long)]
+        image: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -298,6 +360,33 @@ async fn run(command: Command) -> Result<u8, Error> {
         Command::Stop { job, cluster } => {
             let kube = connect(&cluster_file(&root)?, &cluster).await?;
             cluster::stop(&kube, &job, cluster.limit()).await
+        }
+        Command::Env {
+            command: EnvCommand::New(new),
+        } => {
+            let new = NewEnvironment {
+                name: new.env,
+                gitops: match new.gitops {
+                    Gitops::ArgoCd => GitopsTool::ArgoCd,
+                    Gitops::Flux => GitopsTool::Flux,
+                },
+                repository: new.repository,
+                branch: new.branch,
+                path: new.path,
+                namespace: new.namespace,
+                image: new.image,
+                prometheus: new.prometheus,
+                otlp_endpoint: new.otlp_endpoint,
+                canary: !new.no_canary,
+            };
+            env::new_environment(&root, &new)?;
+            Ok(0)
+        }
+        Command::Env {
+            command: EnvCommand::Update { env, image },
+        } => {
+            env::update(&root, &env, image.as_deref())?;
+            Ok(0)
         }
         Command::Prompt {
             command:

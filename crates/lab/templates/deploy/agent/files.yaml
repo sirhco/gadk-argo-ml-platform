@@ -1,0 +1,20 @@
+# Written by `lab`. Change the agent and deploy it again instead.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: @@namespace@@
+namePrefix: @@agent@@-
+resources: [../../../base]
+patches:
+  - { path: patch.yaml, target: { kind: Rollout } }
+@@selectors@@configMapGenerator:
+  # Its name has a hash, so that a change starts new pods. Old pods still need the old one during a
+  # canary, so neither tool may delete it: scripts/clean-old-files.sh does.
+  - name: files
+    options:
+      labels: { lab/files: hashed }
+      annotations:
+        argocd.argoproj.io/sync-options: Prune=false
+        argocd.argoproj.io/compare-options: IgnoreExtraneous
+        kustomize.toolkit.fluxcd.io/prune: disabled
+    files:
+@@files@@@@prompts@@

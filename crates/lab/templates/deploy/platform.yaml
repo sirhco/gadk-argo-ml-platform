@@ -1,0 +1,6 @@
+# How the runner serves in this environment. Set the values of this environment before you deploy.
+auth:
+  type: google_oidc
+  audience: https://agents.example
+  allowed_service_accounts: [gateway@my-project.iam.gserviceaccount.com]
+sessions: { url_env: SESSION_DATABASE_URL }

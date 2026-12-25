@@ -2356,7 +2356,10 @@ dependencies = [
  "granit-parser",
  "jiff 1.1.1",
  "runtime",
+ "serde",
+ "serde-saphyr",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
