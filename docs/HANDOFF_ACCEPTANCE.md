@@ -10,7 +10,7 @@ Complete this when the platform, or an agent on it, moves to another team. `task
 
 ## 2. Repository
 
-- [ ] `scripts/apply-gh-rulesets.sh` has been applied: two reviewers and all five CI checks are required on `main`.
+- [ ] `scripts/apply-gh-rulesets.sh` has been applied: two reviewers and all six CI checks are required on `main`.
 - [ ] CI passes on `main`.
 - [ ] Accounts of people who are leaving have been removed.
 

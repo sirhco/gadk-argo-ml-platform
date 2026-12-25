@@ -29,6 +29,7 @@
           { "context": "Quality, Handoff Gate & Lint" },
           { "context": "Unit, Integration & Race Tests" },
           { "context": "Cluster Test" },
+          { "context": "Delivery Test" },
           { "context": "Fuzz Smoke, Vulnerability & Secret Scanning" },
           { "context": "Build Artifact & CycloneDX SBOM Attestation" }
         ]

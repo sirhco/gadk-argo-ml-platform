@@ -45,6 +45,14 @@ tasks:
     cmds:
       - ./scripts/cluster-test.sh
 
+  test:delivery:
+    desc: Deliver agents with Argo CD and with Flux on kind clusters made for the test, when Docker is available (add `-- flux` or `-- argo-cd` for one)
+    cmds:
+      - for: { var: TOOLS }
+        cmd: ./scripts/delivery-test.sh {{.ITEM}}
+    vars:
+      TOOLS: '{{.CLI_ARGS | default "argo-cd flux"}}'
+
   fuzz:
     desc: Replay the parser seeds
     cmds:
