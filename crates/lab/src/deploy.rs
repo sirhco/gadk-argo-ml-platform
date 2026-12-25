@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::env::{Environment, shared};
-use crate::files::{check_size, from_inside, places};
+use crate::files::{check_size, places};
 use crate::prompt::{self, Merged};
 use crate::render::{self, Files, OWN_VARIABLES, PROMPTS, prompt_key};
 use crate::stage::{Staged, put_in_place, read_folder};
@@ -55,7 +55,6 @@ pub async fn deploy(
     env: &Environment,
     from: Option<&str>,
 ) -> Result<(), Error> {
-    env.check_agent(agent)?;
     let source = match from {
         None => Source {
             name: "agents".to_owned(),
@@ -90,7 +89,7 @@ pub async fn deploy(
     }
     let current = match target.is_dir() {
         // Their versions stay.
-        true => from_inside(&target, split_prompts(&mut read_folder(&target)?))?,
+        true => split_prompts(&mut read_folder(&target)?),
         false => Files::new(),
     };
     let Merged {
@@ -173,7 +172,7 @@ async fn collect(source: &Source, env: &Environment) -> Result<Files, Error> {
         .collect();
 
     let file = ToolsFile::load(&tools).map_err(Error::Invalid)?;
-    for (place, content) in own_files(env, own_paths(env, Some(&file)))? {
+    for (place, content) in own_files(&env.dir, own_paths(&env.dir, Some(&file)))? {
         if GENERATED.contains(&place.as_str()) || files.contains_key(&place) {
             let path = env.dir.join(&place);
             let why = "an agent's files already have this name; move it to specs/";
@@ -193,19 +192,19 @@ fn read(path: PathBuf) -> Result<(PathBuf, Vec<u8>), Problem> {
     }
 }
 
-/// The files that every agent gets from the environment. `tools` is its `tools.yaml`, which names
-/// the OpenAPI documents.
-pub fn own_paths(env: &Environment, tools: Option<&ToolsFile>) -> Vec<PathBuf> {
-    let mut paths = vec![env.dir.join("platform.yaml"), env.dir.join("tools.yaml")];
+/// The files that every agent gets from the environment in `dir`. `tools` is its `tools.yaml`, which
+/// names the OpenAPI documents.
+pub fn own_paths(dir: &Path, tools: Option<&ToolsFile>) -> Vec<PathBuf> {
+    let mut paths = vec![dir.join("platform.yaml"), dir.join("tools.yaml")];
     let tools = tools.into_iter().flat_map(|file| file.tools.values());
-    paths.extend(tools.filter_map(|t| Some(env.dir.join(t.spec.as_ref()?))));
+    paths.extend(tools.filter_map(|t| Some(dir.join(t.spec.as_ref()?))));
     paths
 }
 
-/// Reads them, by their place in the environment, which they may not leave.
-pub fn own_files(env: &Environment, paths: Vec<PathBuf>) -> Result<Files, Error> {
+/// Reads them, by their place in the environment in `dir`, which they may not leave.
+pub fn own_files(dir: &Path, paths: Vec<PathBuf>) -> Result<Files, Error> {
     let found = paths.into_iter().map(read).collect::<Result<Vec<_>, _>>()?;
-    places(&env.dir, found, BTreeMap::new())
+    places(dir, found, BTreeMap::new())
 }
 
 fn stand_ins() -> LoadOptions {

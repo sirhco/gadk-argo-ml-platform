@@ -7,55 +7,60 @@ use std::path::{Path, PathBuf};
 use granit_parser::{Event, Parser};
 use runtime::commands::{print_note, print_result, there_are};
 use runtime::config::{EnvironmentFile, GitopsTool, ToolEntry, ToolsFile, parse_yaml};
+use runtime::experiment::moved_agent_files;
 use runtime::tools::check_specs;
-use runtime::{Error, Problem};
+use runtime::{Error, Problem, Problems};
 
-use crate::files::check_inside;
+use crate::deploy::own_paths;
 use crate::new::check_agent_name;
 use crate::render::{self, Files};
-use crate::stage::{Staged, put_in_place, read_folder, replace_file, with};
+use crate::stage::{Staged, find_links, put_in_place, read_folder, replace_file, with};
 
 const PLATFORM: &str = include_str!("../templates/deploy/platform.yaml");
 
+/// The folders that `lab env update` writes again. It repairs what is wrong there, links too.
+const SHARED: [&str; 3] = ["base", "setup", "gitops"];
+
+/// What is wrong with a link in an environment.
+pub const LINK: &str = "is a link, and Argo CD and Flux do not follow links in a repository; replace it by the real file or folder";
+
 /// One folder in `deploy/`.
 pub struct Environment {
-    /// The team folder.
-    root: PathBuf,
     pub name: String,
     pub dir: PathBuf,
     pub file: EnvironmentFile,
 }
 
 impl Environment {
+    /// Refuses one with a link in it, before anything else is read.
     pub fn load(root: &Path, name: &str) -> Result<Self, Error> {
         let deploy = root.join("deploy");
+        if check_name(name).is_ok() {
+            refuse_links(root, name)?;
+            if is_environment(&deploy.join(name)) {
+                return Self::read(&deploy, name);
+            }
+        }
+        Err(Error::Setup(format!(
+            "no environment {name:?} in {}; {}",
+            deploy.display(),
+            there_are(names(root)?)
+        )))
+    }
+
+    /// The same without a look for links.
+    pub fn read(deploy: &Path, name: &str) -> Result<Self, Error> {
         let dir = deploy.join(name);
-        let known = check_name(name).is_ok() && is_environment(&dir);
-        if !known {
-            return Err(Error::Setup(format!(
-                "no environment {name:?} in {}; {}",
-                deploy.display(),
-                there_are(names(root)?)
-            )));
-        }
-        // Before anything in it is read: a link could bring in files from elsewhere, or have `lab`
-        // write there.
-        let path = dir.join("environment.yaml");
-        for path in [&dir, &path] {
-            check_inside(path, root)?;
-        }
-        check_real_folder(&dir.join("agents"), root)?;
         Ok(Self {
-            root: root.to_path_buf(),
             name: name.to_owned(),
-            file: EnvironmentFile::load(&path)?,
+            file: EnvironmentFile::load(&dir.join("environment.yaml"))?,
             dir,
         })
     }
 
     /// The agents deployed there.
     pub fn agents(&self) -> Result<BTreeSet<String>, Error> {
-        folders(&self.dir.join("agents"))
+        agents(&self.dir)
     }
 
     /// The same, when each has a name for which `lab` can write an entry in `gitops/`.
@@ -67,21 +72,11 @@ impl Environment {
         Ok(agents)
     }
 
-    /// Refuses an agent whose folder or `files/` is a link. Neither has to exist.
-    pub fn check_agent(&self, agent: &str) -> Result<(), Error> {
-        let dir = self.dir.join("agents").join(agent);
-        check_real_folder(&dir, &self.root)?;
-        check_real_folder(&dir.join("files"), &self.root)
-    }
-
     /// The `files/` of an agent that is deployed there.
     pub fn agent_files(&self, agent: &str) -> Result<PathBuf, Error> {
         let dir = self.dir.join("agents").join(agent).join("files");
-        if check_agent_name(agent).is_ok() {
-            self.check_agent(agent)?;
-            if dir.is_dir() {
-                return Ok(dir);
-            }
+        if check_agent_name(agent).is_ok() && dir.is_dir() {
+            return Ok(dir);
         }
         let names = there_are(self.agents()?.into_iter().collect());
         Err(Error::Setup(format!(
@@ -91,29 +86,72 @@ impl Environment {
     }
 }
 
-/// Refuses a link at `path`, wherever it leads: Kustomize looks for `base/` from there. There may be
-/// nothing at `path`.
-fn check_real_folder(path: &Path, root: &Path) -> Result<(), Error> {
-    if !path.is_symlink() {
-        return Ok(());
-    }
-    if path.exists() {
-        // Says where it leads when that is out of the team folder.
-        check_inside(path, root)?;
-    }
-    let why = "is a link, which Kustomize does not follow here; replace it by a real folder";
-    Err(Problem::new(path, why).into())
+/// The agents deployed in the environment in `dir`.
+pub fn agents(dir: &Path) -> Result<BTreeSet<String>, Error> {
+    folders(&dir.join("agents"))
 }
 
-/// The environments: the folders in `deploy/` with an `environment.yaml`.
+/// The links that `deploy/<name>` may not have: `deploy` or the folder itself, or else every one in
+/// it, wherever it leads. Those in the folders of [`SHARED`] are left out, and hidden ones, except
+/// on the way to what `tools.yaml` or an agent file names.
+pub fn links(root: &Path, name: &str) -> Result<BTreeSet<PathBuf>, Problem> {
+    let deploy = root.join("deploy");
+    let dir = deploy.join(name);
+    if let Some(link) = [&deploy, &dir].into_iter().find(|p| p.is_symlink()) {
+        return Ok([link.clone()].into());
+    }
+    if !is_environment(&dir) {
+        return Ok(BTreeSet::new());
+    }
+    let mut links: BTreeSet<_> = find_links(&dir, &SHARED)?.into_iter().collect();
+    // What is read by its name, which can be hidden.
+    let mut named = Vec::new();
+    let tools = dir.join("tools.yaml");
+    if !links.contains(&tools)
+        && let Ok(file) = ToolsFile::load(&tools)
+    {
+        named = own_paths(&dir, Some(&file));
+    }
+    for agent in folders(&dir.join("agents")).unwrap_or_default() {
+        let folder = dir.join("agents").join(agent).join("files/agent");
+        let mut found = links.iter();
+        if !found.any(|link| folder.starts_with(link) || link.starts_with(&folder))
+            && let Ok(moved) = moved_agent_files(&folder, [&PathBuf::from("agent.yaml")])
+        {
+            named.extend(moved.into_keys());
+        }
+    }
+    for path in &named {
+        let below = path.ancestors().take_while(|p| *p != dir);
+        let below = below.filter(|p| p.starts_with(&dir) && p.is_symlink());
+        links.extend(below.map(Path::to_path_buf));
+    }
+    Ok(links)
+}
+
+fn refuse_links(root: &Path, name: &str) -> Result<(), Error> {
+    let mut problems = Problems::default();
+    for link in links(root, name)? {
+        problems.push(link, LINK);
+    }
+    problems.into_result()
+}
+
+/// The environments: the folders in `deploy/` with an `environment.yaml`, and broken links.
 pub fn names(root: &Path) -> Result<Vec<String>, Error> {
     let deploy = root.join("deploy");
+    if deploy.is_symlink() {
+        return Err(Problem::new(&deploy, LINK).into());
+    }
     let mut names: Vec<_> = folders(&deploy)?.into_iter().collect();
-    names.retain(|name| is_environment(&deploy.join(name)));
+    names.retain(|name| {
+        let dir = deploy.join(name);
+        is_environment(&dir) || !dir.exists()
+    });
     Ok(names)
 }
 
-/// A broken link counts, so that the problem is named.
+/// A broken link at `environment.yaml` counts, so that the problem is named.
 fn is_environment(dir: &Path) -> bool {
     dir.join("environment.yaml").symlink_metadata().is_ok()
 }
@@ -197,7 +235,7 @@ impl NewEnvironment {
 pub fn new_environment(root: &Path, new: &NewEnvironment) -> Result<(), Error> {
     check_name(&new.name)?;
     let deploy = root.join("deploy");
-    check_inside(&deploy, root)?;
+    refuse_links(root, &new.name)?;
     let dir = deploy.join(&new.name);
     if dir.symlink_metadata().is_ok() {
         return Err(Error::Setup(format!("{} already exists", dir.display())));
@@ -209,7 +247,6 @@ pub fn new_environment(root: &Path, new: &NewEnvironment) -> Result<(), Error> {
     })?;
     let is_plain_http = file.repository.starts_with("http://");
     let env = Environment {
-        root: root.to_path_buf(),
         name: new.name.clone(),
         dir: dir.clone(),
         file,
@@ -338,9 +375,6 @@ pub async fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), 
         text = Some((old, new));
     }
     let agents = env.named_agents()?;
-    for agent in &agents {
-        env.check_agent(agent)?;
-    }
     let setup = env.dir.join("setup");
     let old_setup = match setup.is_dir() {
         // What cannot be read is written again, and so has changed.

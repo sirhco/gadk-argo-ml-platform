@@ -11,6 +11,9 @@ use sha2::{Digest as _, Sha256};
 
 const IMAGE: &str =
     "r.example/runner@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+#[cfg(unix)]
+const OTHER_IMAGE: &str =
+    "r.example/runner@sha256:2222222222222222222222222222222222222222222222222222222222222222";
 const CANARY: [&str; 4] = [
     "--prometheus",
     "http://prometheus.monitoring:9090",
@@ -817,111 +820,240 @@ fn a_deploy_takes_no_file_from_elsewhere() {
     assert_eq!(tree(&p.join("deploy")), before);
 }
 
+/// Every command that reads or writes the environment `staging`.
+#[cfg(unix)]
+const COMMANDS: [&[&str]; 5] = [
+    &["validate"],
+    &["deploy", "my-bot", "staging"],
+    &["deploy", "my-bot", "production", "--from", "staging"],
+    &["prompt", "use", "my-bot", "main", "2", "--in", "staging"],
+    &["env", "update", "staging", "--image", OTHER_IMAGE],
+];
+
+/// Argo CD and Flux follow no link in a repository, wherever it leads.
 #[cfg(unix)]
 #[test]
-fn no_folder_of_an_environment_leads_out_of_the_team_folder() {
-    use std::os::unix::fs::symlink;
-    let deploy: &[&str] = &["deploy", "my-bot", "staging"];
-    let promote: &[&str] = &["deploy", "my-bot", "production", "--from", "staging"];
-    let update: &[&str] = &["env", "update", "staging"];
-    for (folder, commands) in [
-        ("deploy/staging", &[deploy, promote, update][..]),
-        ("deploy/staging/agents", &[deploy, promote, update]),
-        ("deploy/staging/agents/my-bot", &[deploy, promote]),
-        (FILES, &[deploy, promote]),
+fn nothing_in_an_environment_is_a_link() {
+    let own = "deploy/staging/agents/my-bot";
+    for place in [
+        "deploy",
+        "deploy/staging",
+        "deploy/staging/environment.yaml",
+        "deploy/staging/platform.yaml",
+        "deploy/staging/tools.yaml",
+        "deploy/staging/specs",
+        "deploy/staging/specs/orders.yaml",
+        "deploy/staging/notes.txt",
+        "deploy/staging/agents",
+        "deploy/staging/agents/other",
+        own,
+        &format!("{own}/kustomization.yaml"),
+        &format!("{own}/patches"),
+        FILES,
+        &format!("{FILES}/kustomization.yaml"),
+        &format!("{FILES}/lab.json"),
+        &format!("{FILES}/agent/agent.yaml"),
+        &format!("{FILES}/agent/parts"),
+        &format!("{FILES}/agent/prompts/main.yaml"),
     ] {
-        for is_hidden in [false, true] {
-            let dir = deployed();
+        for to in ["outside", "inside", "hidden", "nowhere"] {
+            let dir = with_two_versions();
             let p = dir.path();
             new_env(p, "production", "flux", &CANARY);
+            write(p, "deploy/production/base/other.yaml", "a: 1\n");
+            write(p, "deploy/staging/base/other.yaml", "a: 1\n");
             let outside = tempfile::tempdir().unwrap();
-            let (to, why) = match is_hidden {
-                false => (outside.path().join("there"), "outside the team folder"),
-                true => (p.join(".private"), "which is hidden"),
+            let target = match to {
+                "outside" => outside.path().join("there"),
+                "hidden" => p.join(".there"),
+                _ => p.join("there"),
             };
-            std::fs::rename(p.join(folder), &to).unwrap();
-            symlink(&to, p.join(folder)).unwrap();
-            let before = tree(p);
-            let to = to.canonicalize().unwrap();
-            for command in commands {
+            let path = p.join(place);
+            if !path.exists() {
+                std::fs::create_dir(&path).unwrap();
+            }
+            replace_by_link(&path, &target);
+            if to == "nowhere" {
+                std::fs::rename(&target, outside.path().join("gone")).unwrap();
+            }
+            let before = [tree_with_links(p), tree_with_links(outside.path())];
+            for command in COMMANDS {
+                let case = format!("{place}, {to}, {command:?}");
                 let (code, _, err) = lab(p, command);
-                assert_eq!(code, 1, "{folder}, {command:?}: {err}");
-                let leads = format!("{folder}: leads to {}", to.display());
-                assert!(err.contains(&leads) && err.contains(why), "{err}");
-                assert!(tree(p) == before, "{folder}, {command:?}");
+                let line = format!("/{place}: is a link");
+                let lines: Vec<_> = err.lines().filter(|l| l.contains(&line)).collect();
+                assert!(code == 1 && lines.len() == 1, "{case}: {code}: {err}");
+                for want in ["Argo CD and Flux", "replace it by the real file or folder"] {
+                    assert!(lines[0].contains(want), "{case}: {err}");
+                }
+                let now = [tree_with_links(p), tree_with_links(outside.path())];
+                assert!(now == before, "{case}");
+                if command == ["validate"] {
+                    // Every other problem that can be seen is named too.
+                    let sees = |env: &str| err.contains(&format!("{env}/base/other.yaml"));
+                    assert_eq!(sees("production"), place != "deploy", "{case}: {err}");
+                    let is_open = !["deploy", "deploy/staging"].contains(&place)
+                        && !place.ends_with("environment.yaml");
+                    assert_eq!(sees("staging"), is_open, "{case}: {err}");
+                    assert!(!err.contains("is missing"), "{case}: {err}");
+                }
+            }
+            let args = ["env", "new", "third", "--gitops", "flux", "--no-canary"];
+            let more = ["--repository", "https://git.example/a", "--image", IMAGE];
+            let (code, _, err) = lab(p, &[&args[..], &more].concat());
+            assert_eq!(code, i32::from(place == "deploy"), "{place}, {to}: {err}");
+            assert_eq!(err.contains("deploy: is a link"), code == 1, "{err}");
+            if code == 1 {
+                let now = [tree_with_links(p), tree_with_links(outside.path())];
+                assert!(now == before, "{place}, {to}");
             }
         }
     }
 }
 
+/// `lab env update` repairs these, so they stop nobody.
 #[cfg(unix)]
 #[test]
-fn no_file_of_an_environment_leads_out_of_the_team_folder() {
-    use std::os::unix::fs::symlink;
-    let deploy: &[&str] = &["deploy", "my-bot", "staging"];
-    let update: &[&str] = &["env", "update", "staging"];
-    let prompt = format!("{FILES}/agent/prompts/main.yaml");
-    for (file, commands) in [
-        ("deploy/staging/environment.yaml", &[deploy, update][..]),
-        ("deploy/staging/platform.yaml", &[deploy]),
-        ("deploy/staging/tools.yaml", &[deploy]),
-        ("deploy/staging/specs/orders.yaml", &[deploy]),
-        (&prompt, &[deploy]),
-    ] {
-        let dir = deployed();
+fn a_link_in_a_folder_of_lab_stops_no_command() {
+    for place in ["base", "base/rollout.yaml", "setup", "gitops", "gitops/x"] {
+        let dir = with_two_versions();
         let p = dir.path();
+        new_env(p, "production", "flux", &CANARY);
         let outside = tempfile::tempdir().unwrap();
-        let to = outside.path().join("there");
-        std::fs::rename(p.join(file), &to).unwrap();
-        symlink(&to, p.join(file)).unwrap();
-        let before = tree(p);
-        for command in commands {
-            let (code, _, err) = lab(p, command);
-            assert_eq!(code, 1, "{file}, {command:?}: {err}");
-            let to = to.canonicalize().unwrap();
-            let leads = format!("{file}: leads to {}", to.display());
-            assert!(err.contains(&leads), "{err}");
-            assert!(tree(p) == before, "{file}, {command:?}");
+        let path = p.join("deploy/staging").join(place);
+        if !path.exists() {
+            std::fs::create_dir(&path).unwrap();
         }
+        replace_by_link(&path, &outside.path().join("there"));
+        let before = tree_with_links(outside.path());
+        // The update is the last one.
+        for command in &COMMANDS[1..] {
+            ok(p, command);
+            assert!(tree_with_links(outside.path()) == before, "{place}");
+        }
+        ok(p, &["validate"]);
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn prompt_use_takes_no_file_from_elsewhere() {
+fn a_new_environment_does_not_take_the_place_of_a_link() {
+    let dir = deployed();
+    let p = dir.path();
+    replace_by_link(&p.join("deploy/staging"), &p.join("there"));
+    let before = tree_with_links(p);
+    let args = "env new staging --gitops flux --repository https://git.example/a --no-canary";
+    let args: Vec<&str> = args.split(' ').chain(["--image", IMAGE]).collect();
+    let (code, _, err) = lab(p, &args);
+    assert!(
+        code == 1 && err.contains("deploy/staging: is a link"),
+        "{err}"
+    );
+    assert!(tree_with_links(p) == before);
+}
+
+/// Hidden names are not looked at, but for those that `tools.yaml` or an agent file names.
+#[cfg(unix)]
+#[test]
+fn a_hidden_link_counts_when_it_is_read() {
     use std::os::unix::fs::symlink;
-    let used = ["prompt", "use", "my-bot", "main", "2", "--in", "staging"];
-    for place in [
-        "agent/prompts/main.yaml",
-        "agent/prompts/billing/refund.yaml",
-        "agent/agent.yaml",
-        "agent/parts",
-        "lab.json",
+    let dir = with_two_versions();
+    let p = dir.path();
+    new_env(p, "production", "flux", &CANARY);
+    let staging = p.join("deploy/staging");
+    symlink("nowhere", staging.join(".cache")).unwrap();
+    symlink("nowhere", p.join(FILES).join(".cache")).unwrap();
+    symlink("specs/orders.yaml", staging.join(".orders.yaml")).unwrap();
+    symlink("specs", staging.join(".specs")).unwrap();
+    ok(p, &["validate"]);
+    ok(p, &["deploy", "my-bot", "staging"]);
+    let tools = read(p, "deploy/staging/tools.yaml");
+    for (spec, link) in [
+        (".orders.yaml", ".orders.yaml"),
+        (".specs/orders.yaml", ".specs"),
+        ("specs/../.orders.yaml", "specs/../.orders.yaml"),
     ] {
-        for is_in_team in [false, true] {
-            let dir = team();
-            let p = dir.path();
-            new_env(p, "staging", "flux", &CANARY);
-            let two = prompt("main", &["One.", "Two."]);
-            write(p, "agents/my-bot/prompts/main.yaml", &two);
-            ok(p, &["deploy", "my-bot", "staging"]);
-            let outside = tempfile::tempdir().unwrap();
-            let to = match is_in_team {
-                false => outside.path().join("there"),
-                true => p.join("there"),
-            };
-            // With the same contents, so that the checksums still match.
-            let file = p.join(FILES).join(place);
-            std::fs::rename(&file, &to).unwrap();
-            symlink(&to, &file).unwrap();
-            let before = tree(p);
-            let (code, _, err) = lab(p, &used);
-            assert_eq!(code, 1, "{place}: {err}");
-            let leads = format!("leads to {}", to.canonicalize().unwrap().display());
-            assert!(err.contains(place) && err.contains(&leads), "{err}");
-            assert!(tree(p) == before, "{place}");
-            assert_eq!(std::fs::read_link(&file).unwrap(), to);
+        let text = tools.replace("specs/orders.yaml", spec);
+        assert_ne!(text, tools);
+        write(p, "deploy/staging/tools.yaml", &text);
+        let before = tree_with_links(p);
+        for command in COMMANDS {
+            let (code, _, err) = lab(p, command);
+            let want = format!("deploy/staging/{link}: is a link");
+            assert!(
+                code == 1 && err.contains(&want) && !err.contains(".cache"),
+                "{spec}, {command:?}: {err}"
+            );
+            assert!(tree_with_links(p) == before, "{spec}, {command:?}");
         }
+    }
+    write(p, "deploy/staging/tools.yaml", &tools);
+    // Only this check sees it, when the checksum is right too.
+    symlink("refunds.yaml", p.join(FILES).join("agent/parts/.r.yaml")).unwrap();
+    write_with_sum(p, "agent/agent.yaml", |old| {
+        old.replace("parts/refunds", "parts/.r")
+    });
+    let before = tree_with_links(p);
+    for command in COMMANDS {
+        let (code, _, err) = lab(p, command);
+        let want = format!("{FILES}/agent/parts/.r.yaml: is a link");
+        assert!(code == 1 && err.contains(&want), "{command:?}: {err}");
+        assert!(tree_with_links(p) == before, "{command:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_names_every_link_and_what_it_can_still_check() {
+    let dir = deployed();
+    let p = dir.path();
+    let (env, own) = ("deploy/staging", "deploy/staging/agents/my-bot");
+    let links = [
+        format!("{env}/environment.yaml"),
+        format!("{env}/specs/orders.yaml"),
+        format!("{own}/kustomization.yaml"),
+        format!("{FILES}/agent/parts"),
+        format!("{FILES}/lab.json"),
+    ];
+    for (i, link) in links.iter().enumerate() {
+        // What is behind a link is not looked at, whatever is wrong with it.
+        replace_by_link(&p.join(link), &p.join(format!("there-{i}")));
+        if p.join(format!("there-{i}")).is_file() {
+            write(p, &format!("there-{i}"), "<<<<<<< HEAD\n");
+        }
+    }
+    write(p, &format!("{env}/platform.yaml"), "{}");
+    let main = format!("{FILES}/agent/prompts/main.yaml");
+    let text = read(p, &main) + "rollouts: {production: {version: 1, percent: 10}}\n";
+    write(p, &main, &text);
+    let (code, _, err) = lab(p, &["validate"]);
+    assert_eq!(code, 1, "{err}");
+    for link in &links {
+        assert!(err.contains(&format!("{link}: is a link")), "{link}: {err}");
+    }
+    assert!(err.contains("platform.yaml: auth: is required"), "{err}");
+    assert!(err.contains("main.yaml: rollouts: "), "{err}");
+    assert_eq!(err.lines().count(), links.len() + 2, "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_team_folder_can_be_reached_by_a_link() {
+    let dir = with_two_versions();
+    let above = tempfile::tempdir().unwrap();
+    let link = above.path().join("team");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    new_env(&link, "production", "flux", &CANARY);
+    for command in COMMANDS {
+        // The shell tells programs the path with the link.
+        let out = Command::new(env!("CARGO_BIN_EXE_lab"))
+            .args(command)
+            .current_dir(&link)
+            .env("PWD", &link)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command:?}: {err}");
     }
 }
 
@@ -1209,42 +1341,6 @@ fn validate_names_every_folder_that_is_no_agent() {
     assert!(!err.contains("gitops"), "{err}");
 }
 
-#[cfg(unix)]
-#[test]
-fn validate_names_links_and_every_other_problem() {
-    use std::os::unix::fs::symlink;
-    for place in [
-        "deploy/staging",
-        "deploy/staging/agents",
-        "deploy/staging/agents/my-bot",
-        FILES,
-        "deploy/staging/agents/my-bot/files/agent/parts",
-        "deploy/staging/agents/my-bot/files/agent/agent.yaml",
-        "deploy/staging/agents/my-bot/files/lab.json",
-    ] {
-        let dir = deployed();
-        let p = dir.path();
-        new_env(p, "production", "flux", &CANARY);
-        write(p, "deploy/production/base/other.yaml", "a: 1\n");
-        let models = format!("{FILES}/models.yaml");
-        write(p, &models, &(read(p, &models) + "# by hand\n"));
-        let outside = tempfile::tempdir().unwrap();
-        let to = outside.path().join("there");
-        std::fs::rename(p.join(place), &to).unwrap();
-        symlink(&to, p.join(place)).unwrap();
-        let before = tree(p);
-        let (code, _, err) = lab(p, &["validate"]);
-        assert_eq!(code, 1, "{place}: {err}");
-        let leads = format!("leads to {}", to.canonicalize().unwrap().display());
-        assert!(err.contains(place) && err.contains(&leads), "{err}");
-        assert!(err.contains("production/base/other.yaml"), "{place}: {err}");
-        // What is read through a link is not looked at any further.
-        let is_inside = place.starts_with(FILES) && place != FILES;
-        assert_eq!(err.contains("changed by hand"), is_inside, "{place}: {err}");
-        assert!(tree(p) == before, "{place}");
-    }
-}
-
 #[test]
 fn prompt_use_refuses_files_that_lab_did_not_write() {
     let used = ["prompt", "use", "my-bot", "main", "2", "--in", "staging"];
@@ -1442,141 +1538,93 @@ fn validate_takes_no_link_for_a_file_of_lab() {
                 if place != "base" {
                     assert!(err.contains("base/names.yaml"), "{case}: {err}");
                 }
+                // The update touches nothing where the link led.
+                let behind = || match to {
+                    "outside" | "inside" if target.is_file() => {
+                        BTreeMap::from([(target.clone(), std::fs::read(&target).unwrap())])
+                    }
+                    "outside" | "inside" => tree_with_links(&target),
+                    _ => BTreeMap::new(),
+                };
+                let before = behind();
                 ok(p, &["env", "update", "staging"]);
                 assert!(!path.is_symlink(), "{case}");
                 ok(p, &["validate"]);
-                // The update takes nothing away from where the link led.
-                if ["outside", "inside"].contains(&to) {
-                    assert!(target.exists(), "{case}");
-                }
+                assert!(behind() == before, "{case}");
+                assert_eq!(target.exists(), to != "nowhere", "{case}");
             }
         }
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn the_folders_of_a_deployed_agent_are_no_links() {
-    let deploy: &[&str] = &["deploy", "my-bot", "staging"];
-    let promote: &[&str] = &["deploy", "my-bot", "production", "--from", "staging"];
-    let used: &[&str] = &["prompt", "use", "my-bot", "main", "1", "--in", "staging"];
-    let update: &[&str] = &["env", "update", "staging"];
-    let validate: &[&str] = &["validate"];
-    let commands = [validate, deploy, promote, used, update];
-    for folder in [
-        "deploy/staging/agents",
-        "deploy/staging/agents/my-bot",
-        FILES,
-    ] {
-        for is_there in [true, false] {
-            let dir = deployed();
-            let p = dir.path();
-            new_env(p, "production", "flux", &CANARY);
-            write(p, "deploy/production/base/other.yaml", "a: 1\n");
-            replace_by_link(&p.join(folder), &p.join("there"));
-            if !is_there {
-                std::fs::remove_dir_all(p.join("there")).unwrap();
-            }
-            let before = tree_with_links(p);
-            for command in commands {
-                let (code, _, err) = lab(p, command);
-                let line = format!("{folder}: is a link");
-                let line = err.lines().find(|l| l.contains(&line)).unwrap_or_default();
-                assert!(
-                    code == 1 && line.contains("replace it by a real folder"),
-                    "{folder}, {command:?}: {code}: {err}"
-                );
-                assert!(tree_with_links(p) == before, "{folder}, {command:?}");
-                if command == validate {
-                    assert!(err.contains("production/base/other.yaml"), "{err}");
-                }
-            }
-        }
-    }
-}
-
-/// An environment can be a link within the team folder: Kustomize then starts where it leads.
-#[cfg(unix)]
-#[test]
-fn an_environment_can_be_a_link_within_the_team_folder() {
-    let dir = deployed();
-    let p = dir.path();
-    replace_by_link(&p.join("deploy/staging"), &p.join("there"));
-    ok(p, &["validate"]);
-    ok(p, &["deploy", "my-bot", "staging"]);
-    ok(p, &["env", "update", "staging"]);
-    ok(p, &["validate"]);
-    render(&p.join("deploy/staging/agents/my-bot"));
-}
-
-#[cfg(unix)]
 #[test]
 fn validate_refuses_a_team_file_that_kustomize_would() {
     let own = "deploy/staging/agents/my-bot";
-    for (to, is_good) in [
-        ("deploy/staging/agents/my-bot/shared.yaml", true),
-        ("deploy/staging/shared.yaml", false),
-        ("nowhere", false),
+    let (file, second) = ("kustomization.yaml", "kustomization.yml");
+    let good = "resources: [files]\n";
+    for (name, text, want) in [
+        (file, "resources:\n- ./files/\nnamePrefix: a-\n", None),
+        (file, "<<<<<<< HEAD\nresources: [files]\n", Some("")),
+        (file, "", Some("")),
+        (file, "- files\n", Some("")),
+        (file, "files\n", Some("")),
+        // These give nothing, and Flux deletes what is no longer there.
+        (file, "resources: []\n", Some("`resources` lacks `files`")),
+        (file, "resources:\n", Some("`resources` lacks `files`")),
+        (
+            file,
+            "kind: Kustomization\n",
+            Some("`resources` lacks `files`"),
+        ),
+        (second, good, Some("remove it")),
+        ("Kustomization", good, Some("remove it")),
     ] {
         let dir = deployed();
         let p = dir.path();
-        let path = p.join(own).join("kustomization.yaml");
-        replace_by_link(&path, &p.join(to));
-        if to == "nowhere" {
-            std::fs::remove_file(p.join(to)).unwrap();
-        }
+        write(p, &format!("{own}/{name}"), text);
         let out = Command::new("kubectl")
             .arg("kustomize")
             .arg(p.join(own))
             .output();
         if let Ok(out) = out {
-            assert_eq!(out.status.success(), is_good, "{to}");
+            let is_good = out.status.success() && !out.stdout.is_empty();
+            assert_eq!(is_good, want.is_none(), "{name}, {text:?}");
         }
         let (code, _, err) = lab(p, &["validate"]);
-        assert_eq!(code == 0, is_good, "{to}: {err}");
-        let is_named = err.contains("my-bot/kustomization.yaml: ") && err.contains("real file");
-        assert_eq!(is_named, !is_good, "{to}: {err}");
+        assert_eq!(code == 0, want.is_none(), "{name}, {text:?}: {err}");
+        if let Some(want) = want {
+            let line = format!("{own}/{name}: ");
+            let line = err.lines().find(|l| l.contains(&line)).unwrap_or_default();
+            assert!(
+                !line.is_empty() && line.contains(want),
+                "{name}, {text:?}: {err}"
+            );
+        }
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn validate_refuses_what_a_deploy_would_not_take_from_the_environment() {
-    let staging = "deploy/staging";
-    for file in ["platform.yaml", "tools.yaml", "specs/orders.yaml"] {
-        for (to, why) in [
-            ("there", "outside the team folder"),
-            ("deploy/staging/.there", "which is hidden"),
-        ] {
-            let dir = deployed();
-            let p = dir.path();
-            replace_by_link(&p.join(staging).join(file), &p.join(to));
-            // Another problem beside it.
-            write(p, "deploy/staging/base/other.yaml", "a: 1\n");
-            for command in [&["deploy", "my-bot", "staging"][..], &["validate"]] {
-                let (code, _, err) = lab(p, command);
-                let line = format!("{staging}/{file}: leads to ");
-                let line = err.lines().find(|l| l.contains(&line)).unwrap_or_default();
-                assert!(
-                    code == 1 && line.contains(why),
-                    "{file}, {command:?}: {err}"
-                );
-                assert_eq!(err.contains("base/other.yaml"), command.len() == 1, "{err}");
-            }
-        }
-    }
     let dir = deployed();
     let p = dir.path();
-    edit(
-        p,
-        "deploy/staging/tools.yaml",
-        "\"specs/orders.yaml\"",
-        "../../documents/orders.yaml",
-    );
-    for command in [&["deploy", "my-bot", "staging"][..], &["validate"]] {
-        let (code, _, err) = lab(p, command);
-        let want = "documents/orders.yaml: leads to ";
-        assert!(code == 1 && err.contains(want), "{command:?}: {err}");
+    let tools = read(p, "deploy/staging/tools.yaml");
+    let orders = read(p, "documents/orders.yaml");
+    write(p, "deploy/staging/.orders.yaml", &orders);
+    for (spec, why) in [
+        ("../../documents/orders.yaml", "outside the team folder"),
+        (".orders.yaml", "which is hidden"),
+    ] {
+        let text = tools.replace("specs/orders.yaml", spec);
+        write(p, "deploy/staging/tools.yaml", &text);
+        for command in [&["deploy", "my-bot", "staging"][..], &["validate"]] {
+            let (code, _, err) = lab(p, command);
+            let line = format!("{spec}: leads to ");
+            let line = err.lines().find(|l| l.contains(&line)).unwrap_or_default();
+            assert!(
+                code == 1 && line.contains(why),
+                "{spec}, {command:?}: {err}"
+            );
+        }
     }
 }
 
@@ -1779,28 +1827,6 @@ fn documents_whose_names_differ_only_in_case_stay_apart() {
 
 #[cfg(unix)]
 #[test]
-fn a_new_environment_does_not_follow_a_link_out_of_the_team_folder() {
-    let dir = team();
-    let outside = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path(), dir.path().join("deploy")).unwrap();
-    let args = "env new staging --gitops flux --repository https://git.example/a --no-canary";
-    let args: Vec<&str> = args.split(' ').chain(["--image", IMAGE]).collect();
-    let (code, _, err) = lab(dir.path(), &args);
-    assert!(
-        code == 1 && err.contains("outside the team folder"),
-        "{code}: {err}"
-    );
-    assert_eq!(tree(outside.path()), BTreeMap::new());
-}
-
-/// Another image than [`IMAGE`].
-#[cfg(unix)]
-fn other_image() -> String {
-    IMAGE.replace('1', "2")
-}
-
-#[cfg(unix)]
-#[test]
 fn an_update_that_cannot_write_changes_nothing() {
     let dir = team();
     let p = dir.path();
@@ -1814,7 +1840,7 @@ fn an_update_that_cannot_write_changes_nothing() {
     let out = Command::new("sh")
         .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$@\""])
         .args([env!("CARGO_BIN_EXE_lab"), "env", "update", "staging"])
-        .args(["--image", &other_image()])
+        .args(["--image", OTHER_IMAGE])
         .current_dir(p)
         .output()
         .unwrap();
@@ -1828,24 +1854,18 @@ fn an_update_that_cannot_write_changes_nothing() {
 
 #[cfg(unix)]
 #[test]
-fn a_new_image_keeps_the_link_and_the_permissions_of_the_file() {
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+fn a_new_image_keeps_the_permissions_of_the_file() {
+    use std::os::unix::fs::PermissionsExt as _;
 
     let dir = team();
     let p = dir.path();
     new_env(p, "staging", "flux", &["--no-canary"]);
-    let (link, real) = (p.join("deploy/staging/environment.yaml"), p.join("shared"));
-    std::fs::rename(&link, &real).unwrap();
-    symlink("../../shared", &link).unwrap();
-    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
-    let image = other_image();
-    ok(p, &["env", "update", "staging", "--image", &image]);
-    assert_eq!(
-        std::fs::read_link(&link).unwrap(),
-        Path::new("../../shared")
-    );
-    assert!(read(p, "shared").contains(&image));
-    let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+    let path = "deploy/staging/environment.yaml";
+    let file = p.join(path);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    ok(p, &["env", "update", "staging", "--image", OTHER_IMAGE]);
+    assert!(read(p, path).contains(OTHER_IMAGE));
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o640);
 }
 

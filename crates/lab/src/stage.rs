@@ -3,63 +3,65 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use runtime::inputs::folder_files;
 use runtime::{Error, Problem};
 use tempfile::TempDir;
 
 use crate::render::Files;
 
-/// Every file in `dir` and below, without hidden ones.
+/// The files in `dir` and below, and the links, which it does not follow; both without hidden names
+/// and without the entries `skip` of `dir`.
+fn walk(dir: &Path, skip: &[&str]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), Problem> {
+    let (mut files, mut links) = (Vec::new(), Vec::new());
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(folder) = open.pop() {
+        let failed = |e| Problem::new(&folder, e);
+        for entry in std::fs::read_dir(&folder).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let (kind, name) = (entry.file_type().map_err(failed)?, entry.file_name());
+            let is_skipped = folder == dir && skip.iter().any(|s| name == *s);
+            if is_skipped || name.as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            if kind.is_symlink() {
+                links.push(entry.path());
+            } else if kind.is_dir() {
+                open.push(entry.path());
+            } else {
+                files.push(entry.path());
+            }
+        }
+    }
+    Ok((files, links))
+}
+
+/// The links in `dir` and below, without hidden ones and without the entries `skip` of `dir`.
+pub fn find_links(dir: &Path, skip: &[&str]) -> Result<Vec<PathBuf>, Problem> {
+    Ok(walk(dir, skip)?.1)
+}
+
+/// Every file in `dir` and below, without hidden ones and what is behind a link.
 pub fn read_folder(dir: &Path) -> Result<Files, Error> {
     let mut out = Files::new();
-    for (name, path) in folder_files("", dir, &[])? {
+    for path in walk(dir, &[])?.0 {
         let content = std::fs::read(&path).map_err(|e| Problem::new(&path, e))?;
-        out.insert(name.trim_start_matches('/').to_owned(), content);
+        let place = path.strip_prefix(dir).unwrap_or(&path);
+        let parts: Vec<_> = place.iter().map(|p| p.to_string_lossy()).collect();
+        out.insert(parts.join("/"), content);
     }
     Ok(out)
 }
 
-/// The files in `dir` and below as they are there, and the links, which it does not follow; both
-/// without hidden ones.
-pub fn read_real(dir: &Path) -> Result<(Files, Vec<String>), Problem> {
-    let (mut files, mut links) = (Files::new(), Vec::new());
-    let mut open = vec![(String::new(), dir.to_path_buf())];
-    while let Some((above, folder)) = open.pop() {
-        let failed = |e| Problem::new(&folder, e);
-        for entry in std::fs::read_dir(&folder).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            let (kind, path) = (entry.file_type().map_err(failed)?, entry.path());
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let place = format!("{above}{name}");
-            if kind.is_symlink() {
-                links.push(place);
-            } else if kind.is_dir() {
-                open.push((format!("{place}/"), path));
-            } else {
-                let content = std::fs::read(&path).map_err(|e| Problem::new(&path, e))?;
-                files.insert(place, content);
-            }
-        }
-    }
-    links.sort();
-    Ok((files, links))
-}
-
-/// Replaces the contents of a file at once or not at all. A link stays, and so do the permissions.
+/// Replaces the contents of a file at once or not at all. Its permissions stay.
 pub fn replace_file(path: &Path, text: &str) -> Result<(), Error> {
     let replace = || {
-        let real = path.canonicalize()?;
         // Fails for a file that may not be written, which a rename would replace.
-        let old = std::fs::File::options().write(true).open(&real)?;
-        let dir = real.parent().unwrap_or(&real);
+        let old = std::fs::File::options().write(true).open(path)?;
+        let dir = path.parent().unwrap_or(path);
         let mut new = tempfile::Builder::new().prefix(".lab-").tempfile_in(dir)?;
         new.write_all(text.as_bytes())?;
         new.as_file()
             .set_permissions(old.metadata()?.permissions())?;
-        new.persist(&real)?;
+        new.persist(path)?;
         Ok(())
     };
     replace().map_err(|e| failed(path, &e))

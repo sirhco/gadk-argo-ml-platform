@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::deploy;
 use crate::env::Environment;
-use crate::files::from_inside;
 use crate::render::{Files, PROMPTS};
 use crate::stage::{Staged, put_in_place, read_folder};
 
@@ -236,7 +235,7 @@ pub fn use_version(
     version: u32,
 ) -> Result<(), Error> {
     let dir = env.agent_files(agent)?;
-    let mut files = from_inside(&dir, read_folder(&dir)?)?;
+    let mut files = read_folder(&dir)?;
     deploy::check_sums(&dir, &files).into_result()?;
     let place = format!("{PROMPTS}{prompt}.yaml");
     let Some(content) = files.get(&place) else {
