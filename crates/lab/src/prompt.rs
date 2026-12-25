@@ -1,16 +1,20 @@
-//! `lab prompt save`, and the prompts of a deploy.
+//! `lab prompt save`, `lab prompt use`, and the prompts of a deploy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use gadk_prompts::{FileStore, Label, NewVersion, PromptStore as _, PromptVersion, validate_name};
 use granit_parser::{Event, Parser};
-use runtime::commands::{print_note, print_result};
+use runtime::commands::{print_note, print_result, there_are};
 use runtime::config::{PromptDoc, check_names, parse_yaml};
 use runtime::{Error, Problem, Problems};
 use serde::{Deserialize, Serialize};
 
+use crate::deploy;
+use crate::env::Environment;
+use crate::files::from_inside;
 use crate::render::{Files, PROMPTS};
+use crate::stage::{Staged, put_in_place, read_folder};
 
 /// Adds the text in `file` as a version of `prompt` in the agent's folder `dir`.
 pub async fn save(
@@ -222,6 +226,58 @@ fn merge_one(new: PromptFile, old: PromptFile, changed: &mut Vec<u32>) -> Prompt
         labels,
         versions: versions.into_values().collect(),
     }
+}
+
+/// `lab prompt use`: points the `production` label of a prompt in an environment at `version`.
+pub fn use_version(
+    env: &Environment,
+    agent: &str,
+    prompt: &str,
+    version: u32,
+) -> Result<(), Error> {
+    let dir = env.agent_files(agent)?;
+    let mut files = from_inside(&dir, read_folder(&dir)?)?;
+    deploy::check_sums(&dir, &files).into_result()?;
+    let place = format!("{PROMPTS}{prompt}.yaml");
+    let Some(content) = files.get(&place) else {
+        let names = files.keys().filter_map(|p| {
+            let name = p.strip_prefix(PROMPTS)?;
+            name.strip_suffix(".yaml").map(str::to_owned)
+        });
+        return Err(Error::Setup(format!(
+            "no prompt {prompt:?} in {}; {}",
+            dir.display(),
+            there_are(names.collect())
+        )));
+    };
+    let path = dir.join(&place);
+    refuse_rollouts(&path, content)?;
+    let mut file = PromptFile::parse(&path, content)?;
+    if !file.versions.iter().any(|v| v.version == version) {
+        let have: Vec<_> = file
+            .versions
+            .iter()
+            .map(|v| v.version.to_string())
+            .collect();
+        let have = have.join(", ");
+        let why = format!("no version {version}; there are: {have}");
+        return Err(Problem::new(&path, why).into());
+    }
+    let before = file.labels.insert("production".to_owned(), version);
+    if before == Some(version) {
+        print_result(format_args!("{prompt}: production is version {version}"))?;
+        return Ok(());
+    }
+    let content = file.to_yaml()?;
+    deploy::set_sum(&dir, &mut files, &place, &content)?;
+    files.insert(place, content);
+    put_in_place(vec![Staged::write(&dir, &files)?])?;
+    let was = before.map_or("no version".to_owned(), |v| format!("version {v}"));
+    print_result(format_args!(
+        "{prompt}: production is now version {version} in {}, before {was}",
+        env.name
+    ))?;
+    Ok(())
 }
 
 /// `s` as one word of a shell command.

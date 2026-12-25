@@ -227,6 +227,18 @@ enum PromptCommand {
         #[arg(long)]
         label: Option<String>,
     },
+    /// Use another version of a prompt in an environment.
+    Use {
+        /// The agent's folder in deploy/<env>/agents/.
+        agent: String,
+        /// The prompt's name, with its folder if it is in one.
+        prompt: String,
+        /// A version that the environment has. `lab deploy` brings new ones.
+        version: u32,
+        /// The environment's folder in deploy/.
+        #[arg(long = "in", value_name = "ENV")]
+        env: String,
+    },
 }
 
 #[tokio::main]
@@ -406,6 +418,18 @@ async fn run(command: Command) -> Result<u8, Error> {
             }
             let env = Environment::load(&root, &env)?;
             deploy::deploy(&root, &agent, &env, from.as_deref()).await?;
+            Ok(0)
+        }
+        Command::Prompt {
+            command:
+                PromptCommand::Use {
+                    agent,
+                    prompt,
+                    version,
+                    env,
+                },
+        } => {
+            prompt::use_version(&Environment::load(&root, &env)?, &agent, &prompt, version)?;
             Ok(0)
         }
         Command::Prompt {

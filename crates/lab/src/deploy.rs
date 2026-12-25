@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::env::{Environment, shared};
-use crate::files::{check_size, places};
+use crate::files::{check_size, from_inside, places};
 use crate::prompt::{self, Merged};
 use crate::render::{self, Files, OWN_VARIABLES, prompt_key};
 use crate::stage::{Staged, put_in_place, read_folder};
@@ -89,12 +89,8 @@ pub async fn deploy(
         }
     }
     let current = match target.is_dir() {
-        // Their versions stay, so a link would bring in a file from elsewhere.
-        true => {
-            let prompts = split_prompts(&mut read_folder(&target)?).into_iter();
-            let prompts = prompts.map(|(place, content)| (target.join(place), content));
-            places(&target, prompts, BTreeMap::new())?
-        }
+        // Their versions stay.
+        true => from_inside(&target, split_prompts(&mut read_folder(&target)?))?,
         false => Files::new(),
     };
     let Merged {
@@ -313,6 +309,41 @@ fn check_variables(env: &Environment, keys: &BTreeSet<String>) -> Result<(), Err
         return Ok(());
     }
     Err(Error::Setup(twice.join("\n")))
+}
+
+/// Compares an agent's `files/` in `dir` with their checksums.
+pub fn check_sums(dir: &Path, files: &Files) -> Problems {
+    let mut problems = Problems::default();
+    let path = dir.join(RECORD);
+    let Some(record) = problems.check(read_record(&path, files)) else {
+        return problems;
+    };
+    let again = "was changed by hand; deploy the agent again, or get the file back from Git";
+    for (place, content) in files.iter().filter(|(place, _)| *place != RECORD) {
+        match record.files.get(place) {
+            Some(sum) if *sum == sha256(content) => {}
+            Some(_) => problems.push(dir.join(place), again),
+            None => problems.push(dir.join(place), "is not from `lab deploy`; remove it"),
+        }
+    }
+    for place in record.files.keys().filter(|p| !files.contains_key(*p)) {
+        problems.push(dir.join(place), "is missing; get it back from Git");
+    }
+    problems
+}
+
+fn read_record(path: &Path, files: &Files) -> Result<Record, Problem> {
+    let content = files.get(RECORD);
+    let content = content.ok_or_else(|| Problem::new(path, "is missing; get it back from Git"))?;
+    serde_json::from_slice(content).map_err(|e| Problem::new(path, e))
+}
+
+/// Stores the checksum of new contents for `place` in the record of `files`.
+pub fn set_sum(dir: &Path, files: &mut Files, place: &str, content: &[u8]) -> Result<(), Error> {
+    let mut record = read_record(&dir.join(RECORD), files)?;
+    record.files.insert(place.to_owned(), sha256(content));
+    files.insert(RECORD.to_owned(), to_json(&record)?);
+    Ok(())
 }
 
 fn to_json(record: &Record) -> Result<Vec<u8>, Error> {

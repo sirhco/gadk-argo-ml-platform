@@ -203,6 +203,10 @@ fn render(dir: &Path) -> Option<BTreeMap<String, Value>> {
     Some(objects.collect())
 }
 
+fn rollout(dir: &Path) -> Option<Value> {
+    render(&dir.join("deploy/staging/agents/my-bot"))?.remove("Rollout/my-bot-agent")
+}
+
 #[test]
 fn documents_with_one_name_stay_apart() {
     let dir = team();
@@ -382,6 +386,82 @@ fn the_team_can_change_replicas_resources_and_thresholds() {
 }
 
 #[test]
+fn everything_but_a_prompt_version_starts_new_pods() {
+    let dir = deployed();
+    let p = dir.path();
+    let template = || rollout(p).map(|r| r["spec"]["template"].clone());
+    let Some(mut before) = template() else { return };
+    let deploy = ["deploy", "my-bot", "staging"];
+    let update = ["env", "update", "staging"];
+    let other = IMAGE.replace('1', "2");
+    for (path, from, to, command, is_new) in [
+        (
+            "agents/my-bot/agent.yaml",
+            "model: main",
+            "model: spare",
+            &deploy[..],
+            true,
+        ),
+        (
+            "agents/my-bot/deploy.yaml",
+            "calls: 5",
+            "calls: 6",
+            &deploy,
+            true,
+        ),
+        ("models.yaml", "model: m,", "model: m2,", &deploy, true),
+        (
+            "deploy/staging/platform.yaml",
+            "auth:",
+            "drain_delay_seconds: 9\nauth:",
+            &deploy,
+            true,
+        ),
+        (
+            "deploy/staging/environment.yaml",
+            "collector.",
+            "other.",
+            &update,
+            true,
+        ),
+        (
+            "deploy/staging/environment.yaml",
+            IMAGE,
+            &other,
+            &update,
+            true,
+        ),
+        (
+            "agents/my-bot/prompts/main.yaml",
+            "template: One.",
+            "template: One.",
+            &deploy,
+            false,
+        ),
+    ] {
+        edit(p, path, from, to);
+        ok(p, command);
+        let after = template().unwrap();
+        assert_eq!(after != before, is_new, "{path}");
+        before = after;
+    }
+    write(
+        p,
+        "agents/my-bot/prompts/main.yaml",
+        &prompt("main", &["One.", "Two."]),
+    );
+    ok(p, &deploy);
+    assert!(read(p, &format!("{FILES}/agent/prompts/main.yaml")).contains("Two."));
+    assert_eq!(template().unwrap(), before);
+    ok(
+        p,
+        &["prompt", "use", "my-bot", "main", "2", "--in", "staging"],
+    );
+    assert_eq!(template().unwrap(), before);
+    ok(p, &["validate"]);
+}
+
+#[test]
 fn a_deploy_copies_what_the_pod_needs() {
     let dir = deployed();
     let p = dir.path();
@@ -516,6 +596,42 @@ fn prompts_keep_the_labels_of_the_environment() {
     let (code, _, err) = lab(p, &promote);
     assert!(code == 1 && err.contains("rollouts:"), "{err}");
     assert!(!p.join("deploy/production/agents").exists());
+}
+
+#[test]
+fn prompt_use_moves_only_the_production_label() {
+    let dir = team();
+    let p = dir.path();
+    new_env(p, "staging", "flux", &CANARY);
+    let two = prompt("main", &["One.", "Two."]);
+    write(p, "agents/my-bot/prompts/main.yaml", &two);
+    ok(p, &["deploy", "my-bot", "staging"]);
+    let there = format!("{FILES}/agent/prompts/main.yaml");
+    let old = read(p, &there);
+    let said = ok(
+        p,
+        &["prompt", "use", "my-bot", "main", "2", "--in", "staging"],
+    );
+    assert!(
+        said.contains("production is now version 2 in staging, before version 1"),
+        "{said}"
+    );
+    assert_eq!(
+        read(p, &there),
+        old.replace("production: 1", "production: 2")
+    );
+    ok(p, &["validate"]);
+    for (args, want) in [
+        (["my-bot", "main", "3"], "no version 3; there are: 1, 2"),
+        (["my-bot", "nope", "1"], "there are: billing/refund, main"),
+        (["nope", "main", "1"], "there are: my-bot"),
+    ] {
+        let (code, _, err) = lab(
+            p,
+            &[&["prompt", "use"], &args[..], &["--in", "staging"]].concat(),
+        );
+        assert!(code == 1 && err.contains(want), "{args:?}: {err}");
+    }
 }
 
 #[test]
@@ -686,6 +802,45 @@ fn no_file_of_an_environment_leads_out_of_the_team_folder() {
             let leads = format!("{file}: leads to {}", to.display());
             assert!(err.contains(&leads), "{err}");
             assert!(tree(p) == before, "{file}, {command:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prompt_use_takes_no_file_from_elsewhere() {
+    use std::os::unix::fs::symlink;
+    let used = ["prompt", "use", "my-bot", "main", "2", "--in", "staging"];
+    for place in [
+        "agent/prompts/main.yaml",
+        "agent/prompts/billing/refund.yaml",
+        "agent/agent.yaml",
+        "agent/parts",
+        "lab.json",
+    ] {
+        for is_in_team in [false, true] {
+            let dir = team();
+            let p = dir.path();
+            new_env(p, "staging", "flux", &CANARY);
+            let two = prompt("main", &["One.", "Two."]);
+            write(p, "agents/my-bot/prompts/main.yaml", &two);
+            ok(p, &["deploy", "my-bot", "staging"]);
+            let outside = tempfile::tempdir().unwrap();
+            let to = match is_in_team {
+                false => outside.path().join("there"),
+                true => p.join("there"),
+            };
+            // With the same contents, so that the checksums still match.
+            let file = p.join(FILES).join(place);
+            std::fs::rename(&file, &to).unwrap();
+            symlink(&to, &file).unwrap();
+            let before = tree(p);
+            let (code, _, err) = lab(p, &used);
+            assert_eq!(code, 1, "{place}: {err}");
+            let leads = format!("leads to {}", to.canonicalize().unwrap().display());
+            assert!(err.contains(place) && err.contains(&leads), "{err}");
+            assert!(tree(p) == before, "{place}");
+            assert_eq!(std::fs::read_link(&file).unwrap(), to);
         }
     }
 }

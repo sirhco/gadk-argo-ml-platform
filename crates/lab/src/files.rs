@@ -124,6 +124,16 @@ pub fn places(
     Ok(files)
 }
 
+/// The same for `files` of a deploy, which were read from the folder `dir` and are by their place in
+/// it. They are written again, so a link would bring in a file from elsewhere.
+pub fn from_inside(
+    dir: &Path,
+    files: BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+    let read = files.into_iter().map(|(place, c)| (dir.join(place), c));
+    places(dir, read, BTreeMap::new())
+}
+
 /// Refuses a `path` that leads out of the team folder `root`, or to something hidden in it. There
 /// may be nothing at `path`.
 pub fn check_inside(path: &Path, root: &Path) -> Result<(), Error> {
