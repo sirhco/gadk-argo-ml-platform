@@ -273,37 +273,16 @@ async fn run(command: Command) -> Result<u8, Error> {
     match command {
         Command::New { .. } => Ok(0),
         Command::Validate { agent } => {
-            let all = agent.is_none();
-            let agents = match agent {
-                Some(a) => vec![a],
+            let (agents, environments) = match agent {
+                Some(a) => {
+                    let dirs = [agent_dir(&root, &a)?];
+                    validate(&root.join("models.yaml"), &root.join("tools.yaml"), &dirs).await?;
+                    (vec![a], Vec::new())
+                }
                 None => {
-                    let names = agent_names(&root)?;
-                    if names.is_empty() {
-                        let dir = root.join("agents");
-                        return Err(Error::Setup(format!("no agents in {}", dir.display())));
-                    }
-                    names
-                }
-            };
-            let dirs = agents
-                .iter()
-                .map(|a| agent_dir(&root, a))
-                .collect::<Result<Vec<_>, _>>()?;
-            let checked =
-                validate(&root.join("models.yaml"), &root.join("tools.yaml"), &dirs).await;
-            // A problem with an agent must not hide one in an environment.
-            let environments = match all {
-                true => check::environments(&root).await,
-                false => Ok(Vec::new()),
-            };
-            let environments = match (checked, environments) {
-                (Err(Error::Invalid(mut a)), Err(Error::Invalid(b))) => {
-                    a.0.extend(b.0);
-                    return Err(Error::Invalid(a));
-                }
-                (checked, environments) => {
-                    checked?;
-                    environments?
+                    let agents = agent_names(&root)?;
+                    let environments = check::all(&root, &agents).await?;
+                    (agents, environments)
                 }
             };
             for agent in agents {

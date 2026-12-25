@@ -154,10 +154,6 @@ async fn collect(source: &Source, env: &Environment) -> Result<Files, Error> {
     let dir = source.root.join(&source.agent);
     let team = load_team(&models, &tools)?;
     AgentBundle::load(&dir, &team, &stand_ins()).await?;
-    let read = |path: PathBuf| match std::fs::read(&path) {
-        Ok(content) => Ok((path, content)),
-        Err(e) => Err(Problem::new(&path, e)),
-    };
 
     let skipped = ["evals", "experiments"].map(|n| dir.join(n).canonicalize());
     let skipped: Vec<PathBuf> = skipped.into_iter().flatten().collect();
@@ -176,12 +172,8 @@ async fn collect(source: &Source, env: &Environment) -> Result<Files, Error> {
         })
         .collect();
 
-    let mut found = vec![read(env.dir.join("platform.yaml"))?, read(tools.clone())?];
     let file = ToolsFile::load(&tools).map_err(Error::Invalid)?;
-    for spec in file.tools.values().filter_map(|t| t.spec.as_ref()) {
-        found.push(read(env.dir.join(spec))?);
-    }
-    for (place, content) in places(&env.dir, found, BTreeMap::new())? {
+    for (place, content) in own_files(env, own_paths(env, Some(&file)))? {
         if GENERATED.contains(&place.as_str()) || files.contains_key(&place) {
             let path = env.dir.join(&place);
             let why = "an agent's files already have this name; move it to specs/";
@@ -192,6 +184,28 @@ async fn collect(source: &Source, env: &Environment) -> Result<Files, Error> {
     // Here, so that a message names the file itself and not its copy.
     read_platform(&env.dir.join("platform.yaml"))?;
     Ok(files)
+}
+
+fn read(path: PathBuf) -> Result<(PathBuf, Vec<u8>), Problem> {
+    match std::fs::read(&path) {
+        Ok(content) => Ok((path, content)),
+        Err(e) => Err(Problem::new(&path, e)),
+    }
+}
+
+/// The files that every agent gets from the environment. `tools` is its `tools.yaml`, which names
+/// the OpenAPI documents.
+pub fn own_paths(env: &Environment, tools: Option<&ToolsFile>) -> Vec<PathBuf> {
+    let mut paths = vec![env.dir.join("platform.yaml"), env.dir.join("tools.yaml")];
+    let tools = tools.into_iter().flat_map(|file| file.tools.values());
+    paths.extend(tools.filter_map(|t| Some(env.dir.join(t.spec.as_ref()?))));
+    paths
+}
+
+/// Reads them, by their place in the environment, which they may not leave.
+pub fn own_files(env: &Environment, paths: Vec<PathBuf>) -> Result<Files, Error> {
+    let found = paths.into_iter().map(read).collect::<Result<Vec<_>, _>>()?;
+    places(&env.dir, found, BTreeMap::new())
 }
 
 fn stand_ins() -> LoadOptions {

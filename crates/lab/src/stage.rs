@@ -19,6 +19,35 @@ pub fn read_folder(dir: &Path) -> Result<Files, Error> {
     Ok(out)
 }
 
+/// The files in `dir` and below as they are there, and the links, which it does not follow; both
+/// without hidden ones.
+pub fn read_real(dir: &Path) -> Result<(Files, Vec<String>), Problem> {
+    let (mut files, mut links) = (Files::new(), Vec::new());
+    let mut open = vec![(String::new(), dir.to_path_buf())];
+    while let Some((above, folder)) = open.pop() {
+        let failed = |e| Problem::new(&folder, e);
+        for entry in std::fs::read_dir(&folder).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let (kind, path) = (entry.file_type().map_err(failed)?, entry.path());
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let place = format!("{above}{name}");
+            if kind.is_symlink() {
+                links.push(place);
+            } else if kind.is_dir() {
+                open.push((format!("{place}/"), path));
+            } else {
+                let content = std::fs::read(&path).map_err(|e| Problem::new(&path, e))?;
+                files.insert(place, content);
+            }
+        }
+    }
+    links.sort();
+    Ok((files, links))
+}
+
 /// Replaces the contents of a file at once or not at all. A link stays, and so do the permissions.
 pub fn replace_file(path: &Path, text: &str) -> Result<(), Error> {
     let replace = || {

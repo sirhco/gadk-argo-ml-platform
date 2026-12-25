@@ -1,21 +1,52 @@
-//! The checks of `deploy/` in `lab validate`. They contact nothing.
+//! The checks of `lab validate` for a whole team folder. They contact nothing.
 
 use std::path::Path;
 
-use runtime::config::{ToolsFile, dir_of};
+use runtime::config::ToolsFile;
 use runtime::tools::check_specs;
+use runtime::validate::validate;
 use runtime::{Error, Problems};
 
-use crate::deploy::{check_copy, check_sums, generate, mounted, read_platform};
+use crate::deploy::{
+    check_copy, check_sums, generate, mounted, own_files, own_paths, read_platform,
+};
 use crate::env::{self, Environment, shared};
 use crate::files::from_inside;
 use crate::new::check_agent_name;
 use crate::prompt::refuse_rollouts;
 use crate::render::{Files, prompt_key};
-use crate::stage::read_folder;
+use crate::stage::{read_folder, read_real};
+
+/// Checks the team files, `agents`, which are the folders in `agents/`, and every environment.
+/// Returns the names of the environments.
+pub async fn all(root: &Path, agents: &[String]) -> Result<Vec<String>, Error> {
+    let mut problems = Problems::default();
+    let folder = root.join("agents");
+    let mut dirs = Vec::new();
+    for agent in agents {
+        let dir = folder.join(agent);
+        match check_agent_name(agent) {
+            Ok(()) => dirs.push(dir),
+            Err(e) => problems.push(&dir, e),
+        }
+    }
+    let (models, tools) = (root.join("models.yaml"), root.join("tools.yaml"));
+    add(&mut problems, root, validate(&models, &tools, &dirs).await)?;
+    let deploy = root.join("deploy");
+    let names = add(&mut problems, &deploy, environments(root).await)?;
+    if agents.is_empty() {
+        if names.as_ref().is_some_and(Vec::is_empty) {
+            let folder = folder.display();
+            return Err(Error::Setup(format!("no agents in {folder}")));
+        }
+        problems.push(&folder, "has no agents");
+    }
+    problems.into_result()?;
+    Ok(names.unwrap_or_default())
+}
 
 /// Checks every environment and returns their names.
-pub async fn environments(root: &Path) -> Result<Vec<String>, Error> {
+async fn environments(root: &Path) -> Result<Vec<String>, Error> {
     let names = env::names(root)?;
     let mut problems = Problems::default();
     for name in &names {
@@ -57,10 +88,18 @@ async fn check(env: &Environment, problems: &mut Problems) -> Result<(), Error> 
     let path = env.dir.join("platform.yaml");
     add(problems, &path, read_platform(&path))?;
     let path = env.dir.join("tools.yaml");
-    match ToolsFile::load(&path) {
-        Ok(tools) => problems.0.extend(check_specs(&tools, dir_of(&path)).0),
-        Err(found) => problems.0.extend(found.0),
+    let tools = add(
+        problems,
+        &path,
+        ToolsFile::load(&path).map_err(Error::Invalid),
+    )?;
+    if let Some(tools) = &tools {
+        problems.0.extend(check_specs(tools, &env.dir).0);
     }
+    // One that is not there is named already.
+    let mut paths = own_paths(env, tools.as_ref());
+    paths.retain(|path| path.is_file());
+    add(problems, &env.dir, own_files(env, paths))?;
 
     let path = env.dir.join("agents");
     let Some(mut agents) = add(problems, &path, env.agents())? else {
@@ -82,7 +121,7 @@ async fn check(env: &Environment, problems: &mut Problems) -> Result<(), Error> 
         compare(&env.dir.join(folder), want, &update, problems)?;
     }
     let gitops = env.dir.join("gitops");
-    if gitops.exists() && !written.iter().any(|(folder, _)| *folder == "gitops") {
+    if gitops.symlink_metadata().is_ok() && !written.iter().any(|(folder, _)| *folder == "gitops") {
         problems.push(&gitops, format!("Argo CD does not use it; {update}"));
     }
     Ok(())
@@ -90,16 +129,26 @@ async fn check(env: &Environment, problems: &mut Problems) -> Result<(), Error> 
 
 /// Names each file in `dir` that is not as `lab` would write it.
 fn compare(dir: &Path, want: &Files, fix: &str, problems: &mut Problems) -> Result<(), Error> {
+    // Kustomize takes no file from outside, and `lab` writes no links.
+    let link = "is a link, and `lab` writes the file or folder itself";
+    if dir.is_symlink() {
+        problems.push(dir, format!("{link}; {fix}"));
+        return Ok(());
+    }
     let have = match dir.is_dir() {
-        true => add(problems, dir, read_folder(dir))?,
-        false => Some(Files::new()),
+        true => add(problems, dir, read_real(dir).map_err(Error::from))?,
+        false => Some(Default::default()),
     };
-    let Some(have) = have else {
+    let Some((have, links)) = have else {
         return Ok(());
     };
+    for place in &links {
+        problems.push(dir.join(place), format!("{link}; {fix}"));
+    }
     for place in want
         .keys()
         .chain(have.keys().filter(|p| !want.contains_key(*p)))
+        .filter(|p| !links.contains(p))
     {
         let why = match (have.get(place), want.get(place)) {
             (Some(a), Some(b)) if a == b => continue,
@@ -121,9 +170,22 @@ async fn check_agent(
     if add(problems, dir, env.check_agent(agent))?.is_none() {
         return Ok(());
     }
-    if !dir.join("kustomization.yaml").is_file() {
-        let why = "is missing; it is the team's, so get it back from Git";
-        problems.push(dir.join("kustomization.yaml"), why);
+    let own = dir.join("kustomization.yaml");
+    let leads_inside = || {
+        Some(
+            own.canonicalize()
+                .ok()?
+                .starts_with(dir.canonicalize().ok()?),
+        )
+    };
+    if own.is_symlink() && leads_inside() != Some(true) {
+        let why = "is a link that leads to no file in the agent's folder, which Kustomize refuses; replace it by a real file";
+        problems.push(&own, why);
+    } else if !own.is_file() {
+        problems.push(
+            &own,
+            "is missing; it is the team's, so get it back from Git",
+        );
     }
     let dir = dir.join("files");
     if !dir.is_dir() {

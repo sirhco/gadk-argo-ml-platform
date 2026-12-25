@@ -323,9 +323,11 @@ pub async fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), 
     let agents = env.named_agents()?;
     let setup = env.dir.join("setup");
     let old_setup = match setup.is_dir() {
-        true => read_folder(&setup)?,
+        // What cannot be read is written again, and so has changed.
+        true => read_folder(&setup).unwrap_or_default(),
         false => Files::new(),
     };
+    let old_list = std::fs::read(setup.join("argo-cd.yaml")).ok();
     let folders = shared(&env, &agents);
     let is_new_setup = folders
         .iter()
@@ -348,8 +350,7 @@ pub async fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), 
         ))?;
     }
     let pattern = format!("path: \"{}\"", render::agents_pattern(&env));
-    let old_list = old_setup.get("argo-cd.yaml");
-    let old_list = old_list.map(|c| String::from_utf8_lossy(c).into_owned());
+    let old_list = old_list.map(|c| String::from_utf8_lossy(&c).into_owned());
     if env.file.gitops == GitopsTool::ArgoCd && old_list.is_some_and(|t| !t.contains(&pattern)) {
         print_note(format_args!(
             "warning: `path` changed; Argo CD deletes every agent of this environment if {} does not match their folders in the repository when setup/ is applied",
@@ -365,7 +366,7 @@ pub async fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), 
     }
     // Last, because the next run would not say again what has changed.
     let gitops = env.dir.join("gitops");
-    if env.file.gitops == GitopsTool::ArgoCd && gitops.is_dir() {
+    if env.file.gitops == GitopsTool::ArgoCd && (gitops.is_dir() || gitops.is_symlink()) {
         std::fs::remove_dir_all(&gitops).map_err(|e| Problem::new(&gitops, e))?;
     }
     Ok(())
