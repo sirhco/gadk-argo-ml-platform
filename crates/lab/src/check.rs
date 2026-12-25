@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use runtime::commands::print_note;
 use runtime::config::{ToolsFile, read_yaml};
 use runtime::tools::check_specs;
 use runtime::validate::validate;
@@ -10,7 +11,7 @@ use runtime::{Error, Problems};
 use serde::Deserialize;
 
 use crate::deploy::{
-    check_copy, check_sums, generate, mounted, own_files, own_paths, read_platform,
+    MISSING, check_copy, check_sums, generate, mounted, own_files, own_paths, read_platform,
 };
 use crate::env::{self, Environment, shared};
 use crate::new::check_agent_name;
@@ -122,6 +123,7 @@ fn add<T>(
 }
 
 async fn check(found: &Found<'_>, problems: &mut Problems) -> Result<(), Error> {
+    let before = problems.0.len();
     let path = found.dir.join("platform.yaml");
     if found.is_real(&path) {
         add(problems, &path, read_platform(&path))?;
@@ -142,7 +144,10 @@ async fn check(found: &Found<'_>, problems: &mut Problems) -> Result<(), Error> 
     // One that is not there is named already.
     let mut paths = own_paths(&found.dir, tools.as_ref());
     paths.retain(|path| found.is_real(path) && path.is_file());
-    add(problems, &found.dir, own_files(&found.dir, paths))?;
+    let shared_files = add(problems, &found.dir, own_files(&found.dir, paths))?;
+    // With a problem in them, or a link, no deploy works yet.
+    let is_good = problems.0.len() == before && found.links.is_empty();
+    let shared_files = shared_files.filter(|_| is_good).unwrap_or_default();
 
     let folder = found.dir.join("agents");
     let mut agents = None;
@@ -157,7 +162,7 @@ async fn check(found: &Found<'_>, problems: &mut Problems) -> Result<(), Error> 
         if let Err(e) = check_agent_name(agent) {
             problems.push(&dir, e);
         } else {
-            check_agent(found, agent, &dir, problems).await?;
+            check_agent(found, agent, &dir, &shared_files, problems).await?;
         }
     }
     let Some(env) = &found.env else {
@@ -226,6 +231,7 @@ async fn check_agent(
     found: &Found<'_>,
     agent: &str,
     dir: &Path,
+    shared_files: &Files,
     problems: &mut Problems,
 ) -> Result<(), Error> {
     check_team_file(found, dir, problems);
@@ -234,10 +240,7 @@ async fn check_agent(
         return Ok(());
     }
     if !dir.is_dir() {
-        problems.push(
-            &dir,
-            "is missing; deploy the agent again, or get it back from Git",
-        );
+        problems.push(&dir, MISSING);
         return Ok(());
     }
     let before = problems.0.len();
@@ -265,10 +268,12 @@ async fn check_agent(
         && problems.0.len() == before
     {
         let made = generate(env, agent, &dir, &mounted(&files)).await;
-        if let Some(made) = add(problems, &dir, made)?
-            && differs(&made, &files)
-        {
-            problems.push(&dir, outdated(env, agent));
+        if let Some(made) = add(problems, &dir, made)? {
+            if differs(&made, &files) {
+                problems.push(&dir, outdated(env, agent));
+            } else {
+                note_changes(env, agent, shared_files, &files);
+            }
         }
     }
     Ok(())
@@ -301,6 +306,20 @@ fn check_team_file(found: &Found<'_>, dir: &Path, problems: &mut Problems) {
             let why = "Kustomize takes only one such file, and here it is kustomization.yaml; move what you need there and remove it";
             problems.push(&path, why);
         }
+    }
+}
+
+/// Says which of the environment's own files changed since the agent got its copy in `files`.
+fn note_changes(env: &Environment, agent: &str, shared_files: &Files, files: &Files) {
+    let changed = shared_files
+        .iter()
+        .filter(|(p, c)| files.get(*p) != Some(c));
+    let changed: Vec<_> = changed.map(|(place, _)| place.as_str()).collect();
+    if !changed.is_empty() {
+        let (env, changed) = (&env.name, changed.join(", "));
+        print_note(format_args!(
+            "deploy/{env}: {agent} does not have the changes in {changed} yet; to bring them, run `lab deploy {agent} {env} --from {env}`"
+        ));
     }
 }
 

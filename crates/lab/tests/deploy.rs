@@ -672,13 +672,335 @@ fn prompts_keep_the_labels_of_the_environment() {
 
     new_env(p, "production", "flux", &CANARY);
     let rollout = "\nrollouts: {production: {version: 1, percent: 10}}\n";
-    write(p, &there, &(read(p, &there) + rollout));
+    write_with_sum(p, "agent/prompts/main.yaml", |old| {
+        format!("{old}{rollout}")
+    });
     let (code, _, err) = lab(p, &deploy);
     assert!(code == 1 && err.contains("rollouts:"), "{err}");
     let promote = ["deploy", "my-bot", "production", "--from", "staging"];
     let (code, _, err) = lab(p, &promote);
     assert!(code == 1 && err.contains("rollouts:"), "{err}");
     assert!(!p.join("deploy/production/agents").exists());
+}
+
+const PROMOTE: [&str; 5] = ["deploy", "my-bot", "production", "--from", "staging"];
+const PRODUCTION: &str = "deploy/production/agents/my-bot/files";
+
+/// Staging has version 2 of `main` in production. The environment production has version 1 there,
+/// and a prompt that only it has.
+fn promoted() -> tempfile::TempDir {
+    let dir = with_two_versions();
+    let p = dir.path();
+    new_env(p, "production", "flux", &CANARY);
+    let spare = "agents/my-bot/prompts/spare.yaml";
+    write(p, spare, &prompt("spare", &["Spare."]));
+    ok(p, &["deploy", "my-bot", "production"]);
+    std::fs::remove_file(p.join(spare)).unwrap();
+    ok(
+        p,
+        &["prompt", "use", "my-bot", "main", "2", "--in", "staging"],
+    );
+    ok(p, &["validate"]);
+    dir
+}
+
+/// Refused with exit code 1, `wants` in the message and nothing changed.
+fn refused(dir: &Path, args: &[&str], wants: &[&str]) -> String {
+    let before = tree(dir);
+    let (code, _, err) = lab(dir, args);
+    assert_eq!(code, 1, "{args:?}: {err}");
+    for want in wants {
+        assert!(err.contains(want), "{args:?} lacks {want:?}: {err}");
+    }
+    assert!(tree(dir) == before, "{args:?} changed files");
+    err
+}
+
+/// What was lost is not taken for a first deploy, which would move the labels.
+#[test]
+fn a_deploy_does_not_take_lost_files_for_a_first_deploy() {
+    let itself = ["deploy", "my-bot", "production", "--from", "production"];
+    let own = "deploy/production/agents/my-bot";
+    for lost in [
+        "",
+        "/agent/prompts",
+        "/agent/prompts/main.yaml",
+        "/agent/prompts/spare.yaml",
+        "/lab.json",
+    ] {
+        let dir = promoted();
+        let p = dir.path();
+        let before = tree(p);
+        let path = p.join(format!("{PRODUCTION}{lost}"));
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        for command in [&PROMOTE[..], &itself, &["deploy", "my-bot", "production"]] {
+            let name = format!("{PRODUCTION}{lost}");
+            let wants = [
+                &name,
+                "is missing; get it back from Git",
+                "To start over, remove the whole folder",
+                "is lost",
+            ];
+            refused(p, command, &wants);
+        }
+        let err = refused(p, &["validate"], &["is missing; get it back from Git"]);
+        assert!(!err.contains("deploy the agent again"), "{err}");
+
+        // The advice: back from Git.
+        for (path, text) in &before {
+            write(p, path, text);
+        }
+        ok(p, &PROMOTE);
+        assert!(
+            read(p, &format!("{PRODUCTION}/agent/prompts/main.yaml")).contains("production: 1")
+        );
+        read(p, &format!("{PRODUCTION}/agent/prompts/spare.yaml"));
+
+        // The other advice: a new start.
+        std::fs::remove_dir_all(p.join(own)).unwrap();
+        ok(p, &PROMOTE);
+        assert!(
+            read(p, &format!("{PRODUCTION}/agent/prompts/main.yaml")).contains("production: 2")
+        );
+        ok(p, &["validate"]);
+    }
+
+    let dir = promoted();
+    let p = dir.path();
+    std::fs::remove_file(p.join(own).join("kustomization.yaml")).unwrap();
+    let wants = ["get it back from Git", "To start over", "is lost"];
+    refused(p, &PROMOTE, &wants);
+    std::fs::remove_dir_all(p.join(FILES)).unwrap();
+    let used = ["prompt", "use", "my-bot", "main", "1", "--in", "staging"];
+    refused(p, &used, &[FILES, "is missing; get it back from Git"]);
+}
+
+#[test]
+fn a_deploy_takes_only_what_lab_wrote_from_an_environment() {
+    let from_staging = ["deploy", "my-bot", "staging", "--from", "staging"];
+    for (place, from, to, want) in [
+        ("agent/agent.yaml", "model: main", "model: other", "by hand"),
+        ("agent/prompts/main.yaml", "Two.", "Zwei.", "by hand"),
+        (
+            "agent/prompts/main.yaml",
+            "production: 2",
+            "production: 1",
+            "lab prompt use",
+        ),
+        ("patch.yaml", "op: add", "op:  add", "by hand"),
+        ("lab.json", "{", "<<<<<<< HEAD\n{", "agents/ or another"),
+    ] {
+        let dir = promoted();
+        let p = dir.path();
+        let path = format!("{FILES}/{place}");
+        let old = read(p, &path);
+        edit(p, &path, from, to);
+        for command in [PROMOTE, from_staging] {
+            refused(p, &command, &[&path, want, "back from Git"]);
+        }
+        write(p, &path, &old);
+        ok(p, &PROMOTE);
+        ok(p, &from_staging);
+        ok(p, &["validate"]);
+    }
+    let dir = promoted();
+    let p = dir.path();
+    let path = format!("{FILES}/agent/extra.txt");
+    write(p, &path, "a");
+    refused(p, &PROMOTE, &[&path, "remove it"]);
+    std::fs::remove_file(p.join(&path)).unwrap();
+    ok(p, &PROMOTE);
+}
+
+#[test]
+fn a_deploy_keeps_no_prompt_that_was_changed_by_hand() {
+    let main = format!("{PRODUCTION}/agent/prompts/main.yaml");
+    for (from, to) in [("production: 1", "production: 2"), ("Two.", "Zwei.")] {
+        let dir = promoted();
+        let p = dir.path();
+        let old = read(p, &main);
+        edit(p, &main, from, to);
+        let wants = [&main, "was changed by hand", "lab prompt use"];
+        refused(p, &PROMOTE, &wants);
+        write(p, &main, &old);
+        let used = ["prompt", "use", "my-bot", "main", "2", "--in", "production"];
+        ok(p, &used);
+        ok(p, &PROMOTE);
+        assert!(read(p, &main).contains("production: 2"));
+    }
+    let dir = promoted();
+    let p = dir.path();
+    let extra = format!("{PRODUCTION}/agent/prompts/extra.yaml");
+    write(p, &extra, &prompt("extra", &["Extra."]));
+    refused(p, &PROMOTE, &[&extra, "remove it"]);
+    std::fs::remove_file(p.join(&extra)).unwrap();
+
+    // Any other file is replaced.
+    let agent = format!("{PRODUCTION}/agent/agent.yaml");
+    edit(p, &agent, "model: main", "model: other");
+    write(p, &format!("{PRODUCTION}/agent/extra.txt"), "a");
+    std::fs::remove_file(p.join(PRODUCTION).join("patch.yaml")).unwrap();
+    ok(p, &PROMOTE);
+    ok(p, &["validate"]);
+}
+
+/// A merge can leave `lab.json` unreadable. Then a person has to look at the labels.
+#[test]
+fn a_deploy_without_checksums_names_every_label() {
+    let dir = promoted();
+    let p = dir.path();
+    let main = format!("{PRODUCTION}/agent/prompts/main.yaml");
+    let record = format!("{PRODUCTION}/lab.json");
+    let old = read(p, &main);
+    write(p, &record, "<<<<<<< HEAD\n");
+    write(p, &main, "<<<<<<< HEAD\n");
+    refused(p, &PROMOTE, &[&main, "get the file back from Git"]);
+    std::fs::remove_file(p.join(PRODUCTION).join("agent/prompts/billing/refund.yaml")).unwrap();
+    write(p, &main, &old);
+    let said = ok(p, &PROMOTE);
+    for want in [
+        "lab.json could not be read",
+        "prompt main: production stays version 1",
+        "prompt spare: production stays version 1",
+        "prompt billing/refund: production is version 1, from the source",
+    ] {
+        assert!(said.contains(want), "{want}: {said}");
+    }
+    assert!(read(p, &main).contains("production: 1"));
+    ok(p, &["validate"]);
+    assert!(!ok(p, &PROMOTE).contains("could not be read"));
+}
+
+#[test]
+fn the_advice_for_a_changed_version_helps() {
+    let deploy = ["deploy", "my-bot", "staging"];
+    let dir = with_two_versions();
+    let p = dir.path();
+    let main = "agents/my-bot/prompts/main.yaml";
+    let there = format!("{FILES}/agent/prompts/main.yaml");
+    edit(p, main, "template: Two.", "template: Zwei.");
+    let save = "lab prompt save my-bot main --file";
+    let err = refused(p, &deploy, &[main, &there, "version 2", save]);
+    assert!(err.find("put the old one back").unwrap() < err.find(save).unwrap());
+    edit(p, main, "template: Zwei.", "template: Two.");
+    write(p, "new.txt", "Zwei.");
+    let args = ["prompt", "save", "my-bot", "main", "--file", "new.txt"];
+    assert!(ok(p, &args).contains("version 3 saved"));
+    ok(p, &deploy);
+    let got = read(p, &there);
+    assert!(got.contains("Two.") && got.contains("Zwei."), "{got}");
+
+    // `lab prompt save` takes no '/' in a name, and no config.
+    for (name, from, to) in [
+        ("billing/refund", "template: Refund.", "template: Money."),
+        ("main", "config: null", "config: {temperature: 1}"),
+    ] {
+        let dir = deployed();
+        let p = dir.path();
+        let path = format!("agents/my-bot/prompts/{name}.yaml");
+        let old = read(p, &path);
+        edit(p, &path, from, to);
+        let wants = [&path, "version 1", "add the new text to the file"];
+        let err = refused(p, &deploy, &wants);
+        assert!(!err.contains("lab prompt save"), "{err}");
+        let version = old[old.find("- name").unwrap()..].replace("version: 1", "version: 2");
+        write(p, &path, &(old + &version.replace(from, to)));
+        ok(p, &deploy);
+        ok(p, &["validate"]);
+    }
+}
+
+#[test]
+fn the_advice_for_two_environments_with_different_texts_helps() {
+    let dir = with_two_versions();
+    let p = dir.path();
+    new_env(p, "production", "flux", &CANARY);
+    let main = "agents/my-bot/prompts/main.yaml";
+    edit(p, main, "template: Two.", "template: Zwei.");
+    ok(p, &["deploy", "my-bot", "production"]);
+    edit(p, main, "template: Zwei.", "template: Two.");
+    ok(p, &["deploy", "my-bot", "staging"]);
+    let there = format!("{FILES}/agent/prompts/main.yaml");
+    let wants = [
+        there.as_str(),
+        &format!("{PRODUCTION}/agent/prompts/main.yaml"),
+        "the two environments have different ones for one number",
+        "a new version in agents/",
+        "lab prompt save my-bot main --file",
+        "remove the whole folder",
+        "deploy/staging/agents/my-bot",
+        "is lost",
+    ];
+    refused(p, &PROMOTE, &wants);
+
+    edit(p, main, "template: Two.", "template: Zwei.");
+    write(p, "new.txt", "Two.");
+    let args = ["prompt", "save", "my-bot", "main", "--file", "new.txt"];
+    assert!(ok(p, &args).contains("version 3 saved"));
+    std::fs::remove_dir_all(p.join("deploy/staging/agents/my-bot")).unwrap();
+    ok(p, &["deploy", "my-bot", "staging"]);
+    ok(p, &PROMOTE);
+    let got = read(p, &format!("{PRODUCTION}/agent/prompts/main.yaml"));
+    assert!(got.contains("Two.") && got.contains("Zwei."), "{got}");
+    ok(p, &["validate"]);
+}
+
+#[test]
+fn files_of_an_older_lab_can_be_written_again() {
+    let dir = deployed();
+    let p = dir.path();
+    let old = "\"lab\": \"0.0.1\"";
+    let new = format!("\"lab\": \"{}\"", env!("CARGO_PKG_VERSION"));
+    edit(p, &format!("{FILES}/lab.json"), &new, old);
+    write_with_sum(p, "patch.yaml", |text| format!("{text}# Older.\n"));
+    let command = ["deploy", "my-bot", "staging", "--from", "staging"];
+    refused(p, &["validate"], &[&format!("lab {}", command.join(" "))]);
+    ok(p, &command);
+    ok(p, &["validate"]);
+    assert!(read(p, &format!("{FILES}/lab.json")).contains(&new));
+}
+
+#[test]
+fn validate_tells_what_an_agent_does_not_have_yet() {
+    let dir = promoted();
+    let p = dir.path();
+    let out = "my-bot: ok\ndeploy/production: ok\ndeploy/staging: ok\n";
+    let command = ["deploy", "my-bot", "staging", "--from", "staging"];
+    // The team's folder has something new, which the command does not bring.
+    edit(p, "agents/my-bot/agent.yaml", "model: main", "model: other");
+    for (path, from, to) in [
+        ("platform.yaml", "audience: a", "audience: b"),
+        ("tools.yaml", "https://orders", "https://new"),
+        ("specs/orders.yaml", "openapi:", "# New.\nopenapi:"),
+    ] {
+        assert_eq!(lab(p, &["validate"]), (0, out.to_owned(), String::new()));
+        let agent = read(p, &format!("{FILES}/agent/agent.yaml"));
+        edit(p, &format!("deploy/staging/{path}"), from, to);
+        let (code, said, err) = lab(p, &["validate"]);
+        assert_eq!((code, said.as_str()), (0, out), "{path}: {err}");
+        assert_eq!(err.lines().count(), 1, "{path}: {err}");
+        for want in [path, "my-bot", &format!("lab {}", command.join(" "))] {
+            assert!(err.contains(want), "{path}: {err}");
+        }
+        ok(p, &command);
+        assert_eq!(read(p, &format!("{FILES}/agent/agent.yaml")), agent);
+    }
+    assert_eq!(lab(p, &["validate"]), (0, out.to_owned(), String::new()));
+
+    // The command would not help before the problem is solved.
+    edit(
+        p,
+        "deploy/staging/platform.yaml",
+        "audience: b",
+        "audience: c",
+    );
+    write(p, &format!("{FILES}/agent/extra.txt"), "a");
+    let (code, _, err) = lab(p, &["validate"]);
+    assert!(code == 1 && !err.contains("--from staging"), "{err}");
 }
 
 #[test]
@@ -1432,7 +1754,7 @@ fn validate_makes_each_of_its_checks() {
             "deploy/staging/agents/my-bot/kustomization.yaml",
             "is missing; it is the team's",
         ),
-        ("files", FILES, "is missing; deploy the agent again"),
+        ("files", FILES, "is missing; get it back from Git"),
         ("copy", "agent/prompts", "900 KiB"),
         (
             "rollouts",

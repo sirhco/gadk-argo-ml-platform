@@ -17,12 +17,14 @@ use sha2::{Digest as _, Sha256};
 
 use crate::env::{Environment, shared};
 use crate::files::{check_size, places};
-use crate::prompt::{self, Merged};
+use crate::prompt::{self, Merged, Origin};
 use crate::render::{self, Files, OWN_VARIABLES, PROMPTS, prompt_key};
 use crate::stage::{Staged, put_in_place, read_folder};
 
 /// What `lab` knows about an agent's `files/`, which holds this file.
 const RECORD: &str = "lab.json";
+/// A deploy would not bring back the labels and versions of an environment.
+pub const MISSING: &str = "is missing; get it back from Git";
 /// What pods mount, and what is only for Kustomize.
 const GENERATED: [&str; 3] = ["kustomization.yaml", "patch.yaml", RECORD];
 /// A key of a ConfigMap has at most this many characters.
@@ -55,6 +57,20 @@ pub async fn deploy(
     env: &Environment,
     from: Option<&str>,
 ) -> Result<(), Error> {
+    let own = env.dir.join("agents").join(agent);
+    let target = own.join("files");
+    let is_first = own.symlink_metadata().is_err();
+    if !is_first && !own.join("kustomization.yaml").is_file() {
+        return Err(Error::Setup(format!(
+            "{} has no kustomization.yaml, which is the team's; get it back from Git. To start over, {}",
+            own.display(),
+            start_over(&own)
+        )));
+    }
+    let (current, has_sums) = match is_first {
+        true => (Files::new(), true),
+        false => current_prompts(&own)?,
+    };
     let source = match from {
         None => Source {
             name: "agents".to_owned(),
@@ -67,14 +83,8 @@ pub async fn deploy(
             agent: "agent".to_owned(),
         },
     };
-    let own = env.dir.join("agents").join(agent);
-    let target = own.join("files");
-    let is_first = own.symlink_metadata().is_err();
-    if !is_first && !own.join("kustomization.yaml").is_file() {
-        return Err(Error::Setup(format!(
-            "{} has no kustomization.yaml, which is the team's; get it back from Git, or remove the folder to deploy anew",
-            own.display()
-        )));
+    if from.is_some() {
+        check_sums(&source.root, &read_folder(&source.root)?).into_result()?;
     }
 
     let mut agents = env.named_agents()?;
@@ -87,17 +97,17 @@ pub async fn deploy(
             prompt::refuse_rollouts(&source.root.join(place), content)?;
         }
     }
-    let current = match target.is_dir() {
-        // Their versions stay.
-        true => split_prompts(&mut read_folder(&target)?),
-        false => Files::new(),
-    };
     let Merged {
         files: prompts,
         notes,
     } = prompt::merge(
         (&source.root.join(&source.agent), &new),
         (&target.join("agent"), &current),
+        &Origin {
+            agent,
+            other: from.and(source.root.parent()),
+            has_sums,
+        },
     )?;
     check(&files, &prompts, &own)?;
     files.extend(prompts);
@@ -143,6 +153,45 @@ pub async fn deploy(
     }
     print_result("next: commit it and open a pull request")?;
     Ok(())
+}
+
+/// How someone gives up what an environment has for the agent in the folder `own`.
+pub fn start_over(own: &Path) -> String {
+    format!(
+        "remove the whole folder {} and deploy the agent again; what only that environment has is lost: its production labels, prompt versions and the team's kustomization.yaml",
+        own.display()
+    )
+}
+
+/// The prompt files of the agent that is deployed in `own`, whose labels and versions stay, and
+/// whether they were compared with their checksums: `lab.json` cannot be read after a merge with a
+/// conflict. Refuses those that were lost or changed.
+fn current_prompts(own: &Path) -> Result<(Files, bool), Error> {
+    let dir = own.join("files");
+    let mut problems = Problems::default();
+    let mut files = Files::new();
+    let mut has_sums = false;
+    if dir.is_dir() {
+        files = read_folder(&dir)?;
+        has_sums = !files.contains_key(RECORD) || read_record(&dir.join(RECORD), &files).is_ok();
+        if has_sums {
+            problems = check_sums(&dir, &files);
+            // Every other file is replaced.
+            problems.0.retain(|p| {
+                let place = p.file.strip_prefix(&dir).unwrap_or(&p.file);
+                let place = place.to_string_lossy();
+                place == RECORD || prompt_key(&place).is_some()
+            });
+        }
+    } else {
+        problems.push(&dir, MISSING);
+    }
+    if problems.0.iter().any(|p| !p.file.exists()) {
+        let over = start_over(own);
+        return Err(Error::Setup(format!("{problems}\nTo start over, {over}")));
+    }
+    problems.into_result()?;
+    Ok((split_prompts(&mut files), has_sums))
 }
 
 /// The agent's files, `models.yaml`, and the environment's `platform.yaml`, `tools.yaml` and OpenAPI
@@ -331,6 +380,9 @@ pub fn mounted(all: &Files) -> Files {
     files
 }
 
+const AGAIN: &str =
+    "get the file back from Git, or deploy the agent again from agents/ or another environment";
+
 /// Compares an agent's `files/` in `dir` with their checksums.
 pub fn check_sums(dir: &Path, files: &Files) -> Problems {
     let mut problems = Problems::default();
@@ -341,7 +393,7 @@ pub fn check_sums(dir: &Path, files: &Files) -> Problems {
     // A deploy keeps what is in the prompt files, or fails because of it.
     let fix = |place: &str| match place.starts_with(PROMPTS) {
         true => "get the file back from Git, and move its production label with `lab prompt use`",
-        false => "deploy the agent again, or get the file back from Git",
+        false => AGAIN,
     };
     for (place, content) in files.iter().filter(|(place, _)| *place != RECORD) {
         match record.files.get(place) {
@@ -354,18 +406,15 @@ pub fn check_sums(dir: &Path, files: &Files) -> Problems {
         }
     }
     for place in record.files.keys().filter(|p| !files.contains_key(*p)) {
-        problems.push(dir.join(place), "is missing; get it back from Git");
+        problems.push(dir.join(place), MISSING);
     }
     problems
 }
 
 fn read_record(path: &Path, files: &Files) -> Result<Record, Problem> {
     let content = files.get(RECORD);
-    let content = content.ok_or_else(|| Problem::new(path, "is missing; get it back from Git"))?;
-    serde_json::from_slice(content).map_err(|e| {
-        let why = format!("{e}; deploy the agent again, or get the file back from Git");
-        Problem::new(path, why)
-    })
+    let content = content.ok_or_else(|| Problem::new(path, MISSING))?;
+    serde_json::from_slice(content).map_err(|e| Problem::new(path, format!("{e}; {AGAIN}")))
 }
 
 /// Stores the checksum of new contents for `place` in the record of `files`.

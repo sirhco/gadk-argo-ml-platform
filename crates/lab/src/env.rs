@@ -11,7 +11,7 @@ use runtime::experiment::moved_agent_files;
 use runtime::tools::check_specs;
 use runtime::{Error, Problem, Problems};
 
-use crate::deploy::own_paths;
+use crate::deploy::{MISSING, own_paths};
 use crate::new::check_agent_name;
 use crate::render::{self, Files};
 use crate::stage::{Staged, find_links, put_in_place, read_folder, replace_file, with};
@@ -75,8 +75,13 @@ impl Environment {
     /// The `files/` of an agent that is deployed there.
     pub fn agent_files(&self, agent: &str) -> Result<PathBuf, Error> {
         let dir = self.dir.join("agents").join(agent).join("files");
-        if check_agent_name(agent).is_ok() && dir.is_dir() {
-            return Ok(dir);
+        if check_agent_name(agent).is_ok() {
+            if dir.is_dir() {
+                return Ok(dir);
+            }
+            if dir.parent().is_some_and(Path::is_dir) {
+                return Err(Problem::new(&dir, MISSING).into());
+            }
         }
         let names = there_are(self.agents()?.into_iter().collect());
         Err(Error::Setup(format!(

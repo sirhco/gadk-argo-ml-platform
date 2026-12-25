@@ -141,17 +141,60 @@ pub struct Merged {
     pub notes: Vec<String>,
 }
 
+/// What a deploy knows about the prompts besides their files.
+pub struct Origin<'a> {
+    pub agent: &'a str,
+    /// The agent's folder in the environment that the source is, or `None` for `agents/`.
+    pub other: Option<&'a Path>,
+    /// Whether the environment's files were compared with their checksums.
+    pub has_sums: bool,
+}
+
+impl Origin<'_> {
+    /// Why version `version` of the prompt `name` is refused, and what helps. `current` is the
+    /// environment's file.
+    fn differs(&self, name: &str, version: &PromptVersion, current: &Path) -> String {
+        let (number, current) = (version.version, current.display());
+        let what = match self.other {
+            None => "the new text",
+            Some(_) => "the text from here",
+        };
+        // `lab prompt save` takes neither.
+        let new = match name.contains('/') || version.config.is_some() {
+            true => format!("add {what} to the file with the next number"),
+            false => format!(
+                "save {what} with `lab prompt save {} {name} --file <file>`",
+                self.agent
+            ),
+        };
+        match self.other {
+            None => format!(
+                "version {number} differs from the one in {current}, and versions never change; first put the old one back from there, then {new}"
+            ),
+            Some(other) => format!(
+                "version {number} differs from the one in {current}: the two environments have different ones for one number, and versions never change. The one here needs a new version in agents/: give {number} there what {current} has, then {new}. After that, start that environment over from agents/: {}. Then repeat this deploy",
+                deploy::start_over(other)
+            ),
+        }
+    }
+}
+
 /// Adds the versions in `source` to the prompt files that the environment has in `current`, whose
 /// labels stay. Both are by the place in `files/`, and come with the agent folder they are in, for
 /// messages.
 pub fn merge(
     (source_dir, source): (&Path, &Files),
     (current_dir, current): (&Path, &Files),
+    origin: &Origin<'_>,
 ) -> Result<Merged, Error> {
     let mut out = Merged {
         files: Files::new(),
         notes: Vec::new(),
     };
+    if !origin.has_sums {
+        let why = "the environment's lab.json could not be read, so check these production labels:";
+        out.notes.push(why.to_owned());
+    }
     let mut problems = Problems::default();
     for place in source.keys().chain(current.keys()).collect::<BTreeSet<_>>() {
         let new = source.get(place);
@@ -161,23 +204,27 @@ pub fn merge(
         let new = new.map(|c| PromptFile::parse(&new_path, c)).transpose()?;
         let old = match old {
             Some(content) => {
+                let old = PromptFile::parse(&old_path, content).map_err(|e| {
+                    let why = format!("{}; get the file back from Git", e.message);
+                    Problem::new(&old_path, why)
+                })?;
                 refuse_rollouts(&old_path, content)?;
-                Some(PromptFile::parse(&old_path, content)?)
+                Some(old)
             }
             None => None,
         };
         let name = place.strip_prefix(PROMPTS).unwrap_or(place);
         let name = name.trim_end_matches(".yaml");
+        let is_kept = old
+            .as_ref()
+            .is_some_and(|old| old.labels.contains_key("production"));
         let merged = match (new, old) {
             (Some(new), None) => new,
             (Some(new), Some(old)) => {
                 let mut changed = Vec::new();
                 let merged = merge_one(new, old, &mut changed);
                 for version in changed {
-                    let why = format!(
-                        "version {version} differs from the one in the environment, and versions never change; save the text as a new version"
-                    );
-                    problems.push(&new_path, why);
+                    problems.push(&new_path, origin.differs(name, &version, &old_path));
                 }
                 merged
             }
@@ -189,6 +236,15 @@ pub fn merge(
             }
             (None, None) => continue,
         };
+        if !origin.has_sums {
+            out.notes.push(match merged.labels.get("production") {
+                Some(live) if is_kept => format!("prompt {name}: production stays version {live}"),
+                Some(live) => {
+                    format!("prompt {name}: production is version {live}, from the source")
+                }
+                None => format!("prompt {name}: no version is in production"),
+            });
+        }
         if let (Some(live), Some(newest)) = (merged.labels.get("production"), merged.newest())
             && *live != newest
         {
@@ -204,13 +260,13 @@ pub fn merge(
 
 /// `old` with the versions and labels that only `new` has. Puts the versions with another text or
 /// config into `changed`.
-fn merge_one(new: PromptFile, old: PromptFile, changed: &mut Vec<u32>) -> PromptFile {
+fn merge_one(new: PromptFile, old: PromptFile, changed: &mut Vec<PromptVersion>) -> PromptFile {
     let mut versions: BTreeMap<u32, PromptVersion> =
         old.versions.into_iter().map(|v| (v.version, v)).collect();
     for version in new.versions {
         match versions.get(&version.version) {
             Some(v) if v.template != version.template || v.config != version.config => {
-                changed.push(version.version);
+                changed.push(version);
             }
             Some(_) => {}
             None => {
