@@ -1,0 +1,5 @@
+gitops: flux
+repository: git@git.example:team.git
+namespace: a
+image: r@sha256:0000000000000000000000000000000000000000000000000000000000000000
+canary: false

@@ -5,8 +5,8 @@
 use std::path::Path;
 
 use runtime::config::{
-    ClusterFile, DeployFile, ExperimentFile, ModelsFile, PlatformFile, PromptDoc, ToolsFile,
-    parse_yaml,
+    ClusterFile, DeployFile, EnvironmentFile, ExperimentFile, ModelsFile, PlatformFile, PromptDoc,
+    ToolsFile, parse_yaml,
 };
 use serde::de::DeserializeOwned;
 
@@ -67,4 +67,9 @@ fn prompt() {
 #[test]
 fn cluster() {
     replay::<ClusterFile>("cluster");
+}
+
+#[test]
+fn environment() {
+    replay::<EnvironmentFile>("environment");
 }

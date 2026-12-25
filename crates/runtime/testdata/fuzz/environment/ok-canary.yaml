@@ -1,0 +1,12 @@
+gitops: flux
+repository: ssh://git@git.example/team.git
+branch: main
+path: ./agents/
+repository_secret: team-git
+namespace: agents-production
+image: registry.example/runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+canary: true
+prometheus: http://prometheus.monitoring:9090
+env:
+  GOOGLE_CLOUD_PROJECT: my-project
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://collector.monitoring:4318
