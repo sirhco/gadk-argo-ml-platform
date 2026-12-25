@@ -76,6 +76,29 @@ fn tree(dir: &Path) -> BTreeMap<String, String> {
     out
 }
 
+/// The files, and where each link leads, without following it.
+#[cfg(unix)]
+fn tree_with_links(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut out = BTreeMap::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(folder) = open.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_symlink() {
+                let to = std::fs::read_link(&path).unwrap();
+                out.insert(path, to.into_os_string().into_vec());
+            } else if path.is_dir() {
+                open.push(path);
+            } else {
+                let content = std::fs::read(&path).unwrap();
+                out.insert(path, content);
+            }
+        }
+    }
+    out
+}
+
 /// One prompt file with a version for each text, 1 in production.
 fn prompt(name: &str, texts: &[&str]) -> String {
     let mut out = format!("name: {name}\nlabels:\n  production: 1\nversions:\n");
@@ -1429,6 +1452,61 @@ fn validate_takes_no_link_for_a_file_of_lab() {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_folders_of_a_deployed_agent_are_no_links() {
+    let deploy: &[&str] = &["deploy", "my-bot", "staging"];
+    let promote: &[&str] = &["deploy", "my-bot", "production", "--from", "staging"];
+    let used: &[&str] = &["prompt", "use", "my-bot", "main", "1", "--in", "staging"];
+    let update: &[&str] = &["env", "update", "staging"];
+    let validate: &[&str] = &["validate"];
+    let commands = [validate, deploy, promote, used, update];
+    for folder in [
+        "deploy/staging/agents",
+        "deploy/staging/agents/my-bot",
+        FILES,
+    ] {
+        for is_there in [true, false] {
+            let dir = deployed();
+            let p = dir.path();
+            new_env(p, "production", "flux", &CANARY);
+            write(p, "deploy/production/base/other.yaml", "a: 1\n");
+            replace_by_link(&p.join(folder), &p.join("there"));
+            if !is_there {
+                std::fs::remove_dir_all(p.join("there")).unwrap();
+            }
+            let before = tree_with_links(p);
+            for command in commands {
+                let (code, _, err) = lab(p, command);
+                let line = format!("{folder}: is a link");
+                let line = err.lines().find(|l| l.contains(&line)).unwrap_or_default();
+                assert!(
+                    code == 1 && line.contains("replace it by a real folder"),
+                    "{folder}, {command:?}: {code}: {err}"
+                );
+                assert!(tree_with_links(p) == before, "{folder}, {command:?}");
+                if command == validate {
+                    assert!(err.contains("production/base/other.yaml"), "{err}");
+                }
+            }
+        }
+    }
+}
+
+/// An environment can be a link within the team folder: Kustomize then starts where it leads.
+#[cfg(unix)]
+#[test]
+fn an_environment_can_be_a_link_within_the_team_folder() {
+    let dir = deployed();
+    let p = dir.path();
+    replace_by_link(&p.join("deploy/staging"), &p.join("there"));
+    ok(p, &["validate"]);
+    ok(p, &["deploy", "my-bot", "staging"]);
+    ok(p, &["env", "update", "staging"]);
+    ok(p, &["validate"]);
+    render(&p.join("deploy/staging/agents/my-bot"));
 }
 
 #[cfg(unix)]

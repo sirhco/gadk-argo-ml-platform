@@ -41,9 +41,10 @@ impl Environment {
         // Before anything in it is read: a link could bring in files from elsewhere, or have `lab`
         // write there.
         let path = dir.join("environment.yaml");
-        for path in [&dir, &dir.join("agents"), &path] {
+        for path in [&dir, &path] {
             check_inside(path, root)?;
         }
+        check_real_folder(&dir.join("agents"), root)?;
         Ok(Self {
             root: root.to_path_buf(),
             name: name.to_owned(),
@@ -66,11 +67,11 @@ impl Environment {
         Ok(agents)
     }
 
-    /// Refuses an agent whose folder or `files/` leads out of the team folder. Neither has to exist.
+    /// Refuses an agent whose folder or `files/` is a link. Neither has to exist.
     pub fn check_agent(&self, agent: &str) -> Result<(), Error> {
         let dir = self.dir.join("agents").join(agent);
-        check_inside(&dir, &self.root)?;
-        check_inside(&dir.join("files"), &self.root)
+        check_real_folder(&dir, &self.root)?;
+        check_real_folder(&dir.join("files"), &self.root)
     }
 
     /// The `files/` of an agent that is deployed there.
@@ -90,6 +91,20 @@ impl Environment {
     }
 }
 
+/// Refuses a link at `path`, wherever it leads: Kustomize looks for `base/` from there. There may be
+/// nothing at `path`.
+fn check_real_folder(path: &Path, root: &Path) -> Result<(), Error> {
+    if !path.is_symlink() {
+        return Ok(());
+    }
+    if path.exists() {
+        // Says where it leads when that is out of the team folder.
+        check_inside(path, root)?;
+    }
+    let why = "is a link, which Kustomize does not follow here; replace it by a real folder";
+    Err(Problem::new(path, why).into())
+}
+
 /// The environments: the folders in `deploy/` with an `environment.yaml`.
 pub fn names(root: &Path) -> Result<Vec<String>, Error> {
     let deploy = root.join("deploy");
@@ -103,14 +118,16 @@ fn is_environment(dir: &Path) -> bool {
     dir.join("environment.yaml").symlink_metadata().is_ok()
 }
 
-/// The folders in `dir`, without hidden ones; none when there is no `dir`.
+/// The folders in `dir`, without hidden ones; none when there is no `dir`. A broken link counts, so
+/// that the problem is named.
 fn folders(dir: &Path) -> Result<BTreeSet<String>, Error> {
     let mut out = BTreeSet::new();
     if dir.is_dir() {
         for entry in std::fs::read_dir(dir).map_err(|e| Problem::new(dir, e))? {
             let entry = entry.map_err(|e| Problem::new(dir, e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.path().is_dir() && !name.starts_with('.') {
+            let path = entry.path();
+            if (path.is_dir() || !path.exists()) && !name.starts_with('.') {
                 out.insert(name);
             }
         }
@@ -321,6 +338,9 @@ pub async fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), 
         text = Some((old, new));
     }
     let agents = env.named_agents()?;
+    for agent in &agents {
+        env.check_agent(agent)?;
+    }
     let setup = env.dir.join("setup");
     let old_setup = match setup.is_dir() {
         // What cannot be read is written again, and so has changed.
