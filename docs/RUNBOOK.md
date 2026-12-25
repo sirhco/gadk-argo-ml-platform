@@ -11,11 +11,15 @@ curl -sS -w ' %{http_code}\n' "$SERVICE_URL/readyz"    # 200 ready, 503 starting
 
 `/readyz` does not check Postgres or the model provider.
 
+**An agent has two names.** Alerts, logs and the label `agent` have the `name` in its `agent.yaml`, such as `support_bot`. `<agent>` in the commands here, the objects in the cluster and the label `revision` have the name of its folder, such as `support-bot`.
+
+The queries mix environments that report to one Prometheus. For one environment, add `revision=~"<namespace>[.].*"` to every selector.
+
 ## High Error Rate
 
 **Alert:** `AgentHighErrorRate`
 
-For an agent deployed with Argo CD or Flux, first run `kubectl -n <namespace> describe rollout <agent>-agent`. When it is `Degraded`, or `Paused` for more than 10 minutes, see [Canary Went Back](#canary-went-back) or [Canary Is Paused](#canary-is-paused). When a canary is running and its new pods are the cause, [stop it](DELIVERY.md#go-on-stop-or-go-back).
+For an agent deployed with Argo CD or Flux, first run `kubectl -n <namespace> describe rollout <agent>-agent`, where `<agent>` is [the folder's name](#runbook), not the one in the alert. When it is `Degraded`, or `Paused` for more than 10 minutes, see [Canary Went Back](#canary-went-back) or [Canary Is Paused](#canary-is-paused). When a canary is running and its new pods are the cause, [stop it](DELIVERY.md#go-on-stop-or-go-back).
 
 **Check**
 
@@ -25,7 +29,7 @@ For an agent deployed with Argo CD or Flux, first run `kubectl -n <namespace> de
 
 **Causes and fixes**
 
-- *Model provider errors (429 or 5xx).* Check the provider's status and quota. If the model has no `fallback` in `models.yaml`, add one.
+- *Model provider errors (429 or 5xx).* Check the provider's status and quota. If the model has no `fallback` in `models.yaml`, add one, as an [urgent fix](#urgent-fixes).
 - *A tool fails.* Contact its owner. A failed call goes back to the model, which may work around it, so the run can end `ok`. The logs show `execute_tool failed`; the trace names the tool. An MCP server that cannot list its tools fails the run.
 - *Postgres is unreachable.* Runs fail but the pods stay ready. Traces and logs do not name the cause; the response to the client does. Restore the database; no restart is needed.
 - *A client overlaps its runs.* The response says `stale session error`: another run wrote to the same session in the meantime. Clients must wait for the answer before they send the next message of a session; retry the failed one.
@@ -44,7 +48,7 @@ First look for a canary, as in [High Error Rate](#high-error-rate).
 
 **Causes and fixes**
 
-- *Slow model.* Check the provider's status. Consider a faster model, compared first with `lab experiment`.
+- *Slow model.* Check the provider's status. Consider a faster model, compared first with `lab experiment`. If it cannot wait for a canary, it is an [urgent fix](#urgent-fixes).
 - *Slow tool.* Contact its owner.
 - *Many steps.* A prompt or model change can make an agent loop. Compare the number of `generate_content` spans with an older trace, and [roll back](#roll-back) if it grew.
 
@@ -60,7 +64,7 @@ Every run slot is in use, so new runs get 503 with `Retry-After`. This protects 
 
 **Causes and fixes**
 
-- *More traffic.* Add replicas. Raise `max_concurrent_runs` in `deploy.yaml` only if memory allows.
+- *More traffic.* Add replicas. For an agent deployed with Argo CD or Flux, they are in `deploy/<env>/agents/<agent>/kustomization.yaml`, and a change has no canary. Raise `max_concurrent_runs` in `deploy.yaml` only if memory allows, as an [urgent fix](#urgent-fixes).
 - *Slower runs.* Fix the latency; more slots only hide it.
 - *One client.* Ask it to slow down or limit it at the gateway.
 - *Clients that do not read their answers.* An answer keeps its slot until it has been sent, at most until `run_timeout_seconds` after the run started or 5 seconds after it ended, whichever is later. The logs then show `the client did not read its answer in time; closing the connection`. Such a run still counts with its own outcome and duration, so latency looks normal. Fix the client.
@@ -78,7 +82,12 @@ Every run slot is in use, so new runs get 503 with `Retry-After`. This protects 
 - *More runs, same tokens per run.* It is traffic. Confirm it is expected.
 - *More input tokens per run.* Long conversations, a longer prompt or larger tool results.
 - *More output tokens per run.* A prompt or model change. [Roll back](#roll-back) if it was not intended.
-- *Spending must stop now.* Lower `max_total_tokens` and `max_model_calls` in `deploy.yaml` and deploy.
+- *Spending must stop now.* Each step needs a person's approval.
+  1. Revoke the model's key at the provider or, for Vertex AI, remove the role of the agent's service account, which can take some minutes. New model calls then fail, without a `fallback`, for every agent that uses the same access. This needs no deploy, and no GitOps tool undoes it, because neither is in Git.
+  2. Lower `max_total_tokens`, `max_model_calls` and `max_concurrent_runs` in `deploy.yaml`, and set `max_live_sessions` to 0, because the other limits do not bound live sessions. Bring this out as an [urgent fix](#urgent-fixes): a canary would keep the old limits for 20 minutes, and go back when runs reach the new ones, which counts as errors.
+  3. When no pod has the old limits any more, give the access back. A new key needs [a restart](#rotate-a-secret).
+
+  If users must not be cut off, start with step 2.
 
 **Done when** use is back to normal or the new level is accepted.
 
@@ -94,7 +103,7 @@ A run that reaches a limit ends with `limit reached: <name> (<value>)`.
 
 A run also ends when its model replies `without token counts`, because `max_total_tokens` could not be checked. The error names the model. Make its server report `usage`, also in streams, or use another model.
 
-Find the cause in a trace before raising a limit in `deploy.yaml`.
+Find the cause in a trace before raising a limit in `deploy.yaml`. If a higher limit cannot wait for a canary, it is an [urgent fix](#urgent-fixes).
 
 ## Prompt Does Not Change
 
@@ -117,11 +126,27 @@ The runner prints the reason to stderr and exits 1.
 | `… is fake` | The agent uses a test model. Name a real one. |
 | `auth: is required` or `sessions: is required` | Complete `platform.yaml`. |
 
+## Urgent Fixes
+
+For a changed limit, model, tool or image that cannot wait. Needs a person's approval. A prompt has no canary: see [Roll Back](#roll-back).
+
+In an environment with a canary, one of four pods gets the fix for 10 minutes, and half of them for 10 more. With few runs it then pauses, and with errors it goes back to the version without the fix. So:
+
+1. Deploy only the fix, and merge it. `lab deploy <agent> <env>` brings everything that changed in `agents/`: look in the diff of `files/` for anything else.
+2. Let the tool look at Git now:
+   - Argo CD: `kubectl -n argocd annotate application <namespace>.<agent> argocd.argoproj.io/refresh=normal --overwrite`
+   - Flux: `kubectl -n <namespace> annotate gitrepository agents reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite`
+3. Wait until `kubectl argo rollouts get rollout <agent>-agent -n <namespace>` shows a new revision as `canary`. Before that, the next command does nothing, but reports success.
+4. `kubectl argo rollouts promote <agent>-agent -n <namespace> --full`. It ends a check that is running and skips the others, so none can stop the fix. It also works when the canary is paused or went back.
+5. Watch `get rollout` until the new revision is `stable` and no old pod is left. Old pods go one after the other as new ones get ready, and first finish their runs, for up to `drain_timeout_seconds`. If new pods do not get ready, see [Agent Does Not Get Ready](#agent-does-not-get-ready). Nothing compares the versions now, so watch the errors yourself.
+
+In an environment without a canary, steps 1, 2 and 5 are enough. An agent deployed in another way has no canary from here: deploy the fix as usual, and check that every old pod is gone.
+
 ## Canary Went Back
 
 The Rollout is `Degraded`, and Argo CD or Flux shows the agent as degraded. The old version serves everyone, so users are not affected. The commands need the plugin of Argo Rollouts; [the guide](DELIVERY.md#go-on-stop-or-go-back) has them all.
 
-1. Find the check that failed: `kubectl -n <namespace> get analysisruns --sort-by=.metadata.creationTimestamp`, then `kubectl -n <namespace> describe analysisrun <name>` for the agent's last one. Its name is `<agent>-agent-<hash>-<revision>-<step>`. The hash is that of the new version, also in its argument `new`. It must be the `Current Pod Hash` that `kubectl -n <namespace> describe rollout <agent>-agent` shows; otherwise this version had no check, and none failed. After a failed check the new pods are gone, and the pods that you see are old ones.
+1. Find the check that failed: `kubectl -n <namespace> get analysisruns --sort-by=.metadata.creationTimestamp`, then `kubectl -n <namespace> describe analysisrun <name>` for the agent's last one. Its name is `<agent>-agent-<hash>-<revision>-<step>`. The hash is that of the new version, also in its argument `new`. The revision must be the one in the annotation `rollout.argoproj.io/revision` that `kubectl -n <namespace> describe rollout <agent>-agent` shows; otherwise this attempt had no check, and none failed. The hash cannot tell: a version that is tried again has the same one. After a failed check the new pods are gone, and the pods that you see are old ones.
 2. Act on the name of the check:
 
 | Check | Do |
@@ -129,7 +154,8 @@ The Rollout is `Degraded`, and Argo CD or Flux shows the agent as degraded. The 
 | `errors` | Follow [High Error Rate](#high-error-rate) for the runs of the new version: add `revision="<namespace>.<agent>.<hash>"` to the queries, with the hash from step 1, and set their time to that of the AnalysisRun. They look back 5 minutes, so soon afterwards they are empty. |
 | `slowest-runs` | Follow [High Latency](#high-latency) with the same hash and time. |
 | Any, with `Error` instead of `Failed` | Prometheus did not answer. Repair it. The version may be good. |
-| None failed | A person stopped it, or see [Agent Does Not Get Ready](#agent-does-not-get-ready). |
+| None failed, and the condition `Progressing` of the Rollout has the reason `RolloutAborted` | A person stopped it, and its pods are gone. Ask why. |
+| None failed, and the reason is `ProgressDeadlineExceeded` | See [Agent Does Not Get Ready](#agent-does-not-get-ready). |
 
 3. Merge a revert, also when the version is good: Git must say what runs. It takes effect without a canary. To try the version again, merge it again.
 
@@ -143,7 +169,7 @@ The Rollout is `Paused`. For up to 10 minutes after each step this is normal. If
 
 ## Agent Does Not Get Ready
 
-New pods do not become ready. After 10 minutes the Rollout is `Degraded`; old pods keep serving.
+New pods do not become ready. After 10 minutes the Rollout is `Degraded`, and its condition `Progressing` has the reason `ProgressDeadlineExceeded`; old pods keep serving. If the reason is `RolloutAborted`, the version was stopped, and it is normal that it has no pods: see [Canary Went Back](#canary-went-back).
 
 1. `kubectl -n <namespace> describe pod <pod>` shows why it does not start.
 
@@ -155,7 +181,7 @@ New pods do not become ready. After 10 minutes the Rollout is `Degraded`; old po
 | `Insufficient cpu` or `memory` | Add nodes, or lower `resources` in the agent's `kustomization.yaml`. |
 
 2. If the container starts and ends, read its log with `kubectl -n <namespace> logs <pod> --previous` and see [Does Not Start](#does-not-start).
-3. If there are no new pods, the GitOps tool has not applied the version. Old pods can still run. The tool says why:
+3. If there are no new pods, and the version was not stopped, the GitOps tool has not applied the version. Old pods can still run. The tool says why:
    - Argo CD: `kubectl -n argocd describe application <namespace>.<agent>`, and `applicationset agents.<namespace>` when there is no such object.
    - Flux: `kubectl -n <namespace> describe kustomizations.kustomize.toolkit.fluxcd.io agent-<agent>`, and `root` when there is no such object.
 
@@ -192,7 +218,7 @@ For an agent deployed with Argo CD or Flux, the steps are the same for both tool
 
 - *Prompt.* In a clean checkout, run `lab prompt use <agent> <prompt> <old version> --in <env>`, and merge that change. Running pods pick it up, up to three minutes after the tool has applied it.
 - *Anything else, during a canary or after it went back.* Revert the commit in `deploy/<env>/`, and merge it. The old pods are still there and take over at once.
-- *Anything else, after the canary finished.* The same, but the old version is then a new one with its own canary, over 20 minutes. `kubectl argo rollouts promote <agent>-agent -n <namespace> --full` skips it. Run it only once `kubectl argo rollouts get rollout <agent>-agent -n <namespace>` shows the new canary: before that it does nothing, but reports success.
+- *Anything else, after the canary finished.* The same, but the old version is then a new one with its own canary, over 20 minutes. To skip it, go on from step 2 of [Urgent Fixes](#urgent-fixes).
 
 For an agent deployed in another way:
 
@@ -217,5 +243,5 @@ A pod that stops serves for `drain_delay_seconds`, then waits up to `drain_timeo
 Needs a person's approval.
 
 1. Add the new value beside the old one at the provider.
-2. Update the environment variable that `models.yaml`, `tools.yaml` or `platform.yaml` names, and restart the pods. Secrets are read only at startup.
+2. Update the environment variable that `models.yaml`, `tools.yaml` or `platform.yaml` names, and restart the pods. Secrets are read only at startup. For an agent deployed with Argo CD or Flux, change the Secret `<agent>-keys`, then delete its pods one at a time, each when the one before has a ready replacement. That is no new version, so there is no canary.
 3. Check that runs succeed, then revoke the old value.

@@ -17,7 +17,7 @@ For the operator. An environment is a folder in `deploy/`, such as `staging`, an
 - Argo CD with its ApplicationSet controller, or Flux with its source-controller, kustomize-controller and notification-controller. Without the last one, every change waits 40 seconds or more.
 - [Argo Rollouts](https://argo-rollouts.readthedocs.io), under both, and its plugin for `kubectl` on the machines of the people on call.
 - Postgres, for the sessions.
-- For canaries: Prometheus, and an OpenTelemetry collector that takes OTLP over HTTP and gives the metrics to Prometheus with the names of [the contract](DATA_CONTRACTS.md#4-telemetry), `.` written as `_`. Prometheus can also take them itself, with `--web.enable-otlp-receiver` and the endpoint `http://<prometheus>:9090/api/v1/otlp`. The attribute `service.instance.id` must become a label, such as `instance`, or the counters of several pods overwrite each other.
+- For canaries: Prometheus, and an OpenTelemetry collector that takes OTLP over HTTP and gives the metrics of [the contract](DATA_CONTRACTS.md#4-telemetry) to Prometheus with unit and type in their names, as Prometheus does itself. The canary reads exactly `agent_runs_total` and `agent_run_duration_seconds_bucket`. Without the first, every canary pauses; without the second, a slower version goes through unnoticed. Prometheus can also take them itself, with `--web.enable-otlp-receiver` and the endpoint `http://<prometheus>:9090/api/v1/otlp`. The attribute `service.instance.id` must become a label, such as `instance`, or the counters of several pods overwrite each other. Use one Prometheus per environment, or add `revision=~"<namespace>[.].*"` to every selector in the alerts, the dashboard and the runbook's queries: they sum by agent, and would take staging and production for one. The canary itself needs no filter.
 
 **Flux needs four flags** on its kustomize-controller:
 
@@ -58,7 +58,7 @@ Then set this environment's own addresses in `deploy/staging/platform.yaml` and 
 ### 3. Give access to the repository
 
 - **Argo CD:** add the repository with `argocd repo add` or a Secret, as for any other.
-- **Flux:** for a private one, set `repository_secret` in `environment.yaml` to the name of a Secret and run `lab env update staging`. Create that Secret in the environment's namespace once step 4 has made it.
+- **Flux:** for a private one, set `repository_secret` in `environment.yaml` to the name of a Secret and run `lab env update staging`. Create that Secret in the environment's namespace once step 4 has made it, with credentials that may only read.
 
 ### 4. Merge, then apply `setup/`
 
@@ -69,6 +69,8 @@ kubectl apply -k deploy/staging/setup
 ```
 
 It creates the namespace and what the tool needs to find the agents there. The tool may only manage agents in this namespace: no Secrets, no roles, nothing elsewhere.
+
+**The agents of one environment are not isolated from each other.** An agent's own `kustomization.yaml` can make its pods read any Secret of the namespace or use another service account there, and `lab validate` accepts that. Reviewers must read each change to that file for it. Give agents that must not share secrets environments of their own.
 
 ### 5. Store each agent's keys
 
@@ -146,6 +148,7 @@ These change production, so they need a person's approval. `<ns>` is the environ
 | Stop it now | `kubectl argo rollouts abort my-bot-agent -n <ns>`, then merge a revert |
 | It has not finished, or went back | Merge a revert. The old pods are still there, so it takes effect at once |
 | It has finished | Merge a revert, which is a new version with a canary of its own, over 20 minutes. `kubectl argo rollouts promote my-bot-agent -n <ns> --full` skips that, but only once `get rollout` shows the new canary: before that it does nothing, and reports success |
+| A fix cannot wait for a canary | [Urgent Fixes](RUNBOOK.md#urgent-fixes) in the runbook |
 | Only a prompt is bad | `lab prompt use my-bot main 1 --in production`, and merge it |
 
 A person who changes the cluster by hand sees it undone: the tool restores what Git says.
