@@ -81,7 +81,7 @@ impl Inputs {
 /// `.`: hidden files, and the copies `..data` and `..<timestamp>` in a Kubernetes ConfigMap volume,
 /// whose names change with every update. Links to folders are followed; one that leads back to a
 /// folder it is in is an error.
-pub(crate) fn folder_files(
+pub fn folder_files(
     name: &str,
     dir: &Path,
     skip: &[PathBuf],
