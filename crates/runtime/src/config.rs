@@ -671,12 +671,9 @@ pub enum GitopsTool {
 }
 
 /// The settings `env` may have in an environment.
-const ENVIRONMENT_ENV: [&str; 3] = [
-    "GOOGLE_CLOUD_PROJECT",
-    OTLP_ENDPOINT,
-    "OTEL_EXPORTER_OTLP_PROTOCOL",
-];
+const ENVIRONMENT_ENV: [&str; 3] = ["GOOGLE_CLOUD_PROJECT", OTLP_ENDPOINT, OTLP_PROTOCOL];
 const OTLP_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+const OTLP_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
 
 impl EnvironmentFile {
     /// Reads and checks the file.
@@ -720,15 +717,14 @@ fn is_plain(s: &str, more: &[u8]) -> bool {
 fn repository<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let expected = "`repository` to be a URL with https://, ssh:// or http://, without a password";
     checked(d, expected, |s: &String| {
-        // The parser alone would read `https:///x` as the host `x`.
-        let has_host = s
-            .split_once("://")
-            .is_some_and(|(_, r)| !r.starts_with('/'));
-        has_host
+        // The parser alone would read `https:///x` as the host `x`, and take `HTTPS://`.
+        let starts_well = s.split_once("://").is_some_and(|(scheme, rest)| {
+            ["https", "ssh", "http"].contains(&scheme) && !rest.starts_with('/')
+        });
+        starts_well
             && is_plain(s, b"/:@%~+")
             && url::Url::parse(s).is_ok_and(|u| {
-                ["https", "ssh", "http"].contains(&u.scheme())
-                    && u.host_str().is_some_and(|h| !h.is_empty())
+                u.host_str().is_some_and(|h| !h.is_empty())
                     && u.password().is_none()
                     && (u.scheme() == "ssh" || u.username().is_empty())
             })
@@ -784,20 +780,22 @@ fn environment_env<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, S
     let env = checked(d, &expected, |env: &BTreeMap<String, String>| {
         env.keys().all(|k| ENVIRONMENT_ENV.contains(&k.as_str()))
     })?;
-    if env
-        .get(OTLP_ENDPOINT)
-        .is_some_and(|u| !is_plain_http_url(u))
-    {
-        let expected = format!(
+    let wrong = |key: &str, ok: fn(&str) -> bool| env.get(key).is_some_and(|v| !ok(v));
+    let expected = if wrong(OTLP_ENDPOINT, is_plain_http_url) {
+        format!(
             "`env.{OTLP_ENDPOINT}` to be an http or https URL with a host, without a user name, \
              a password or a query"
-        );
-        return Err(D::Error::invalid_value(
-            Unexpected::Other("value"),
-            &expected.as_str(),
-        ));
-    }
-    Ok(env)
+        )
+    } else if wrong(OTLP_PROTOCOL, |v| v == "http/protobuf") {
+        // The runner sends nothing else, and would ignore another value.
+        format!("`env.{OTLP_PROTOCOL}` to be http/protobuf")
+    } else {
+        return Ok(env);
+    };
+    Err(D::Error::invalid_value(
+        Unexpected::Other("value"),
+        &expected.as_str(),
+    ))
 }
 
 /// An agent's `deploy.yaml`.
@@ -1363,7 +1361,19 @@ mod tests {
                 assert!(!e.contains("hunter2"), "{e}");
             }
         }
+        let protocol = |value: &str| {
+            let env = format!("env: {{OTEL_EXPORTER_OTLP_PROTOCOL: '{value}'}}");
+            read(&format!("canary: false\n{env}"))
+        };
+        protocol("http/protobuf").unwrap();
+        for value in ["grpc", "http/json", ""] {
+            let e = protocol(value).expect_err(value);
+            let want = "`env.OTEL_EXPORTER_OTLP_PROTOCOL` to be http/protobuf";
+            assert!(e.contains(want), "{value}: {e}");
+            assert!(value.is_empty() || !e.contains(value), "{value}: {e}");
+        }
         for url in [
+            "HTTPS://git.example/team",
             "git@github.com:a/b.git",
             "file:///a",
             "https:///a",
