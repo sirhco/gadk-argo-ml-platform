@@ -6,6 +6,7 @@ set -euo pipefail
 
 usage() {
   echo "Usage: $0 <namespace> [--delete]"
+  echo "With --delete, no deploy or revert may be in progress in the namespace."
 }
 case "${1:-}" in
   -h | --help) usage; exit 0 ;;
@@ -18,26 +19,28 @@ if [ $# -gt 2 ] || { [ -n "$delete" ] && [ "$delete" != --delete ]; }; then
   exit 1
 fi
 
-echo "context: $(kubectl config current-context), namespace: $namespace" >&2
-get() { kubectl --namespace "$namespace" get "$@"; }
-# First the ConfigMaps: one that appears later is not looked at. A failed call ends the script, so
-# that nothing counts as unused because the cluster did not answer.
-maps=$(get configmaps --selector lab/files=hashed --output json)
-sets=$(get replicasets.apps --output json)
-rollouts=$(get rollouts.argoproj.io --output json)
-unused=$(jq --raw-output --null-input \
-  --argjson maps "$(jq '[.items[].metadata.name]' <<<"$maps")" \
-  --argjson used "$(jq --slurp '[.[].items[].spec.template.spec.volumes[]? |
-    .configMap.name?, .projected.sources[]?.configMap.name? | values]' <<<"$sets $rollouts")" \
-  '$maps - $used | .[]')
-if [ -z "$unused" ]; then
+context=$(kubectl config current-context)
+[ -n "$context" ] || { echo "there is no current context" >&2; exit 1; }
+echo "context: $context, namespace: $namespace" >&2
+get() { kubectl --namespace "$namespace" get "$@" --output json; }
+# A failed call ends the script, so that nothing counts as unused because the cluster did not answer.
+without_used() { # <names, as a JSON list>
+  local sets rollouts
+  sets=$(get replicasets.apps) || return 1
+  rollouts=$(get rollouts.argoproj.io) || return 1
+  jq --slurp --compact-output --argjson names "$1" '$names - [.[].items[].spec.template.spec.volumes[]? |
+    .configMap.name?, .projected.sources[]?.configMap.name? | values]' <<<"$sets $rollouts"
+}
+# First the ConfigMaps: one that appears later is not looked at.
+maps=$(get configmaps --selector lab/files=hashed)
+names=$(jq --compact-output '[.items[].metadata.name]' <<<"$maps")
+names=$(without_used "$names")
+# Again, right before the deletes: a version merged since then can use one of them.
+[ "$delete" != --delete ] || names=$(without_used "$names")
+if [ "$names" = "[]" ]; then
   echo "nothing to delete" >&2
-  exit 0
+elif [ "$delete" = --delete ]; then
+  jq --raw-output '.[]' <<<"$names" | xargs kubectl --namespace "$namespace" delete configmap
+else
+  jq --raw-output '.[]' <<<"$names"
 fi
-while read -r name; do
-  if [ "$delete" = --delete ]; then
-    kubectl --namespace "$namespace" delete configmap "$name"
-  else
-    echo "$name"
-  fi
-done <<<"$unused"

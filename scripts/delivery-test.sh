@@ -381,9 +381,12 @@ until_true 120 "the stuck agents are deployed" stuck_are_there
 for agent in main quiet slow large; do deploy "$agent"; done
 merge "four agents"
 for agent in main quiet slow large; do until_true 180 "$agent is healthy" phase_is "$agent" Healthy; done
-[ "$(rollout "${stuck[0]}" '{.status.readyReplicas}')" = "" ] || fail "an agent without its Secret is ready"
+ready=$(rollout "${stuck[0]}" '{.status.readyReplicas}')
+[ -z "$ready" ] || fail "an agent without its Secret is ready"
 [ "$(kubectl --namespace "$ns" get configmap large-prompts --output json | wc -c)" -gt 400000 ] ||
   fail "the large prompt is not whole"
+# Pods can be ready a moment before the node sends the connections of their Service to them.
+until_true 30 "the Service of main takes connections" ask main
 ask main | grep -qF "Answer number one." || fail "main does not answer with its prompt"
 signin=$(kubectl --namespace support exec deployment/model -- python /support/support.py signin "http://main-agent.$ns")
 [ "$signin" = "401 401 200" ] || fail "without, with a wrong and with the right token main answers $signin"
@@ -420,7 +423,7 @@ until_true 90 "the canary of main starts" is_paused_by main CanaryPauseStep
 until_true 240 "the good canary completes" phase_is main Healthy
 good=$(hash_of main)
 [ "$good" != "$first" ] || fail "the good version is not the stable one"
-[ "$(query "agent_runs_total{revision=\"$ns.main.$good\"}")" != "[]" ] ||
+query "agent_runs_total{revision=\"$ns.main.$good\"}" | jq --exit-status 'length > 0' >/dev/null ||
   fail "Prometheus has no runs with the revision"
 until_true 240 "the slower version goes back" phase_is slow Degraded
 [ "$(hash_of slow)" = "$slow_before" ] || fail "the slower version became the stable one"
@@ -468,7 +471,11 @@ until_true 60 "an old pod is replaced during a canary" replaced
 until_true 180 "the bad version goes back" phase_is main Degraded
 [ "$(hash_of main)" = "$good" ] || fail "the bad version became the stable one"
 bad=$(rollout main '{.status.currentPodHash}')
-only_old() { [ "$(pods main)" = "$(pods main "$good")" ]; }
+only_old() {
+  local all old_ones
+  all=$(pods main) && old_ones=$(pods main "$good") || return 1
+  [ "$all" = "$old_ones" ]
+}
 until_true 60 "the bad pods are gone" only_old
 no_errors_for main 15
 [ "$(analyses main)" = $((runs + 1)) ] || fail "not exactly one analysis stopped the bad version"
@@ -537,25 +544,50 @@ is_refused() { # <agent>
   fi
 }
 for agent in "${refused[@]}"; do until_true 90 "$agent is refused" is_refused "$agent"; done
-[ -z "$(kubectl get clusterrole evil --ignore-not-found --output name)" ] || fail "there is an evil ClusterRole"
-[ -z "$(kubectl --namespace default get configmap evil --ignore-not-found --output name)" ] ||
-  fail "there is an evil ConfigMap in another namespace"
+# Assigned first, here and below: a call that fails must not count as "not there".
+found=$(kubectl get clusterrole evil --ignore-not-found --output name)
+[ -z "$found" ] || fail "there is an evil ClusterRole"
+found=$(kubectl --namespace default get configmap evil --ignore-not-found --output name)
+[ -z "$found" ] || fail "there is an evil ConfigMap in another namespace"
 until_true 240 "a canary without Prometheus goes back" phase_is main Degraded
 [ "$(hash_of main)" = "$bad" ] || fail "a version nobody could check became the stable one"
 
-say "scenario 7: remove agents, at last the only one"
-listed=$(scripts/clean-old-files.sh "$ns" 2>/dev/null)
-if grep -qxF "$(rollout main '{.spec.template.spec.volumes[0].projected.sources[0].configMap.name}')" <<<"$listed"; then
-  fail "the cleanup script lists files in use"
+say "scenario 7: the cleanup script spares files in use"
+# main is Degraded: its Rollout names the files of the failed version, and only a ReplicaSet those of
+# the pods that serve.
+files_path='{.spec.template.spec.volumes[0].projected.sources[0].configMap.name}'
+failed_files=$(rollout main "$files_path")
+stable_files=$(kubectl --namespace "$ns" get replicaset "main-agent-$bad" --output "jsonpath=$files_path")
+if [ -z "$failed_files" ] || [ -z "$stable_files" ] || [ "$failed_files" = "$stable_files" ]; then
+  fail "the failed and the stable version of main do not have files of their own: '$failed_files', '$stable_files'"
 fi
+kubectl --namespace "$ns" create configmap unused-files --from-literal=a=b >/dev/null
+kubectl --namespace "$ns" label configmap unused-files lab/files=hashed >/dev/null
+all_there() { kubectl --namespace "$ns" get configmap "$@" >/dev/null; }
+all_there "$failed_files" "$stable_files" || fail "files that main uses are missing"
+listed=$(scripts/clean-old-files.sh "$ns") || fail "the cleanup script failed"
+grep -qxF unused-files <<<"$listed" || fail "the cleanup script does not list an unused ConfigMap"
+for name_in_use in "$failed_files" "$stable_files"; do
+  if grep -qxF -- "$name_in_use" <<<"$listed"; then fail "the cleanup script lists $name_in_use, which is in use"; fi
+done
+all_there unused-files || fail "the cleanup script deleted without --delete"
+scripts/clean-old-files.sh "$ns" --delete >/dev/null || fail "the cleanup script failed"
+found=$(kubectl --namespace "$ns" get configmap unused-files --ignore-not-found --output name)
+[ -z "$found" ] || fail "the cleanup script left an unused ConfigMap"
+all_there "$failed_files" "$stable_files" || fail "the cleanup script deleted files in use"
+[ "$(ready_pods main "$bad")" = 3 ] || fail "main lost pods after the cleanup"
+
+say "scenario 7: remove agents, at last the only one"
 remove() { # <agents>
   for agent in "$@"; do rm -r "$team/deploy/staging/agents/$agent"; done
   in_team lab env update staging
 }
 gone() { # <agents>
+  local left
   sync
   for agent in "$@"; do
-    [ -z "$(kubectl --namespace "$ns" get rollout "$agent-agent" --ignore-not-found --output name)" ] || return 1
+    left=$(kubectl --namespace "$ns" get rollout "$agent-agent" --ignore-not-found --output name) || return 1
+    [ -z "$left" ] || return 1
   done
 }
 remove quiet slow large evil-role evil-space "${stuck[@]}"
@@ -565,11 +597,14 @@ until_true 120 "the removed agents are gone" gone quiet slow large "${stuck[@]}"
 remove main
 merge "no agent is left"
 until_true 120 "the last agent is gone" gone main
-nothing_runs() { [ -z "$(kubectl --namespace "$ns" get pods,replicasets.apps --output name)" ]; }
+nothing_runs() {
+  local left
+  left=$(kubectl --namespace "$ns" get pods,replicasets.apps --output name) && [ -z "$left" ]
+}
 until_true 120 "its pods are gone" nothing_runs
 kubectl --namespace "$ns" create configmap other --from-literal=a=b >/dev/null
 scripts/clean-old-files.sh "$ns" --delete >/dev/null
-[ -z "$(kubectl --namespace "$ns" get configmaps --selector lab/files=hashed --output name)" ] ||
-  fail "the cleanup script left files that nothing uses"
+found=$(kubectl --namespace "$ns" get configmaps --selector lab/files=hashed --output name)
+[ -z "$found" ] || fail "the cleanup script left files that nothing uses"
 kubectl --namespace "$ns" get configmap other >/dev/null || fail "the cleanup script deleted something else"
 say "delivery test, $tool: ok"
