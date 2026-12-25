@@ -2229,3 +2229,13 @@ fn an_update_that_cannot_remove_gitops_still_says_what_to_do() {
     assert!(out.contains("my-bot needs a new deploy"), "{out}{err}");
     assert!(err.contains("`path` changed"), "{err}");
 }
+
+/// After a change to the templates: `lab env update` and `lab deploy … --from <env>` in the folder.
+#[test]
+fn the_example_is_what_lab_writes() {
+    let said = ok(&repository().join("examples/team"), &["validate"]);
+    assert_eq!(
+        said,
+        "support-bot: ok\ndeploy/production: ok\ndeploy/staging: ok\n"
+    );
+}

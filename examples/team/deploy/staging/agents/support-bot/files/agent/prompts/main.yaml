@@ -1,0 +1,14 @@
+name: main
+labels:
+  production: 1
+versions:
+- name: main
+  version: 1
+  template: |
+    You answer questions about orders. Look up an order before you say anything about it.
+  config: null
+  meta:
+    created_at: "2026-12-21T23:58:19.838386Z"
+    author: ""
+    message: ""
+    hash: 1332ff32f1b9e547847c8b9f331faebeb37d1efef876c858cf029be02e8afc2e

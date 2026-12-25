@@ -54,6 +54,7 @@ REQUIRED_FILES=(
   "Dockerfile"
   "examples/team/models.yaml"
   "examples/team/cluster.yaml"
+  "examples/team/deploy/staging/environment.yaml"
   "deploy/experiments/kustomization.yaml"
   "Cargo.lock"
   "Taskfile.yml"
@@ -63,6 +64,7 @@ REQUIRED_FILES=(
   "docs/ARCHITECTURE.md"
   "docs/CLUSTER.md"
   "docs/DATA_CONTRACTS.md"
+  "docs/DELIVERY.md"
   "docs/RUNBOOK.md"
   "docs/HANDOFF_ACCEPTANCE.md"
   "docs/adr/0002-ai-service-guardrails.md"
@@ -81,8 +83,11 @@ REQUIRED_FILES=(
   ".github/dependabot.yml"
   ".github/ruleset.json"
   "scripts/apply-gh-rulesets.sh"
+  "scripts/clean-old-files.sh"
   "scripts/cluster-test.sh"
+  "scripts/delivery-test.sh"
   "scripts/image-test.sh"
+  "scripts/query-test.sh"
   "scripts/smoke-test.sh"
   "scripts/verify-handoff.sh"
 )
@@ -200,7 +205,7 @@ import pathlib, re, sys
 
 required = [
     "setup", "fmt", "lint", "test:unit", "test:integration",
-    "test:race", "test:cluster", "fuzz", "sec", "build", "ci", "verify-handoff", "smoke",
+    "test:race", "test:cluster", "test:delivery", "fuzz", "sec", "build", "ci", "verify-handoff", "smoke",
 ]
 text = pathlib.Path("Taskfile.yml").read_text(encoding="utf-8")
 tasks = text.split("\ntasks:\n", 1)[-1]

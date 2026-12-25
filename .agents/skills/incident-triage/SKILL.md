@@ -25,6 +25,9 @@ Read-only. Never deploy, roll back, move a prompt label or rotate a secret witho
    | `limit reached: …`, `agent.limit.hits` | `#runs-reach-a-limit` |
    | An old prompt still in use | `#prompt-does-not-change` |
    | The process exits at startup | `#does-not-start` |
+   | A Rollout that is `Degraded` | `#canary-went-back` |
+   | A Rollout that stays `Paused` | `#canary-is-paused` |
+   | New pods that do not become ready | `#agent-does-not-get-ready` |
 
 3. Report the `git_sha` and `build_id` from the logs, one or two `trace_id` values, the likely cause with its evidence, the runbook's fix, and how to confirm it worked.
 4. Wait for approval before anything that changes the system.

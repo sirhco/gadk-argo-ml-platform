@@ -64,8 +64,41 @@ Each report has a run record beside it with a hash of the inputs, the Git commit
 
 On a cluster the same runner does the same work. `lab submit` creates one Job and sends the files as a ConfigMap. Kubernetes does not run a failed Job again, and removes it a day after its end. `lab` talks to the cluster only through `kubectl`. The runner stores a copy of the inputs in the bucket before the first model call, and the report at the end. [The guide](CLUSTER.md) covers the setup.
 
+## Delivery
+
+```mermaid
+flowchart LR
+  Agent["agents/"] -->|"lab deploy"| Files["deploy/staging/"]
+  Files -->|"lab deploy --from staging"| Production["deploy/production/"]
+  Files -->|"pull request"| Git["main branch"]
+  Production -->|"pull request"| Git
+  Git --> Tool["Argo CD or Flux"]
+  Tool --> Rollout["Argo Rollouts"]
+  Rollout --> Pods["Pods (runner)"]
+  Pods -->|"metrics with revision"| Prometheus
+  Prometheus -->|"errors and times"| Rollout
+```
+
+`lab` writes plain Kustomize folders and never contacts the cluster or Git. The same files serve both tools; only `setup/` and `gitops/` differ.
+
+An agent's files are in two ConfigMaps. One holds the prompts under a fixed name, so a change reaches running pods. The other holds the rest under a name with a hash, so a change starts new pods. Both appear in one folder in the pod. Neither tool deletes the second kind, because old pods need theirs until a canary ends.
+
+Argo Rollouts gives the new version a quarter of the pods, then half, and compares its errors and times with those of the old pods. [The guide](DELIVERY.md) has the rules.
+
+| Module of `crates/lab` | Purpose |
+|---|---|
+| `env` | Creates and updates an environment |
+| `deploy` | Collects, checks and writes an agent's files |
+| `render` | The Kubernetes files, from an environment and an agent |
+| `stage` | Puts folders in place all at once, or changes nothing |
+| `prompt` | Saves prompt versions, and merges them into an environment |
+| `check` | What `lab validate` checks in `deploy/` |
+
+`crates/runtime/examples/test_server.rs` is the runner's server with a fixed token. Only the delivery test uses it.
+
 ## Decisions
 
 - [ADR-0002](adr/0002-ai-service-guardrails.md): guardrails for model calls
 - [ADR-0003](adr/0003-config-first-agents.md): agents are configuration
 - [ADR-0004](adr/0004-four-stages.md): four stages and two ways to roll out
+- [ADR-0005](adr/0005-argo-cd-or-flux.md): Argo CD or Flux

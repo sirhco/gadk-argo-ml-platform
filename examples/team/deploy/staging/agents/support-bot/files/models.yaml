@@ -1,0 +1,22 @@
+# The models agents may use, by name. Prices are illustrative USD per million tokens:
+# check the current ones before you rely on an experiment's cost.
+models:
+  default-fast:
+    provider: gemini_vertex
+    model: gemini-3.8-flash
+    location: us
+    price: { input: 0.10, output: 0.40 }
+  # Scripted models, so the `offline` experiment runs without a cloud account.
+  demo:
+    provider: fake
+    model: demo
+    price: { input: 1, output: 1 }
+    replies:
+      - call: { name: lookup_order, args: { order_id: "1042" } }
+      - text: Order 1042 has shipped.
+  demo-short:
+    provider: fake
+    model: demo-short
+    price: { input: 1, output: 1 }
+    replies:
+      - text: Shipped.

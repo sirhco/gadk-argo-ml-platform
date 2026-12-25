@@ -106,12 +106,56 @@ The runner prints the reason to stderr and exits 1.
 
 | Message | Fix |
 |---|---|
-| A file name and a key | Fix the file. `lab validate` finds the same problem, except in `platform.yaml`, which it does not read. |
+| A file name and a key | Fix the file. `lab validate` finds the same problem, except in the team's own `platform.yaml`, which it does not read. Without an agent's name it also checks `deploy/`. |
 | `environment variable … is not set` | Set it in the deployment. |
 | `session database: …` | Check the database URL and network access. |
 | `telemetry: …` | Fix the variable `OTEL_EXPORTER_OTLP_ENDPOINT`, or the one for a single signal such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. It must be an http or https URL with a host. |
 | `… is fake` | The agent uses a test model. Name a real one. |
 | `auth: is required` or `sessions: is required` | Complete `platform.yaml`. |
+
+## Canary Went Back
+
+The Rollout is `Degraded`, and Argo CD or Flux shows the agent as degraded. The old version serves everyone, so users are not affected. The commands need the plugin of Argo Rollouts; [the guide](DELIVERY.md#go-on-stop-or-go-back) has them all.
+
+1. Find the check that failed: `kubectl -n <namespace> get analysisruns`, then `kubectl -n <namespace> describe analysisrun <name>`.
+2. Act on its name:
+
+| Check | Do |
+|---|---|
+| `errors` | Follow [High Error Rate](#high-error-rate) for the runs of the new version: add `revision="<namespace>.<agent>.<hash>"` to the queries. The hash is in the name of its pods. |
+| `slowest-runs` | Follow [High Latency](#high-latency) in the same way. |
+| Any, with `Error` instead of `Failed` | Prometheus did not answer. Repair it. The version may be good. |
+| None failed | See [Agent Does Not Get Ready](#agent-does-not-get-ready). |
+
+3. Merge a revert, also when the version is good: Git must say what runs. It takes effect without a canary. To try the version again, merge it again.
+
+## Canary Is Paused
+
+The Rollout is `Paused`. For up to 10 minutes after each step this is normal. If it stays, the reason is `InconclusiveAnalysisRun`: the new pods had too few runs to judge.
+
+1. Look at what they had: `sum by (outcome) (agent_runs_total{revision="<namespace>.<agent>.<hash>"})`.
+2. With a person's approval, go on with `kubectl argo rollouts promote <agent>-agent -n <namespace>`, or merge a revert.
+3. If this agent never has 20 runs in 10 minutes, lower `min-runs` in its `kustomization.yaml`.
+
+## Agent Does Not Get Ready
+
+New pods do not become ready. After 10 minutes the Rollout is `Degraded`; old pods keep serving.
+
+1. `kubectl -n <namespace> describe pod <pod>` shows why it does not start.
+
+| Message | Do |
+|---|---|
+| `secret "<agent>-keys" not found` or `couldn't find key` | Create the Secret or the key. `files/patch.yaml` lists the names. The pod then starts by itself. |
+| `configmap "<agent>-files-…" not found` | It was deleted by hand. The GitOps tool makes the one of the version in Git again, Flux within 10 minutes. For an older version, check out its commit and apply that ConfigMap from the output of `kubectl kustomize deploy/<env>/agents/<agent>`, with a person's approval. |
+| `ErrImagePull` or `ImagePullBackOff` | Check the digest in `environment.yaml`, and whether the cluster may pull the image. |
+| `Insufficient cpu` or `memory` | Add nodes, or lower `resources` in the agent's `kustomization.yaml`. |
+
+2. If the container starts and ends, read its log and see [Does Not Start](#does-not-start).
+3. If there are no pods, the GitOps tool has not applied the agent. The tool says why:
+   - Argo CD: `kubectl -n argocd describe application <namespace>.<agent>`
+   - Flux: `kubectl -n <namespace> describe kustomizations.kustomize.toolkit.fluxcd.io agent-<agent>`, and `root` when there is no such object.
+
+   `not permitted in project` and `forbidden` mean that the agent's folder has an object that agents may not have. Remove it. An `Application` that was refused can take five minutes to go away after its folder is removed.
 
 ## Experiment Job Does Not Finish
 
@@ -139,6 +183,14 @@ For jobs of `lab submit`. `lab jobs` shows the state and its cause, and `lab log
 ## Roll Back
 
 Needs a person's approval.
+
+For an agent deployed with Argo CD or Flux, the steps are the same for both tools:
+
+- *Prompt.* In a clean checkout, run `lab prompt use <agent> <prompt> <old version> --in <env>`, and merge that change. Running pods pick it up, up to three minutes after the tool has applied it.
+- *Anything else, during a canary or after it went back.* Revert the commit in `deploy/<env>/`, and merge it. The old pods are still there and take over at once.
+- *Anything else, after the canary finished.* The same, but the old version is then a new one with its own canary, over 20 minutes. `kubectl argo rollouts promote <agent>-agent -n <namespace> --full` skips it.
+
+For an agent deployed in another way:
 
 - *Prompt.* In a clean checkout, point the label at the old version in the prompt's file, and merge that change. Running pods pick it up.
 - *Anything else.* Revert the commit that changed the agent folder or the image, merge and deploy.

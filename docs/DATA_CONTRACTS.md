@@ -156,6 +156,58 @@ A variant has a `name` and any of `model` (the root agent's), `prompt: { version
 
 In an experiment every prompt, sub-agents' included, stays at the version its `production` label has at the start, or the version the variant sets. Rollouts do not apply.
 
+### `deploy/<env>/`
+
+An environment: where agents run, and what runs there. [The guide](DELIVERY.md) covers its use. `lab validate` without an agent checks every folder in `deploy/` that has an `environment.yaml`.
+
+```text
+deploy/<env>/
+  environment.yaml       written by `lab env new`; edit it, then run `lab env update`
+  platform.yaml          yours
+  tools.yaml, specs/     yours
+  setup/                 written by lab, applied once by the operator
+  base/                  written by lab: what the agents share
+  gitops/                Flux only, written by lab: an entry for each agent
+  agents/<agent>/
+    kustomization.yaml   yours: replicas, CPU and memory, thresholds
+    files/               written by `lab deploy` and `lab prompt use`
+```
+
+The name of an environment follows the rule for agent names.
+
+| Key in `environment.yaml` | Default | Meaning |
+|---|---|---|
+| `gitops` | required | `argo-cd` or `flux` |
+| `repository` | required | URL of the repository, with `https://`, `ssh://` or, for tests, `http://`, and without a password. `git@host:path` is refused, because Flux does not take it. |
+| `branch` | `main` | The branch that is deployed |
+| `path` | `.` | The team folder, relative to the root of the repository. An absolute path and `..` are refused. |
+| `repository_secret` | none | Flux only: the Secret with the credentials for the repository |
+| `namespace` | required | Where the agents run |
+| `image` | required | The runner, `<name>@sha256:<digest>` |
+| `canary` | required | Whether a new version starts with a few pods |
+| `prometheus` | none | URL that Argo Rollouts asks. Required with a canary. |
+| `env` | none | Plain settings. Only `GOOGLE_CLOUD_PROJECT`, `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_PROTOCOL` are allowed, so that no key ends up here. The endpoint is required with a canary; it is an http or https URL without a user name, a password or a query. The protocol may only be `http/protobuf`, the one the runner sends. |
+
+In `deploy/<env>/platform.yaml`, `listen` must be `0.0.0.0:8080`. A prompt file in `deploy/` must have no `rollouts`; a deploy from `agents/` leaves them out.
+
+`files/lab.json` has the version of `lab`, the source (`agents` or an environment), and the SHA-256 of every other file in `files/`.
+
+**What a deploy refuses:** a `fake` model that the agent uses, fallbacks included; files that are not UTF-8, start with a tab, or have a `=` in their path; the characters U+007F to U+009F, U+FFFE and U+FFFF in a file or its name, because Kustomize refuses or changes them; a prompt name too long for a key of a ConfigMap; more than 1,000,000 bytes without the prompts, too many files, or 900 KiB of prompts or more; the [links and hidden files](CLUSTER.md#what-is-sent) that `lab submit` refuses; any link in `deploy/<env>/`, or `deploy/` itself as one; an OpenAPI document outside `deploy/<env>/` or with the name of an agent's file; a folder in `agents/` whose name is no agent name; an agent's folder without its `kustomization.yaml`, `files/`, `lab.json` or a prompt that `lab.json` lists; prompt files edited or added by hand, and with `--from` any file of the source that was edited, added or removed by hand; a prompt version with another text or config than the environment's; a variable that is both a key and a setting, or a key with a name that the platform sets itself, such as `POD_NAME`. A `lab.json` that cannot be read does not stop a deploy, except with `--from` that environment; the deploy then prints the production version of every prompt. A command that is refused changes no file. One that fails while it writes puts the old files back; if it cannot, the message says where they are. Only a `gitops/` that `lab env update` cannot remove after a change to Argo CD leaves the rest updated. `lab validate` also requires `files` in `resources` of an agent's own `kustomization.yaml`, and refuses a second file named `kustomization.yml` or `Kustomization`.
+
+**In the cluster.** The names are fixed:
+
+| Object | Name |
+|---|---|
+| Rollout, Service (port 80), ServiceAccount, PodDisruptionBudget, NetworkPolicy | `<agent>-agent` |
+| AnalysisTemplate | `<agent>-canary` |
+| ConfigMaps | `<agent>-files-<hash>`, `<agent>-prompts` |
+| Secret, made by the operator | `<agent>-keys`: its keys are the variables that the agent's models, fallbacks, tools and `sessions.url_env` name |
+| `AppProject` and `ApplicationSet`, in `argocd` | `agents.<namespace>` |
+| `Application`, in `argocd` | `<namespace>.<agent>` |
+| Flux's `GitRepository`, root and agent `Kustomization`, in the environment's namespace | `agents`, `root`, `agent-<agent>` |
+
+**Exit codes** of `lab env`, `lab deploy` and `lab prompt use`: 0 success, 1 invalid input, 2 failure while writing.
+
 ## 3. Experiment output
 
 Reports go to `.lab/reports`, which Git ignores, or to `--out`:
@@ -248,6 +300,8 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces, metrics and gadk's event rec
 | `agent.requests.shed` | Counter | `agent` |
 | `agent.limit.hits` | Counter | `agent`, `limit` |
 | `gen_ai.client.token.usage` | Histogram, tokens | `agent`, `gen_ai.token.type` (`input`, `output`) |
+
+When the environment variable `AGENT_REVISION` is set, every metric also has the label `revision` with its value. `lab deploy` sets it to `<namespace>.<agent>.<hash of the pods>`, by which a canary tells new pods from old ones.
 
 Only a server records these. Experiments run agents with the same names, and must not raise the alerts of the served ones; their cost is in the run record.
 
