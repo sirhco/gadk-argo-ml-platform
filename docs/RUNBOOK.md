@@ -133,10 +133,12 @@ For a changed limit, model, tool or image that cannot wait for a canary, which t
 An agent deployed in another way has no canary from here: deploy the fix as usual, and check that every old pod is gone. For all others:
 
 1. Run `kubectl argo rollouts get rollout <agent>-agent -n <namespace>`.
-   - `Healthy`, and the last merge to `deploy/<env>/` has arrived: go on.
-   - Anything else, such as `Paused`, `Progressing` or `Degraded`: **Git has a version that is not checked or has failed, and step 6 would give it to every user.** Do [the steps below](#leave-out-a-failed-version) instead of steps 2 and 3.
-2. Make the fix in a clean checkout, and run `lab deploy <agent> <env>`.
-3. Run `git add deploy && git diff --cached deploy/<env>`. If it has more than the fix, `agents/` has changes that were never deployed: undo it, and do [the steps below](#leave-out-a-failed-version).
+   - `Healthy`, and the last merge to `deploy/<env>/` has arrived: go on. It has when the tool shows its commit or a later one: Argo CD as `Synced` in `kubectl -n argocd get application <namespace>.<agent> -o wide`, Flux as `Applied revision` in `kubectl -n <namespace> get kustomizations.kustomize.toolkit.fluxcd.io agent-<agent>`.
+   - Anything else, such as `Paused`, `Progressing` or `Degraded`: **Git has a version that is not checked or has failed, and step 6 would give it to every user.** [Revert it first](#first-revert-the-failed-version).
+2. Make the fix in a new checkout of the main branch, and run `lab deploy <agent> <env>`, also for production: with `--from`, you would get everything that the other environment has.
+3. Run `git add deploy && git diff --cached deploy/<env>`. New prompt versions may stay, because no `production` label moves. Any other change besides the fix was never deployed, or has failed. Take it out:
+   - Copy the deployed file over its source: `git show HEAD:./deploy/<env>/agents/<agent>/files/agent/<file> > agents/<agent>/<file>`. Without `agent/` in the first path, it belongs to `models.yaml`, or to `platform.yaml`, `tools.yaml` or `specs/` in `deploy/<env>/`. Delete the source of a new file. If the fix was in one of them, make it again.
+   - Deploy and look again. Then commit only `deploy/<env>/agents/<agent>/`, so that nobody's work in the sources is undone. Bring the fix to its source in a pull request of its own, or the next deploy loses it.
 4. Merge it, and let the tool look at Git now:
    - Argo CD: `kubectl -n argocd annotate application <namespace>.<agent> argocd.argoproj.io/refresh=normal --overwrite`
    - Flux: `kubectl -n <namespace> annotate gitrepository agents reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite`
@@ -144,61 +146,16 @@ An agent deployed in another way has no canary from here: deploy the fix as usua
 6. Run `kubectl argo rollouts promote <agent>-agent -n <namespace> --full`. It skips every check. **Never run it before step 5:** it could bring out the failed version.
 7. Watch until the new revision is `stable` and no old pod is left. Old pods first finish their runs, for up to `drain_timeout_seconds`. If new pods do not get ready, see [Agent Does Not Get Ready](#agent-does-not-get-ready). Nothing compares the versions now, so watch the errors yourself.
 
-### Leave Out a Failed Version
+### First Revert the Failed Version
 
-If the fix is for the version whose canary is unfinished or went back, nothing is urgent: [stop it](DELIVERY.md#go-on-stop-or-go-back), merge a revert, and deploy the fixed version with a canary.
+If the fix is for the version that failed or is still in its canary, nothing is urgent: [stop it](DELIVERY.md#go-on-stop-or-go-back), merge a revert, and deploy the fixed version with a canary. Otherwise:
 
-Otherwise build the fix on the version that serves now, not on what `agents/`, another environment or the last commit has.
+1. Note the name of the ReplicaSet that `get rollout` marks as `stable`.
+2. Revert the whole pull request that brought the version to `deploy/<env>/`, also when it only changed the image, a setting or the agent's `kustomization.yaml`. Merge that, and let the tool look at Git, as in step 4 above. The old pods are still there, so it takes effect at once. If Git reports a conflict, first revert the later pull requests to that folder, newest first. Other agents that the pull request changed go back too.
+3. Wait until `get rollout` shows `Healthy`, and the ReplicaSet from step 1 is `stable` and has the highest revision. Then the revert has arrived. Anything else means that another version is in between, such as an earlier one that failed too: start again with step 1 above.
+4. Go on with step 2 above, on the main branch as it is now.
 
-1. Make a separate checkout, and go to the team folder in it, the one with `models.yaml`:
-
-   ```bash
-   git fetch origin && git worktree add -b urgent-fix ../urgent-fix origin/main
-   ```
-
-2. Set `ns`, `env` and `agent`, and find the commit whose files and image the `stable` pods have:
-
-   ```bash
-   ns=<namespace> env=<env> agent=<agent>
-   rs=$agent-agent-$(kubectl -n $ns get rollout $agent-agent -o jsonpath='{.status.stableRS}')
-   files=$(kubectl -n $ns get replicaset $rs -o jsonpath='{.spec.template.spec.volumes[0].projected.sources[0].configMap.name}')
-   image=$(kubectl -n $ns get replicaset $rs -o jsonpath='{.spec.template.spec.containers[0].image}')
-   stable= old=$(mktemp -d)
-   for c in $(git log --format=%h -- deploy/$env); do
-     rm -rf "$old/deploy"; git archive $c deploy/$env | tar -x -C "$old"
-     all=$(kubectl kustomize "$old/deploy/$env/agents/$agent" 2>/dev/null)
-     if grep -qF "name: ${files:-none}" <<<"$all" && grep -qF "image: ${image:-none}" <<<"$all"; then stable=$c
-     elif [ -n "$stable" ]; then break; fi
-   done
-   echo "stable: $stable"
-   ```
-
-   If it finds none, stop here: revert the failed version, and give the fix a canary.
-3. Take the agent from that commit. This changes `agents/` only in this checkout:
-
-   ```bash
-   rm -rf "$old/deploy" agents/$agent && git archive $stable deploy/$env | tar -x -C "$old"
-   cp -R "$old/deploy/$env/agents/$agent/files/agent" agents/$agent
-   cp "$old/deploy/$env/agents/$agent/files/models.yaml" models.yaml
-   ```
-
-4. Look for the failed version in the environment's own files:
-
-   ```bash
-   git diff $stable -- deploy/$env/*.yaml deploy/$env/specs deploy/$env/agents/$agent/kustomization.yaml
-   ```
-
-   Take back what belongs to it with `git restore --source $stable -- <file>`. After `environment.yaml`, run `lab env update $env`: the image and the settings change for every agent there.
-5. Make the fix in `agents/$agent`, `models.yaml` or the environment's files, and run `lab deploy $agent $env`, without `--from`.
-6. Compare with the version that serves now:
-
-   ```bash
-   git add deploy && git diff --cached $stable -- deploy/$env/*.yaml deploy/$env/base deploy/$env/specs deploy/$env/agents/$agent
-   ```
-
-   Only the fix, `lab.json` and prompts may differ. Prompts have no canary, so users have them already, and their `production` labels stay as they are.
-7. Commit only `deploy/`, open a pull request, and go on with step 4 above.
-8. Afterwards make the same fix in `agents/`, and take the failed version out there and in the environment it came from. Until then the next deploy brings it back, and loses the fix.
+If that pull request also moved a `production` label, users get the old prompt back. Bring the new one out again after the fix, as usual. If the revert also removed it from `agents/`, save it again first.
 
 ## Canary Went Back
 
