@@ -51,12 +51,7 @@ pub async fn new_agent(cwd: &Path, team_root: Option<&Path>, agent: &str) -> Res
     }
     let agents = cwd.join("agents");
     let dir = agents.join(agent);
-    if exists(&agents) && !is_inside(&agents, cwd)? {
-        return Err(Error::Setup(format!(
-            "{} leads out of this folder",
-            agents.display()
-        )));
-    }
+    check_inside(&agents, cwd)?;
     if exists(&dir) {
         return Err(Error::Setup(format!("{} already exists", dir.display())));
     }
@@ -199,9 +194,14 @@ fn exists(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
 }
 
-fn is_inside(path: &Path, dir: &Path) -> Result<bool, Error> {
+/// Refuses a link at `path` that leads out of the team folder `root`.
+pub fn check_inside(path: &Path, root: &Path) -> Result<(), Error> {
     let real = |p: &Path| p.canonicalize().map_err(|e| Problem::new(p, e));
-    Ok(real(path)?.starts_with(real(dir)?))
+    if exists(path) && !real(path)?.starts_with(real(root)?) {
+        let path = path.display();
+        return Err(Error::Setup(format!("{path} leads out of the team folder")));
+    }
+    Ok(())
 }
 
 fn failed(path: &Path, e: &std::io::Error) -> Error {

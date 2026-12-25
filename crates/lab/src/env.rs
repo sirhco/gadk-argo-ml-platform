@@ -10,9 +10,9 @@ use runtime::config::{EnvironmentFile, GitopsTool, ToolEntry, ToolsFile, parse_y
 use runtime::tools::check_specs;
 use runtime::{Error, Problem};
 
-use crate::new::check_agent_name;
+use crate::new::{check_agent_name, check_inside};
 use crate::render::{self, Files};
-use crate::stage::{Staged, put_in_place, read_folder};
+use crate::stage::{Staged, put_in_place, read_folder, replace_file, with};
 
 const PLATFORM: &str = include_str!("../templates/deploy/platform.yaml");
 
@@ -137,7 +137,9 @@ impl NewEnvironment {
 /// Creates `deploy/<env>/`, or leaves nothing.
 pub fn new_environment(root: &Path, new: &NewEnvironment) -> Result<(), Error> {
     check_name(&new.name)?;
-    let dir = root.join("deploy").join(&new.name);
+    let deploy = root.join("deploy");
+    check_inside(&deploy, root)?;
+    let dir = deploy.join(&new.name);
     if dir.symlink_metadata().is_ok() {
         return Err(Error::Setup(format!("{} already exists", dir.display())));
     }
@@ -200,13 +202,17 @@ fn team_files(root: &Path) -> Result<Files, Error> {
         let content = read(&root.join(spec))?;
         let name = spec.file_name().and_then(|n| n.to_str());
         let name = name.ok_or_else(|| Problem::new(&path, "spec: must be UTF-8"))?;
-        // Two documents can have the same name.
+        // Two documents can have the same name, also on a disk that ignores its case.
+        let is_free = |place: &String| {
+            let mut others = out.iter().filter(|(p, c)| *p != place || **c != content);
+            others.all(|(p, _)| p.to_lowercase() != place.to_lowercase())
+        };
         let place = (1..)
             .map(|i| match i {
                 1 => format!("specs/{name}"),
                 i => format!("specs/{i}-{name}"),
             })
-            .find(|place| out.get(place).is_none_or(|c| *c == content))
+            .find(is_free)
             .unwrap_or_default();
         moved.insert(spec.to_string_lossy().into_owned(), place.clone());
         out.insert(place, content);
@@ -288,17 +294,11 @@ pub fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), Error>
         staged.push(Staged::write(&env.dir.join(folder), files)?);
     }
     if let Some((_, new)) = &text {
-        std::fs::write(&path, new).map_err(|e| Problem::new(&path, e))?;
+        replace_file(&path, new)?;
     }
     if let Err(e) = put_in_place(staged) {
-        if let Some((old, _)) = text {
-            std::fs::write(&path, old).map_err(|e| Problem::new(&path, e))?;
-        }
-        return Err(e);
-    }
-    let gitops = env.dir.join("gitops");
-    if env.file.gitops == GitopsTool::ArgoCd && gitops.is_dir() {
-        std::fs::remove_dir_all(&gitops).map_err(|e| Problem::new(&gitops, e))?;
+        let undone = text.map_or(Ok(()), |(old, _)| replace_file(&path, &old));
+        return Err(with(e, undone));
     }
     print_result(format_args!("updated {}", env.dir.display()))?;
     if is_new_setup {
@@ -315,6 +315,11 @@ pub fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), Error>
             "warning: `path` changed; Argo CD deletes every agent of this environment if {} does not match their folders in the repository when setup/ is applied",
             render::agents_pattern(&env)
         ));
+    }
+    // Last, because the next run would not say again what has changed.
+    let gitops = env.dir.join("gitops");
+    if env.file.gitops == GitopsTool::ArgoCd && gitops.is_dir() {
+        std::fs::remove_dir_all(&gitops).map_err(|e| Problem::new(&gitops, e))?;
     }
     Ok(())
 }

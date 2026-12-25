@@ -1,5 +1,6 @@
 //! Reads whole folders, and puts new contents of folders in place all at once or changes nothing.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use runtime::inputs::folder_files;
@@ -16,6 +17,23 @@ pub fn read_folder(dir: &Path) -> Result<Files, Error> {
         out.insert(name.trim_start_matches('/').to_owned(), content);
     }
     Ok(out)
+}
+
+/// Replaces the contents of a file at once or not at all. A link stays, and so do the permissions.
+pub fn replace_file(path: &Path, text: &str) -> Result<(), Error> {
+    let replace = || {
+        let real = path.canonicalize()?;
+        // Fails for a file that may not be written, which a rename would replace.
+        let old = std::fs::File::options().write(true).open(&real)?;
+        let dir = real.parent().unwrap_or(&real);
+        let mut new = tempfile::Builder::new().prefix(".lab-").tempfile_in(dir)?;
+        new.write_all(text.as_bytes())?;
+        new.as_file()
+            .set_permissions(old.metadata()?.permissions())?;
+        new.persist(&real)?;
+        Ok(())
+    };
+    replace().map_err(|e| failed(path, &e))
 }
 
 /// New contents for the folder `target`, in a folder beside it until [`put_in_place`].
@@ -74,29 +92,39 @@ impl Staged {
         }
         std::fs::rename(self.path(), &self.target).map_err(|e| {
             let e = failed(&self.target, &e);
-            self.restore().err().unwrap_or(e)
+            with(e, self.restore())
         })
     }
 
     fn undo(&mut self) -> Result<(), Error> {
-        let removed = std::fs::rename(&self.target, self.path());
-        removed.map_err(|e| failed(&self.target, &e))?;
+        std::fs::rename(&self.target, self.path()).map_err(|e| self.not_restored(&e))?;
         self.restore()
     }
 
     fn restore(&mut self) -> Result<(), Error> {
-        let old = self.inside("old");
-        if !old.exists() {
+        if !self.has_old() {
             return Ok(());
         }
-        std::fs::rename(&old, &self.target).map_err(|e| {
-            // The only copy.
-            if let Some(work) = &mut self.work {
-                work.disable_cleanup(true);
-            }
-            let (target, old) = (self.target.display(), old.display());
-            Error::Runtime(format!("{target}: {e}; its old contents are in {old}"))
-        })
+        std::fs::rename(self.inside("old"), &self.target).map_err(|e| self.not_restored(&e))
+    }
+
+    /// Also for a link that leads nowhere from there.
+    fn has_old(&self) -> bool {
+        self.inside("old").symlink_metadata().is_ok()
+    }
+
+    /// Keeps the old contents where they are: it is the only copy.
+    fn not_restored(&mut self, e: &std::io::Error) -> Error {
+        let target = self.target.display();
+        if !self.has_old() {
+            return Error::Runtime(format!("{target}: {e}; it is new and was not removed"));
+        }
+        let old = self.inside("old");
+        if let Some(work) = &mut self.work {
+            work.disable_cleanup(true);
+        }
+        let old = old.display();
+        Error::Runtime(format!("{target}: {e}; its old contents are in {old}"))
     }
 }
 
@@ -110,17 +138,27 @@ impl Drop for Staged {
     }
 }
 
-/// Replaces every target by its new contents. When one cannot be replaced, all stay as they were.
+/// Replaces every target by its new contents. When one cannot be replaced, all stay as they were;
+/// the error names those that could not be put back, and where their old contents are.
 pub fn put_in_place(mut all: Vec<Staged>) -> Result<(), Error> {
     for i in 0..all.len() {
         if let Err(e) = all[i].swap() {
-            for done in all[..i].iter_mut().rev() {
-                done.undo()?;
-            }
-            return Err(e);
+            return Err(undo_all(&mut all[..i], e));
         }
     }
     Ok(())
+}
+
+fn undo_all(done: &mut [Staged], e: Error) -> Error {
+    done.iter_mut().rev().fold(e, |e, one| with(e, one.undo()))
+}
+
+/// `e`, and what went wrong while its effects were undone.
+pub fn with(e: Error, undone: Result<(), Error>) -> Error {
+    match undone {
+        Ok(()) => e,
+        Err(more) => Error::Runtime(format!("{e}\n{more}")),
+    }
 }
 
 fn failed(path: &Path, e: &std::io::Error) -> Error {
@@ -155,5 +193,53 @@ mod tests {
         put_in_place(stage("new")).unwrap();
         assert_eq!([read("first"), read("second")], ["new", "new"]);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_leaves_links_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        // Neither leads anywhere from the folder where the old contents wait.
+        let links = [("a", "shared"), ("b", "nowhere")];
+        std::fs::create_dir(dir.path().join("shared")).unwrap();
+        for (name, to) in links {
+            std::os::unix::fs::symlink(to, dir.path().join(name)).unwrap();
+        }
+        let staged = links.map(|(n, _)| Staged::write(&dir.path().join(n), &files("new")).unwrap());
+        // The first is undone after its swap, the second in its swap.
+        std::fs::remove_dir_all(staged[1].path()).unwrap();
+        assert!(put_in_place(staged.into()).is_err());
+        for (name, to) in links {
+            let link = std::fs::read_link(dir.path().join(name));
+            assert_eq!(link.ok(), Some(to.into()), "{name}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn old_contents_that_cannot_be_put_back_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["first", "second", "third"];
+        let stage = |text: &str| names.map(|n| Staged::write(&dir.path().join(n), &files(text)));
+        let old = stage("old").into_iter().collect::<Result<_, _>>();
+        put_in_place(old.unwrap()).unwrap();
+        let mut staged = stage("new").map(Result::unwrap);
+        for one in &mut staged {
+            one.swap().unwrap();
+        }
+        // In the way of the new contents when they are taken back.
+        for one in &staged[1..] {
+            std::fs::create_dir_all(one.path().join("x")).unwrap();
+        }
+        let kept = [1, 2].map(|i: usize| staged[i].inside("old"));
+        let e = undo_all(&mut staged, Error::Runtime("the cause".to_owned())).to_string();
+        drop(staged);
+        assert!(e.contains("the cause"), "{e}");
+        for old in kept {
+            assert!(e.contains(old.to_str().unwrap()), "{e}");
+            assert_eq!(std::fs::read_to_string(old.join("a/b")).unwrap(), "old");
+        }
+        let first = dir.path().join("first/a/b");
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "old");
     }
 }

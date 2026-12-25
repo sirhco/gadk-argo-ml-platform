@@ -237,3 +237,123 @@ fn a_new_environment_is_whole_or_absent() {
     new_env(p, "other", "argo-cd", &["--no-canary"]);
     assert!(read(p, "deploy/other/platform.yaml").contains("SESSION_DATABASE_URL"));
 }
+
+#[test]
+fn documents_whose_names_differ_only_in_case_stay_apart() {
+    let dir = team();
+    let p = dir.path();
+    let orders = read(p, "documents/orders.yaml");
+    write(p, "other/Orders.yaml", &format!("{orders}# other\n"));
+    write(
+        p,
+        "tools.yaml",
+        "tools:\n  a: {type: openapi, spec: documents/orders.yaml, endpoints: {live: 'https://a.example'}}\n  b: {type: openapi, spec: other/Orders.yaml, endpoints: {live: 'https://b.example'}}\n",
+    );
+    new_env(p, "staging", "flux", &["--no-canary"]);
+    let tools: Value = serde_saphyr::from_str(&read(p, "deploy/staging/tools.yaml")).unwrap();
+    let spec = |tool: &str| tools["tools"][tool]["spec"].as_str().unwrap().to_owned();
+    let (a, b) = (spec("a"), spec("b"));
+    assert_ne!(a.to_lowercase(), b.to_lowercase());
+    assert!(!read(p, &format!("deploy/staging/{a}")).contains("# other"));
+    assert!(read(p, &format!("deploy/staging/{b}")).contains("# other"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_environment_does_not_follow_a_link_out_of_the_team_folder() {
+    let dir = team();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("deploy")).unwrap();
+    let args = "env new staging --gitops flux --repository https://git.example/a --no-canary";
+    let args: Vec<&str> = args.split(' ').chain(["--image", IMAGE]).collect();
+    let (code, _, err) = lab(dir.path(), &args);
+    assert!(code == 1 && err.contains("leads out of"), "{code}: {err}");
+    assert_eq!(tree(outside.path()), BTreeMap::new());
+}
+
+/// Another image than [`IMAGE`].
+#[cfg(unix)]
+fn other_image() -> String {
+    IMAGE.replace('1', "2")
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_that_cannot_write_changes_nothing() {
+    let dir = team();
+    let p = dir.path();
+    new_env(p, "staging", "flux", &["--no-canary"]);
+    // Only this file is larger than the limit.
+    let path = "deploy/staging/environment.yaml";
+    let text = read(p, path) + &"# A long comment.\n".repeat(10_000);
+    write(p, path, &text);
+    let before = tree(p);
+    // The unit of the limit is 512 or 1024 bytes. Without the trap, the signal ends `lab`.
+    let out = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$@\""])
+        .args([env!("CARGO_BIN_EXE_lab"), "env", "update", "staging"])
+        .args(["--image", &other_image()])
+        .current_dir(p)
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        !out.status.success() && err.contains("environment.yaml"),
+        "{err}"
+    );
+    assert!(tree(p) == before, "files changed: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_image_keeps_the_link_and_the_permissions_of_the_file() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let dir = team();
+    let p = dir.path();
+    new_env(p, "staging", "flux", &["--no-canary"]);
+    let (link, real) = (p.join("deploy/staging/environment.yaml"), p.join("shared"));
+    std::fs::rename(&link, &real).unwrap();
+    symlink("../../shared", &link).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let image = other_image();
+    ok(p, &["env", "update", "staging", "--image", &image]);
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        Path::new("../../shared")
+    );
+    assert!(read(p, "shared").contains(&image));
+    let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_that_cannot_remove_gitops_still_says_what_to_do() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = team();
+    let p = dir.path();
+    new_env(p, "staging", "argo-cd", &["--no-canary"]);
+    edit(
+        p,
+        "deploy/staging/environment.yaml",
+        "path: \".\"",
+        "path: other",
+    );
+    // As a switch from Flux leaves it.
+    write(p, "deploy/staging/gitops/locked/file", "");
+    let locked = p.join("deploy/staging/gitops/locked");
+    let set = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+    set(0o500).unwrap();
+    // Root can write there all the same.
+    let is_root = std::fs::write(locked.join("probe"), "").is_ok();
+    let (code, out, err) = lab(p, &["env", "update", "staging"]);
+    if is_root {
+        return;
+    }
+    set(0o700).unwrap();
+    assert!(code != 0 && err.contains("gitops"), "{code}: {err}");
+    assert!(out.contains("setup/ changed"), "{out}{err}");
+    assert!(err.contains("`path` changed"), "{err}");
+}
