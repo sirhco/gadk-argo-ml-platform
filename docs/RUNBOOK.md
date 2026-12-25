@@ -83,8 +83,8 @@ Every run slot is in use, so new runs get 503 with `Retry-After`. This protects 
 - *More input tokens per run.* Long conversations, a longer prompt or larger tool results.
 - *More output tokens per run.* A prompt or model change. [Roll back](#roll-back) if it was not intended.
 - *Spending must stop now.* Each step needs a person's approval.
-  1. Revoke the model's key at the provider or, for Vertex AI, remove the role of the agent's service account, which can take some minutes. New model calls then fail, without a `fallback`, for every agent that uses the same access. This needs no deploy, and no GitOps tool undoes it, because neither is in Git.
-  2. Lower `max_total_tokens`, `max_model_calls` and `max_concurrent_runs` in `deploy.yaml`, and set `max_live_sessions` to 0, because the other limits do not bound live sessions. Bring this out as an [urgent fix](#urgent-fixes): a canary would keep the old limits for 20 minutes, and go back when runs reach the new ones, which counts as errors.
+  1. Revoke the model's key at the provider or, for Vertex AI, remove the role of the agent's service account, which can take some minutes. New model calls then fail, without a `fallback`, for everything that uses the same access: other agents and environments, experiments, and programs outside the platform. A live session that is already open may go on until its pod is replaced. This needs no deploy, and no GitOps tool undoes it, because neither is in Git.
+  2. Lower `max_total_tokens`, `max_model_calls` and `max_concurrent_runs` in `deploy.yaml`, and set `max_live_sessions` to 0, because the other limits do not bound live sessions. Bring this out as an [urgent fix](#urgent-fixes), from its step 1: a canary would keep the old limits for 20 minutes, and go back when runs reach the new ones, which counts as errors.
   3. When no pod has the old limits any more, give the access back. A new key needs [a restart](#rotate-a-secret).
 
   If users must not be cut off, start with step 2.
@@ -128,19 +128,77 @@ The runner prints the reason to stderr and exits 1.
 
 ## Urgent Fixes
 
-For a changed limit, model, tool or image that cannot wait. Needs a person's approval. A prompt has no canary: see [Roll Back](#roll-back).
+For a changed limit, model, tool or image that cannot wait for a canary, which takes 20 minutes and can pause or go back. Needs a person's approval. A prompt has no canary: see [Roll Back](#roll-back). These steps follow from the source of Argo Rollouts 1.11.0 and have not been tried on a cluster.
 
-In an environment with a canary, one of four pods gets the fix for 10 minutes, and half of them for 10 more. With few runs it then pauses, and with errors it goes back to the version without the fix. So:
+An agent deployed in another way has no canary from here: deploy the fix as usual, and check that every old pod is gone. For all others:
 
-1. Deploy only the fix, and merge it. `lab deploy <agent> <env>` brings everything that changed in `agents/`: look in the diff of `files/` for anything else.
-2. Let the tool look at Git now:
+1. Run `kubectl argo rollouts get rollout <agent>-agent -n <namespace>`.
+   - `Healthy`, and the last merge to `deploy/<env>/` has arrived: go on.
+   - Anything else, such as `Paused`, `Progressing` or `Degraded`: **Git has a version that is not checked or has failed, and step 6 would give it to every user.** Do [the steps below](#leave-out-a-failed-version) instead of steps 2 and 3.
+2. Make the fix in a clean checkout, and run `lab deploy <agent> <env>`.
+3. Run `git add deploy && git diff --cached deploy/<env>`. If it has more than the fix, `agents/` has changes that were never deployed: undo it, and do [the steps below](#leave-out-a-failed-version).
+4. Merge it, and let the tool look at Git now:
    - Argo CD: `kubectl -n argocd annotate application <namespace>.<agent> argocd.argoproj.io/refresh=normal --overwrite`
    - Flux: `kubectl -n <namespace> annotate gitrepository agents reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite`
-3. Wait until `kubectl argo rollouts get rollout <agent>-agent -n <namespace>` shows the fix as `canary`: a higher revision than before the merge. Run the next command too early, and it brings out the version of an earlier canary that is unfinished or went back; without one it does nothing. It reports success either way.
-4. `kubectl argo rollouts promote <agent>-agent -n <namespace> --full`. It ends a check that is running and skips the others, so none can stop the fix. It also works when the canary is paused or went back.
-5. Watch `get rollout` until the new revision is `stable` and no old pod is left. Old pods go one after the other as new ones get ready, and first finish their runs, for up to `drain_timeout_seconds`. If new pods do not get ready, see [Agent Does Not Get Ready](#agent-does-not-get-ready). Nothing compares the versions now, so watch the errors yourself.
+5. Wait until the command of step 1 shows a higher revision than before. In an environment without a canary, go on with step 7.
+6. Run `kubectl argo rollouts promote <agent>-agent -n <namespace> --full`. It skips every check. **Never run it before step 5:** it could bring out the failed version.
+7. Watch until the new revision is `stable` and no old pod is left. Old pods first finish their runs, for up to `drain_timeout_seconds`. If new pods do not get ready, see [Agent Does Not Get Ready](#agent-does-not-get-ready). Nothing compares the versions now, so watch the errors yourself.
 
-In an environment without a canary, steps 1, 2 and 5 are enough. An agent deployed in another way has no canary from here: deploy the fix as usual, and check that every old pod is gone.
+### Leave Out a Failed Version
+
+If the fix is for the version whose canary is unfinished or went back, nothing is urgent: [stop it](DELIVERY.md#go-on-stop-or-go-back), merge a revert, and deploy the fixed version with a canary.
+
+Otherwise build the fix on the version that serves now, not on what `agents/`, another environment or the last commit has.
+
+1. Make a separate checkout, and go to the team folder in it, the one with `models.yaml`:
+
+   ```bash
+   git fetch origin && git worktree add -b urgent-fix ../urgent-fix origin/main
+   ```
+
+2. Set `ns`, `env` and `agent`, and find the commit whose files and image the `stable` pods have:
+
+   ```bash
+   ns=<namespace> env=<env> agent=<agent>
+   rs=$agent-agent-$(kubectl -n $ns get rollout $agent-agent -o jsonpath='{.status.stableRS}')
+   files=$(kubectl -n $ns get replicaset $rs -o jsonpath='{.spec.template.spec.volumes[0].projected.sources[0].configMap.name}')
+   image=$(kubectl -n $ns get replicaset $rs -o jsonpath='{.spec.template.spec.containers[0].image}')
+   stable= old=$(mktemp -d)
+   for c in $(git log --format=%h -- deploy/$env); do
+     rm -rf "$old/deploy"; git archive $c deploy/$env | tar -x -C "$old"
+     all=$(kubectl kustomize "$old/deploy/$env/agents/$agent" 2>/dev/null)
+     if grep -qF "name: ${files:-none}" <<<"$all" && grep -qF "image: ${image:-none}" <<<"$all"; then stable=$c
+     elif [ -n "$stable" ]; then break; fi
+   done
+   echo "stable: $stable"
+   ```
+
+   If it finds none, stop here: revert the failed version, and give the fix a canary.
+3. Take the agent from that commit. This changes `agents/` only in this checkout:
+
+   ```bash
+   rm -rf "$old/deploy" agents/$agent && git archive $stable deploy/$env | tar -x -C "$old"
+   cp -R "$old/deploy/$env/agents/$agent/files/agent" agents/$agent
+   cp "$old/deploy/$env/agents/$agent/files/models.yaml" models.yaml
+   ```
+
+4. Look for the failed version in the environment's own files:
+
+   ```bash
+   git diff $stable -- deploy/$env/*.yaml deploy/$env/specs deploy/$env/agents/$agent/kustomization.yaml
+   ```
+
+   Take back what belongs to it with `git restore --source $stable -- <file>`. After `environment.yaml`, run `lab env update $env`: the image and the settings change for every agent there.
+5. Make the fix in `agents/$agent`, `models.yaml` or the environment's files, and run `lab deploy $agent $env`, without `--from`.
+6. Compare with the version that serves now:
+
+   ```bash
+   git add deploy && git diff --cached $stable -- deploy/$env/*.yaml deploy/$env/base deploy/$env/specs deploy/$env/agents/$agent
+   ```
+
+   Only the fix, `lab.json` and prompts may differ. Prompts have no canary, so users have them already, and their `production` labels stay as they are.
+7. Commit only `deploy/`, open a pull request, and go on with step 4 above.
+8. Afterwards make the same fix in `agents/`, and take the failed version out there and in the environment it came from. Until then the next deploy brings it back, and loses the fix.
 
 ## Canary Went Back
 
@@ -218,7 +276,7 @@ For an agent deployed with Argo CD or Flux, the steps are the same for both tool
 
 - *Prompt.* In a clean checkout, run `lab prompt use <agent> <prompt> <old version> --in <env>`, and merge that change. Running pods pick it up, up to three minutes after the tool has applied it.
 - *Anything else, during a canary or after it went back.* Revert the commit in `deploy/<env>/`, and merge it. The old pods are still there and take over at once.
-- *Anything else, after the canary finished.* The same, but the old version is then a new one with its own canary, over 20 minutes. To skip it, go on from step 2 of [Urgent Fixes](#urgent-fixes).
+- *Anything else, after the canary finished.* The same, but the old version is then a new one with its own canary, over 20 minutes. To skip it, merge the revert and go on from step 4 of [Urgent Fixes](#urgent-fixes), but only when step 1 there showed `Healthy` before the merge.
 
 For an agent deployed in another way:
 

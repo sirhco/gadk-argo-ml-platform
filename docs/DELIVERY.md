@@ -96,6 +96,8 @@ Nothing in `deploy/<env>/` may be a link. Argo CD and Flux do not follow links i
 
 The first deploy also writes `deploy/staging/agents/my-bot/kustomization.yaml`. It is yours: change the replicas, CPU, memory and the thresholds of the canary there. No command changes it again.
 
+After the first deploy, send the agent a message and wait two minutes. Then `count(agent_run_duration_seconds_bucket{revision=~"<namespace>[.]<agent>[.].*"})` must return a value in Prometheus, and `agent_runs_total` in its place too. Without the first, no canary notices a slower version.
+
 **To production**, bring what staging has, not what `agents/` has now:
 
 ```bash
