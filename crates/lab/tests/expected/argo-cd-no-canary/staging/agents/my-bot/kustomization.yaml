@@ -1,0 +1,12 @@
+# Yours: `lab` writes this file with the first deploy and never changes it. To change a value,
+# remove the `# ` before its lines and before those above it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [files]
+# patches:
+#   - target: { kind: Rollout }
+#     patch: |
+#       - { op: replace, path: /spec/replicas, value: 3 }
+#       - op: replace
+#         path: /spec/template/spec/containers/0/resources
+#         value: { requests: { cpu: 250m, memory: 256Mi }, limits: { memory: 512Mi } }

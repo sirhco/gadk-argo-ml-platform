@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::env::{Environment, shared};
 use crate::files::{check_size, from_inside, places};
 use crate::prompt::{self, Merged};
-use crate::render::{self, Files, OWN_VARIABLES, prompt_key};
+use crate::render::{self, Files, OWN_VARIABLES, PROMPTS, prompt_key};
 use crate::stage::{Staged, put_in_place, read_folder};
 
 /// What `lab` knows about an agent's `files/`, which holds this file.
@@ -311,6 +311,13 @@ fn check_variables(env: &Environment, keys: &BTreeSet<String>) -> Result<(), Err
     Err(Error::Setup(twice.join("\n")))
 }
 
+/// The files that pods mount, out of everything in `files/`.
+pub fn mounted(all: &Files) -> Files {
+    let mut files = all.clone();
+    files.retain(|place, _| !GENERATED.contains(&place.as_str()));
+    files
+}
+
 /// Compares an agent's `files/` in `dir` with their checksums.
 pub fn check_sums(dir: &Path, files: &Files) -> Problems {
     let mut problems = Problems::default();
@@ -318,11 +325,18 @@ pub fn check_sums(dir: &Path, files: &Files) -> Problems {
     let Some(record) = problems.check(read_record(&path, files)) else {
         return problems;
     };
-    let again = "was changed by hand; deploy the agent again, or get the file back from Git";
+    // A deploy keeps what is in the prompt files, or fails because of it.
+    let fix = |place: &str| match place.starts_with(PROMPTS) {
+        true => "get the file back from Git, and move its production label with `lab prompt use`",
+        false => "deploy the agent again, or get the file back from Git",
+    };
     for (place, content) in files.iter().filter(|(place, _)| *place != RECORD) {
         match record.files.get(place) {
             Some(sum) if *sum == sha256(content) => {}
-            Some(_) => problems.push(dir.join(place), again),
+            Some(_) => {
+                let why = format!("was changed by hand; {}", fix(place));
+                problems.push(dir.join(place), why);
+            }
             None => problems.push(dir.join(place), "is not from `lab deploy`; remove it"),
         }
     }
@@ -335,7 +349,10 @@ pub fn check_sums(dir: &Path, files: &Files) -> Problems {
 fn read_record(path: &Path, files: &Files) -> Result<Record, Problem> {
     let content = files.get(RECORD);
     let content = content.ok_or_else(|| Problem::new(path, "is missing; get it back from Git"))?;
-    serde_json::from_slice(content).map_err(|e| Problem::new(path, e))
+    serde_json::from_slice(content).map_err(|e| {
+        let why = format!("{e}; deploy the agent again, or get the file back from Git");
+        Problem::new(path, why)
+    })
 }
 
 /// Stores the checksum of new contents for `place` in the record of `files`.

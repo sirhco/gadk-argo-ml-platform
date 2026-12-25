@@ -1,0 +1,13 @@
+# Written by `lab`. Where a Rollout names other objects, so that Kustomize renames both.
+nameReference:
+  - kind: ConfigMap
+    version: v1
+    fieldSpecs:
+      - { kind: Rollout, path: spec/template/spec/volumes/projected/sources/configMap/name }
+  - kind: ServiceAccount
+    version: v1
+    fieldSpecs:
+      - { kind: Rollout, path: spec/template/spec/serviceAccountName }
+  - kind: AnalysisTemplate
+    fieldSpecs:
+      - { kind: Rollout, path: spec/strategy/canary/steps/analysis/templates/templateName }

@@ -302,7 +302,7 @@ fn replace_values(text: &str, key: &str, new: &BTreeMap<String, String>) -> Stri
 }
 
 /// Writes `base/`, `setup/` and `gitops/` again, with another image when there is one.
-pub fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), Error> {
+pub async fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), Error> {
     let mut env = Environment::load(root, name)?;
     let path = env.dir.join("environment.yaml");
     let mut staged = Vec::new();
@@ -355,6 +355,13 @@ pub fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), Error>
             "warning: `path` changed; Argo CD deletes every agent of this environment if {} does not match their folders in the repository when setup/ is applied",
             render::agents_pattern(&env)
         ));
+    }
+    for agent in &agents {
+        if crate::check::is_outdated(&env, agent).await {
+            print_result(format_args!(
+                "{agent} needs a new deploy to fit these settings: lab deploy {agent} {name} --from {name}"
+            ))?;
+        }
     }
     // Last, because the next run would not say again what has changed.
     let gitops = env.dir.join("gitops");

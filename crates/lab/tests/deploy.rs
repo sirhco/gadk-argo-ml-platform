@@ -2,7 +2,7 @@
 //! `kubectl kustomize`, which contacts nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -171,6 +171,16 @@ fn deployed() -> tempfile::TempDir {
     dir
 }
 
+/// The same with two versions of the prompt `main`, 1 in production.
+fn with_two_versions() -> tempfile::TempDir {
+    let dir = deployed();
+    let p = dir.path();
+    let two = prompt("main", &["One.", "Two."]);
+    write(p, "agents/my-bot/prompts/main.yaml", &two);
+    ok(p, &["deploy", "my-bot", "staging"]);
+    dir
+}
+
 const FILES: &str = "deploy/staging/agents/my-bot/files";
 
 /// The objects of a Kustomize folder by kind and name; `None` without kubectl on a laptop.
@@ -205,6 +215,52 @@ fn render(dir: &Path) -> Option<BTreeMap<String, Value>> {
 
 fn rollout(dir: &Path) -> Option<Value> {
     render(&dir.join("deploy/staging/agents/my-bot"))?.remove("Rollout/my-bot-agent")
+}
+
+/// The files are compared with those in `tests/expected/`. To write them again after a change, set
+/// `UPDATE_EXPECTED=1`, and read the difference.
+#[test]
+fn the_written_files_are_the_stored_ones() {
+    let expected = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/expected");
+    for (name, tool, more) in [
+        ("argo-cd", "argo-cd", &CANARY[..]),
+        (
+            "flux",
+            "flux",
+            &[&CANARY[..], &["--path", "./examples/team/"]].concat(),
+        ),
+        ("flux-no-canary", "flux", &["--no-canary"]),
+        (
+            "argo-cd-no-canary",
+            "argo-cd",
+            &["--no-canary", "--path", "a/b", "--branch", "live"],
+        ),
+    ] {
+        let dir = team();
+        let p = dir.path();
+        new_env(p, "staging", tool, more);
+        ok(p, &["deploy", "my-bot", "staging"]);
+        let got = tree(&p.join("deploy"));
+        let want = expected.join(name);
+        if std::env::var_os("UPDATE_EXPECTED").is_some() {
+            let _ = std::fs::remove_dir_all(&want);
+            got.iter().for_each(|(path, text)| write(&want, path, text));
+        }
+        let stored = tree(&want);
+        for path in got.keys().chain(stored.keys()) {
+            // It has the version of `lab`.
+            if !path.ends_with("lab.json") {
+                assert_eq!(got.get(path), stored.get(path), "{name}: {path}");
+            }
+        }
+        assert_eq!(ok(p, &["validate"]), "my-bot: ok\ndeploy/staging: ok\n");
+        for folder in ["setup", "agents/my-bot", "gitops"] {
+            let folder = p.join("deploy/staging").join(folder);
+            if folder.exists() {
+                render(&folder);
+            }
+        }
+    }
 }
 
 #[test]
@@ -961,6 +1017,337 @@ fn accepted_text_reaches_the_pod_byte_for_byte() {
 }
 
 #[test]
+fn validate_names_what_was_changed_by_hand() {
+    let dir = deployed();
+    let p = dir.path();
+    // Not an environment.
+    write(
+        p,
+        "deploy/experiments/kustomization.yaml",
+        "resources: []\n",
+    );
+    ok(p, &["validate"]);
+    write(p, "deploy/Bad/environment.yaml", "gitops: flux\n");
+    write(p, "agents/bad/agent.yaml", "nope: 1\n");
+    let (code, _, err) = lab(p, &["validate"]);
+    let named = err.contains("deploy/Bad") && err.contains("environment name");
+    assert!(code == 1 && named && err.contains("agents/bad"), "{err}");
+    std::fs::remove_dir_all(p.join("deploy/Bad")).unwrap();
+    std::fs::remove_dir_all(p.join("agents/bad")).unwrap();
+    let staging = "deploy/staging";
+    for (path, want) in [
+        (format!("{FILES}/agent/agent.yaml"), "was changed by hand"),
+        (format!("{FILES}/patch.yaml"), "was changed by hand"),
+        (
+            format!("{staging}/base/rollout.yaml"),
+            "run `lab env update staging`",
+        ),
+        (
+            format!("{staging}/setup/flux.yaml"),
+            "run `lab env update staging`",
+        ),
+        (
+            format!("{staging}/gitops/agent-my-bot.yaml"),
+            "run `lab env update staging`",
+        ),
+    ] {
+        let old = read(p, &path);
+        write(p, &path, &format!("{old}# by hand\n"));
+        let (code, _, err) = lab(p, &["validate"]);
+        assert_eq!(code, 1, "{path}");
+        assert!(err.contains(&path) && err.contains(want), "{path}: {err}");
+        std::fs::remove_file(p.join(&path)).unwrap();
+        let (code, _, err) = lab(p, &["validate"]);
+        assert!(
+            code == 1 && err.contains(&path) && err.contains("missing"),
+            "{path}: {err}"
+        );
+        write(p, &path, &old);
+    }
+    for path in [
+        format!("{staging}/gitops/other.yaml"),
+        format!("{staging}/base/other.yaml"),
+        format!("{FILES}/other.yaml"),
+    ] {
+        write(p, &path, "a: 1\n");
+        let (code, _, err) = lab(p, &["validate"]);
+        assert!(
+            code == 1 && err.contains(&path) && err.contains("is not from"),
+            "{path}: {err}"
+        );
+        std::fs::remove_file(p.join(&path)).unwrap();
+    }
+    for (path, text, want) in [
+        ("environment.yaml", "gitops: helm\n", "`gitops`"),
+        ("platform.yaml", "{}", "auth: is required"),
+        ("tools.yaml", "tools: 1\n", "tools.yaml"),
+    ] {
+        let path = format!("{staging}/{path}");
+        let old = read(p, &path);
+        write(p, &path, text);
+        // An agent with a problem hides none in an environment.
+        write(p, "agents/bad/agent.yaml", "nope: 1\n");
+        let (code, _, err) = lab(p, &["validate"]);
+        assert!(
+            code == 1 && err.contains(want) && err.contains("agents/bad"),
+            "{path}: {err}"
+        );
+        std::fs::remove_dir_all(p.join("agents/bad")).unwrap();
+        write(p, &path, &old);
+    }
+    ok(p, &["validate"]);
+}
+
+#[test]
+fn validate_asks_for_an_update_after_a_changed_setting() {
+    let dir = team();
+    let p = dir.path();
+    new_env(
+        p,
+        "staging",
+        "flux",
+        &[&["--no-canary"], &CANARY[..]].concat(),
+    );
+    ok(p, &["deploy", "my-bot", "staging"]);
+    ok(p, &["validate"]);
+    edit(
+        p,
+        "deploy/staging/environment.yaml",
+        "canary: false",
+        "canary: true",
+    );
+    let before = tree(p);
+    let (code, _, err) = lab(p, &["validate"]);
+    assert_eq!(code, 1, "{err}");
+    for path in ["base/canary.yaml", "base/rollout.yaml"] {
+        let line = err.lines().find(|l| l.contains(path)).unwrap_or_default();
+        assert!(line.contains("run `lab env update staging`"), "{err}");
+    }
+    assert!(tree(p) == before);
+    ok(p, &["env", "update", "staging"]);
+    ok(p, &["deploy", "my-bot", "staging", "--from", "staging"]);
+    ok(p, &["validate"]);
+}
+
+#[test]
+fn validate_says_how_to_get_each_file_back() {
+    let dir = deployed();
+    let p = dir.path();
+    let again = "deploy the agent again";
+    for (place, text, want, offers_deploy) in [
+        ("agent/agent.yaml", None, "was changed by hand", true),
+        ("agent/prompts/main.yaml", None, "lab prompt use", false),
+        (
+            "agent/prompts/main.yaml",
+            Some("<<<<<<< HEAD\n"),
+            "lab prompt use",
+            false,
+        ),
+        ("lab.json", Some("<<<<<<< HEAD\n"), "from Git", true),
+    ] {
+        let path = format!("{FILES}/{place}");
+        let old = read(p, &path);
+        let text = text.map_or(format!("{old}# by hand\n"), str::to_owned);
+        write(p, &path, &text);
+        let (code, _, err) = lab(p, &["validate"]);
+        let line = err.lines().find(|l| l.contains(&path)).unwrap_or_default();
+        assert!(code == 1 && line.contains(want), "{path}: {err}");
+        assert!(line.contains("from Git"), "{err}");
+        assert_eq!(line.contains(again), offers_deploy, "{err}");
+        if place != "lab.json" {
+            assert!(line.contains("was changed by hand"), "{err}");
+        }
+        let lines: BTreeSet<_> = err.lines().collect();
+        assert_eq!(lines.len(), err.lines().count(), "{err}");
+        if offers_deploy {
+            ok(p, &["deploy", "my-bot", "staging"]);
+        } else {
+            write(p, &path, &old);
+        }
+        ok(p, &["validate"]);
+    }
+}
+
+#[test]
+fn validate_names_every_folder_that_is_no_agent() {
+    let dir = deployed();
+    let p = dir.path();
+    for name in ["Old Bot", "Other"] {
+        std::fs::create_dir(p.join("deploy/staging/agents").join(name)).unwrap();
+    }
+    write(p, "deploy/staging/base/other.yaml", "a: 1\n");
+    let (code, _, err) = lab(p, &["validate"]);
+    assert_eq!(code, 1, "{err}");
+    for want in ["\"Old Bot\"", "\"Other\"", "base/other.yaml"] {
+        assert!(err.contains(want), "{err}");
+    }
+    // No update could write entries for them.
+    assert!(!err.contains("gitops"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_names_links_and_every_other_problem() {
+    use std::os::unix::fs::symlink;
+    for place in [
+        "deploy/staging",
+        "deploy/staging/agents",
+        "deploy/staging/agents/my-bot",
+        FILES,
+        "deploy/staging/agents/my-bot/files/agent/parts",
+        "deploy/staging/agents/my-bot/files/agent/agent.yaml",
+        "deploy/staging/agents/my-bot/files/lab.json",
+    ] {
+        let dir = deployed();
+        let p = dir.path();
+        new_env(p, "production", "flux", &CANARY);
+        write(p, "deploy/production/base/other.yaml", "a: 1\n");
+        let models = format!("{FILES}/models.yaml");
+        write(p, &models, &(read(p, &models) + "# by hand\n"));
+        let outside = tempfile::tempdir().unwrap();
+        let to = outside.path().join("there");
+        std::fs::rename(p.join(place), &to).unwrap();
+        symlink(&to, p.join(place)).unwrap();
+        let before = tree(p);
+        let (code, _, err) = lab(p, &["validate"]);
+        assert_eq!(code, 1, "{place}: {err}");
+        let leads = format!("leads to {}", to.canonicalize().unwrap().display());
+        assert!(err.contains(place) && err.contains(&leads), "{err}");
+        assert!(err.contains("production/base/other.yaml"), "{place}: {err}");
+        // What is read through a link is not looked at any further.
+        let is_inside = place.starts_with(FILES) && place != FILES;
+        assert_eq!(err.contains("changed by hand"), is_inside, "{place}: {err}");
+        assert!(tree(p) == before, "{place}");
+    }
+}
+
+#[test]
+fn prompt_use_refuses_files_that_lab_did_not_write() {
+    let used = ["prompt", "use", "my-bot", "main", "2", "--in", "staging"];
+    for (place, text, want) in [
+        ("agent/agent.yaml", Some("name: x\n"), "was changed by hand"),
+        ("agent/prompts/main.yaml", Some(""), "was changed by hand"),
+        ("agent/deploy.yaml", None, "is missing"),
+        ("agent/other.txt", Some(""), "is not from `lab deploy`"),
+        ("lab.json", None, "is missing"),
+        ("lab.json", Some("<<<<<<< HEAD\n"), "deploy the agent again"),
+    ] {
+        let dir = with_two_versions();
+        let p = dir.path();
+        let path = format!("{FILES}/{place}");
+        match text {
+            Some(text) => write(p, &path, text),
+            None => std::fs::remove_file(p.join(&path)).unwrap(),
+        }
+        let before = tree(p);
+        let (code, _, err) = lab(p, &used);
+        assert!(
+            code == 1 && err.contains(&path) && err.contains(want),
+            "{path}: {code}: {err}"
+        );
+        assert!(tree(p) == before, "{path}");
+    }
+}
+
+#[test]
+fn prompt_use_changes_the_prompt_and_its_checksum_only() {
+    let dir = with_two_versions();
+    let p = dir.path();
+    let used = |version| {
+        let args = ["prompt", "use", "my-bot", "main", version, "--in"];
+        ok(p, &[&args[..], &["staging"]].concat())
+    };
+    let mut before = tree(p);
+    assert!(used("1").contains("production is version 1"));
+    assert!(tree(p) == before);
+
+    used("2");
+    let mut after = tree(p);
+    for place in ["agent/prompts/main.yaml", "lab.json"] {
+        let path = format!("{FILES}/{place}");
+        assert_ne!(before.remove(&path), after.remove(&path), "{path}");
+    }
+    assert!(after == before);
+}
+
+#[test]
+fn prompt_use_sets_a_label_that_was_not_there() {
+    let dir = team();
+    let p = dir.path();
+    new_env(p, "staging", "flux", &CANARY);
+    // No agent file uses it, so it needs no version in production.
+    let text = prompt("spare", &["One."]).replace("labels:\n  production: 1", "labels: {}");
+    write(p, "agents/my-bot/prompts/spare.yaml", &text);
+    ok(p, &["deploy", "my-bot", "staging"]);
+    let path = format!("{FILES}/agent/prompts/spare.yaml");
+    assert!(!read(p, &path).contains("production"));
+    let args = ["prompt", "use", "my-bot", "spare", "1", "--in", "staging"];
+    let said = ok(p, &args);
+    assert!(
+        said.contains("version 1 in staging, before no version"),
+        "{said}"
+    );
+    assert!(read(p, &path).contains("production: 1"));
+    ok(p, &["validate"]);
+}
+
+#[test]
+fn an_update_writes_the_shared_files_again() {
+    let dir = deployed();
+    let p = dir.path();
+    let environment = "deploy/staging/environment.yaml";
+    let own = [
+        FILES,
+        "deploy/staging/platform.yaml",
+        "deploy/staging/tools.yaml",
+    ];
+    let own = || own.map(|f| (tree(&p.join(f)), std::fs::read_to_string(p.join(f)).ok()));
+    let before = own();
+    let other = IMAGE.replace('1', "2");
+    let said = ok(p, &["env", "update", "staging", "--image", &other]);
+    assert!(
+        !said.contains("operator") && !said.contains("new deploy"),
+        "{said}"
+    );
+    assert!(read(p, "deploy/staging/base/rollout.yaml").contains(&other));
+    let text = read(p, environment);
+    assert!(
+        text.contains(&other) && text.contains("# From the release notes."),
+        "{text}"
+    );
+    let (code, _, err) = lab(p, &["env", "update", "staging", "--image", "r:latest"]);
+    assert!(code == 1 && err.contains("`image`"), "{err}");
+    assert_eq!(read(p, environment), text);
+
+    edit(p, environment, "branch: \"main\"", "branch: live");
+    let said = ok(p, &["env", "update", "staging"]);
+    assert!(said.contains("operator must apply it again"), "{said}");
+
+    // Its own files have the steps of the canary and the namespace.
+    edit(p, environment, "canary: true", "canary: false");
+    let said = ok(p, &["env", "update", "staging"]);
+    assert!(
+        said.contains("lab deploy my-bot staging --from staging"),
+        "{said}"
+    );
+    assert_eq!(own(), before);
+    let (code, _, err) = lab(p, &["validate"]);
+    assert!(
+        code == 1 && err.contains("lab deploy my-bot staging --from staging"),
+        "{err}"
+    );
+    ok(p, &["deploy", "my-bot", "staging", "--from", "staging"]);
+    ok(p, &["validate"]);
+
+    // An agent that was removed loses its entry.
+    std::fs::remove_dir_all(p.join("deploy/staging/agents/my-bot")).unwrap();
+    assert_eq!(lab(p, &["validate"]).0, 1);
+    ok(p, &["env", "update", "staging"]);
+    ok(p, &["validate"]);
+    assert!(!p.join("deploy/staging/gitops/agent-my-bot.yaml").exists());
+}
+
+#[test]
 fn argo_cd_gets_a_warning_about_another_path() {
     let dir = team();
     let p = dir.path();
@@ -1146,11 +1533,18 @@ fn an_update_that_cannot_remove_gitops_still_says_what_to_do() {
     let dir = team();
     let p = dir.path();
     new_env(p, "staging", "argo-cd", &["--no-canary"]);
+    ok(p, &["deploy", "my-bot", "staging"]);
     edit(
         p,
         "deploy/staging/environment.yaml",
         "path: \".\"",
         "path: other",
+    );
+    edit(
+        p,
+        "deploy/staging/environment.yaml",
+        "namespace: \"agents-staging\"",
+        "namespace: other",
     );
     // As a switch from Flux leaves it.
     write(p, "deploy/staging/gitops/locked/file", "");
@@ -1166,5 +1560,6 @@ fn an_update_that_cannot_remove_gitops_still_says_what_to_do() {
     set(0o700).unwrap();
     assert!(code != 0 && err.contains("gitops"), "{code}: {err}");
     assert!(out.contains("setup/ changed"), "{out}{err}");
+    assert!(out.contains("my-bot needs a new deploy"), "{out}{err}");
     assert!(err.contains("`path` changed"), "{err}");
 }

@@ -1,6 +1,7 @@
 //! `lab`: create, check, try, compare and serve agents from a team folder.
 
 mod chat;
+mod check;
 mod cluster;
 mod deploy;
 mod env;
@@ -51,9 +52,9 @@ enum Command {
         /// In agent.yaml each '-' becomes '_'.
         agent: String,
     },
-    /// Check one agent, or all of them.
+    /// Check one agent, or all of them and the environments in deploy/.
     Validate {
-        /// A folder in agents/; without it, all of them.
+        /// A folder in agents/; without it, all of them, and every environment.
         agent: Option<String>,
     },
     /// Send one message, or chat until end of input.
@@ -272,6 +273,7 @@ async fn run(command: Command) -> Result<u8, Error> {
     match command {
         Command::New { .. } => Ok(0),
         Command::Validate { agent } => {
+            let all = agent.is_none();
             let agents = match agent {
                 Some(a) => vec![a],
                 None => {
@@ -287,9 +289,28 @@ async fn run(command: Command) -> Result<u8, Error> {
                 .iter()
                 .map(|a| agent_dir(&root, a))
                 .collect::<Result<Vec<_>, _>>()?;
-            validate(&root.join("models.yaml"), &root.join("tools.yaml"), &dirs).await?;
+            let checked =
+                validate(&root.join("models.yaml"), &root.join("tools.yaml"), &dirs).await;
+            // A problem with an agent must not hide one in an environment.
+            let environments = match all {
+                true => check::environments(&root).await,
+                false => Ok(Vec::new()),
+            };
+            let environments = match (checked, environments) {
+                (Err(Error::Invalid(mut a)), Err(Error::Invalid(b))) => {
+                    a.0.extend(b.0);
+                    return Err(Error::Invalid(a));
+                }
+                (checked, environments) => {
+                    checked?;
+                    environments?
+                }
+            };
             for agent in agents {
                 print_result(format_args!("{agent}: ok"))?;
+            }
+            for env in environments {
+                print_result(format_args!("deploy/{env}: ok"))?;
             }
             Ok(0)
         }
@@ -409,7 +430,7 @@ async fn run(command: Command) -> Result<u8, Error> {
         Command::Env {
             command: EnvCommand::Update { env, image },
         } => {
-            env::update(&root, &env, image.as_deref())?;
+            env::update(&root, &env, image.as_deref()).await?;
             Ok(0)
         }
         Command::Deploy { agent, env, from } => {

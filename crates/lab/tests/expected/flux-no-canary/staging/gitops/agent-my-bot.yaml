@@ -1,0 +1,19 @@
+# Written by `lab`.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata: { name: agent-my-bot, namespace: "agents-staging" }
+spec:
+  interval: 10m
+  retryInterval: 1m
+  prune: true
+  wait: true
+  # Longer than a canary. A pause for a person can outlast it, which does no harm.
+  timeout: 45m
+  path: "./deploy/staging/agents/my-bot"
+  serviceAccountName: flux-agents
+  sourceRef: { kind: GitRepository, name: agents }
+  healthCheckExprs:
+    - apiVersion: argoproj.io/v1alpha1
+      kind: Rollout
+      failed: "has(status.phase) && status.phase == 'Degraded' && status.observedGeneration == string(metadata.generation)"
+      current: "has(status.phase) && status.phase == 'Healthy' && status.observedGeneration == string(metadata.generation)"

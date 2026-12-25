@@ -1,0 +1,5 @@
+# Written by `lab`. The operator applies it once, and again when `lab env update` says so:
+# kubectl apply -k <this folder>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [namespace.yaml, argo-cd.yaml]
