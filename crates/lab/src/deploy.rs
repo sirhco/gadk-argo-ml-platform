@@ -55,6 +55,7 @@ pub async fn deploy(
     env: &Environment,
     from: Option<&str>,
 ) -> Result<(), Error> {
+    env.check_agent(agent)?;
     let source = match from {
         None => Source {
             name: "agents".to_owned(),
@@ -77,6 +78,9 @@ pub async fn deploy(
         )));
     }
 
+    let mut agents = env.named_agents()?;
+    agents.insert(agent.to_owned());
+
     let mut files = collect(&source, env).await?;
     let new = split_prompts(&mut files);
     if from.is_some() {
@@ -84,11 +88,15 @@ pub async fn deploy(
             prompt::refuse_rollouts(&source.root.join(place), content)?;
         }
     }
-    let mut current = match target.is_dir() {
-        true => read_folder(&target)?,
+    let current = match target.is_dir() {
+        // Their versions stay, so a link would bring in a file from elsewhere.
+        true => {
+            let prompts = split_prompts(&mut read_folder(&target)?).into_iter();
+            let prompts = prompts.map(|(place, content)| (target.join(place), content));
+            places(&target, prompts, BTreeMap::new())?
+        }
         false => Files::new(),
     };
-    let current = split_prompts(&mut current);
     let Merged {
         files: prompts,
         notes,
@@ -128,8 +136,6 @@ pub async fn deploy(
     staged.add(below, &generated)?;
 
     let mut all = vec![staged];
-    let mut agents = env.agents()?;
-    agents.insert(agent.to_owned());
     for (folder, files) in shared(env, &agents) {
         if folder == "gitops" {
             all.push(Staged::write(&env.dir.join(folder), &files)?);
@@ -187,6 +193,8 @@ async fn collect(source: &Source, env: &Environment) -> Result<Files, Error> {
         }
         files.insert(place, content);
     }
+    // Here, so that a message names the file itself and not its copy.
+    read_platform(&env.dir.join("platform.yaml"))?;
     Ok(files)
 }
 
@@ -212,11 +220,23 @@ fn check(files: &Files, prompts: &Files, own: &Path) -> Result<(), Error> {
     let mut problems = Problems::default();
     for (place, content) in files.iter().chain(prompts) {
         let path = own.join("files").join(place);
-        if std::str::from_utf8(content).is_err() {
-            problems.push(&path, "is not UTF-8 text, and only text can be deployed");
+        match std::str::from_utf8(content) {
+            Err(_) => problems.push(&path, "is not UTF-8 text, and only text can be deployed"),
+            Ok(text) if text.contains('\u{7f}') => {
+                problems.push(
+                    &path,
+                    "has the character U+007F, which Kustomize cannot write",
+                );
+            }
+            Ok(_) => {}
         }
         if place.contains('=') {
             problems.push(&path, "Kustomize does not take a '=' in the name of a file");
+        }
+        if place.contains(['\u{7f}', '\u{85}']) {
+            let why =
+                "Kustomize does not take the character U+007F or U+0085 in the name of a file";
+            problems.push(&path, why);
         }
         if prompt_key(place).is_some_and(|key| key.len() > MAX_KEY) {
             problems.push(&path, "the prompt's name is too long for a ConfigMap");

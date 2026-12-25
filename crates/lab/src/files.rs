@@ -124,13 +124,19 @@ pub fn places(
     Ok(files)
 }
 
-/// The place of the file `path`, which leads to `real`, or why it is not sent.
-fn allowed_place(
-    root: &Path,
-    real_root: &Path,
-    path: &Path,
-    real: &Path,
-) -> Result<String, String> {
+/// Refuses a `path` that leads out of the team folder `root`, or to something hidden in it. There
+/// may be nothing at `path`.
+pub fn check_inside(path: &Path, root: &Path) -> Result<(), Error> {
+    if path.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let real = |p: &Path| p.canonicalize().map_err(|e| Problem::new(p, e));
+    check_real(&real(root)?, &real(path)?).map_err(|why| Problem::new(path, why))?;
+    Ok(())
+}
+
+/// Why nothing may be used that is really at `real`.
+fn check_real(real_root: &Path, real: &Path) -> Result<(), String> {
     let to = real.display();
     let Ok(below) = real.strip_prefix(real_root) else {
         let root = real_root.display();
@@ -140,9 +146,21 @@ fn allowed_place(
     if below.iter().any(is_hidden) {
         return Err(format!("leads to {to}, which is hidden"));
     }
+    Ok(())
+}
+
+/// The place of the file `path`, which leads to `real`, or why it is not sent.
+fn allowed_place(
+    root: &Path,
+    real_root: &Path,
+    path: &Path,
+    real: &Path,
+) -> Result<String, String> {
+    check_real(real_root, real)?;
     let place = place(root, path).ok_or("by its name, it is outside the team folder")?;
     // `..` after a link leads to another folder than the name says.
     if root.join(&place).canonicalize().ok().as_deref() != Some(real) {
+        let to = real.display();
         return Err(format!(
             "leads through a link to {to}, and in the pod, which has no links, it would not"
         ));

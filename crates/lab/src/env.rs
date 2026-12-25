@@ -10,7 +10,8 @@ use runtime::config::{EnvironmentFile, GitopsTool, ToolEntry, ToolsFile, parse_y
 use runtime::tools::check_specs;
 use runtime::{Error, Problem};
 
-use crate::new::{check_agent_name, check_inside};
+use crate::files::check_inside;
+use crate::new::check_agent_name;
 use crate::render::{self, Files};
 use crate::stage::{Staged, put_in_place, read_folder, replace_file, with};
 
@@ -18,6 +19,8 @@ const PLATFORM: &str = include_str!("../templates/deploy/platform.yaml");
 
 /// One folder in `deploy/`.
 pub struct Environment {
+    /// The team folder.
+    root: PathBuf,
     pub name: String,
     pub dir: PathBuf,
     pub file: EnvironmentFile,
@@ -35,9 +38,16 @@ impl Environment {
                 there_are(names(root)?)
             )));
         }
+        // Before anything in it is read: a link could bring in files from elsewhere, or have `lab`
+        // write there.
+        let path = dir.join("environment.yaml");
+        for path in [&dir, &dir.join("agents"), &path] {
+            check_inside(path, root)?;
+        }
         Ok(Self {
+            root: root.to_path_buf(),
             name: name.to_owned(),
-            file: EnvironmentFile::load(&dir.join("environment.yaml"))?,
+            file: EnvironmentFile::load(&path)?,
             dir,
         })
     }
@@ -47,11 +57,30 @@ impl Environment {
         folders(&self.dir.join("agents"))
     }
 
+    /// The same, when each has a name for which `lab` can write an entry in `gitops/`.
+    pub fn named_agents(&self) -> Result<BTreeSet<String>, Error> {
+        let agents = self.agents()?;
+        for agent in &agents {
+            check_agent_name(agent)?;
+        }
+        Ok(agents)
+    }
+
+    /// Refuses an agent whose folder or `files/` leads out of the team folder. Neither has to exist.
+    pub fn check_agent(&self, agent: &str) -> Result<(), Error> {
+        let dir = self.dir.join("agents").join(agent);
+        check_inside(&dir, &self.root)?;
+        check_inside(&dir.join("files"), &self.root)
+    }
+
     /// The `files/` of an agent that is deployed there.
     pub fn agent_files(&self, agent: &str) -> Result<PathBuf, Error> {
         let dir = self.dir.join("agents").join(agent).join("files");
-        if check_agent_name(agent).is_ok() && dir.is_dir() {
-            return Ok(dir);
+        if check_agent_name(agent).is_ok() {
+            self.check_agent(agent)?;
+            if dir.is_dir() {
+                return Ok(dir);
+            }
         }
         let names = there_are(self.agents()?.into_iter().collect());
         Err(Error::Setup(format!(
@@ -163,6 +192,7 @@ pub fn new_environment(root: &Path, new: &NewEnvironment) -> Result<(), Error> {
     })?;
     let is_plain_http = file.repository.starts_with("http://");
     let env = Environment {
+        root: root.to_path_buf(),
         name: new.name.clone(),
         dir: dir.clone(),
         file,
@@ -290,10 +320,7 @@ pub fn update(root: &Path, name: &str, image: Option<&str>) -> Result<(), Error>
         }
         text = Some((old, new));
     }
-    let agents = env.agents()?;
-    for agent in &agents {
-        check_agent_name(agent)?;
-    }
+    let agents = env.named_agents()?;
     let setup = env.dir.join("setup");
     let old_setup = match setup.is_dir() {
         true => read_folder(&setup)?,

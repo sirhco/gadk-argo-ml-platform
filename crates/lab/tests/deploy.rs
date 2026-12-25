@@ -531,6 +531,21 @@ fn a_refused_deploy_changes_nothing() {
         ("agents/my-bot/big.txt".to_owned(), big.as_str(), "1000000"),
         ("agents/my-bot/a=b".to_owned(), "", "'='"),
         (
+            "agents/my-bot/del.txt".to_owned(),
+            "a\u{7f}b",
+            "del.txt: has the character U+007F",
+        ),
+        (
+            "agents/my-bot/a\u{7f}b".to_owned(),
+            "",
+            "U+007F or U+0085 in the name",
+        ),
+        (
+            "agents/my-bot/a\u{85}b".to_owned(),
+            "",
+            "U+007F or U+0085 in the name",
+        ),
+        (
             "agents/my-bot/prompts/main.yaml".to_owned(),
             &many,
             "900 KiB",
@@ -538,9 +553,13 @@ fn a_refused_deploy_changes_nothing() {
         (
             format!("{env}/platform.yaml"),
             &port,
-            "listen: must be 0.0.0.0:8080",
+            "deploy/staging/platform.yaml: listen: must be 0.0.0.0:8080",
         ),
-        (format!("{env}/platform.yaml"), "{}", "auth: is required"),
+        (
+            format!("{env}/platform.yaml"),
+            "{}",
+            "deploy/staging/platform.yaml: auth: is required",
+        ),
         (
             format!("{env}/tools.yaml"),
             outside,
@@ -609,6 +628,102 @@ fn a_deploy_takes_no_file_from_elsewhere() {
     let (code, _, err) = lab(p, &["deploy", "my-bot", "staging"]);
     assert!(code == 1 && err.contains("is not UTF-8"), "{err}");
     assert_eq!(tree(&p.join("deploy")), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn no_folder_of_an_environment_leads_out_of_the_team_folder() {
+    use std::os::unix::fs::symlink;
+    let deploy: &[&str] = &["deploy", "my-bot", "staging"];
+    let promote: &[&str] = &["deploy", "my-bot", "production", "--from", "staging"];
+    let update: &[&str] = &["env", "update", "staging"];
+    for (folder, commands) in [
+        ("deploy/staging", &[deploy, promote, update][..]),
+        ("deploy/staging/agents", &[deploy, promote, update]),
+        ("deploy/staging/agents/my-bot", &[deploy, promote]),
+        (FILES, &[deploy, promote]),
+    ] {
+        for is_hidden in [false, true] {
+            let dir = deployed();
+            let p = dir.path();
+            new_env(p, "production", "flux", &CANARY);
+            let outside = tempfile::tempdir().unwrap();
+            let (to, why) = match is_hidden {
+                false => (outside.path().join("there"), "outside the team folder"),
+                true => (p.join(".private"), "which is hidden"),
+            };
+            std::fs::rename(p.join(folder), &to).unwrap();
+            symlink(&to, p.join(folder)).unwrap();
+            let before = tree(p);
+            let to = to.canonicalize().unwrap();
+            for command in commands {
+                let (code, _, err) = lab(p, command);
+                assert_eq!(code, 1, "{folder}, {command:?}: {err}");
+                let leads = format!("{folder}: leads to {}", to.display());
+                assert!(err.contains(&leads) && err.contains(why), "{err}");
+                assert!(tree(p) == before, "{folder}, {command:?}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn no_file_of_an_environment_leads_out_of_the_team_folder() {
+    use std::os::unix::fs::symlink;
+    let deploy: &[&str] = &["deploy", "my-bot", "staging"];
+    let update: &[&str] = &["env", "update", "staging"];
+    let prompt = format!("{FILES}/agent/prompts/main.yaml");
+    for (file, commands) in [
+        ("deploy/staging/environment.yaml", &[deploy, update][..]),
+        ("deploy/staging/platform.yaml", &[deploy]),
+        ("deploy/staging/tools.yaml", &[deploy]),
+        ("deploy/staging/specs/orders.yaml", &[deploy]),
+        (&prompt, &[deploy]),
+    ] {
+        let dir = deployed();
+        let p = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        let to = outside.path().join("there");
+        std::fs::rename(p.join(file), &to).unwrap();
+        symlink(&to, p.join(file)).unwrap();
+        let before = tree(p);
+        for command in commands {
+            let (code, _, err) = lab(p, command);
+            assert_eq!(code, 1, "{file}, {command:?}: {err}");
+            let to = to.canonicalize().unwrap();
+            let leads = format!("{file}: leads to {}", to.display());
+            assert!(err.contains(&leads), "{err}");
+            assert!(tree(p) == before, "{file}, {command:?}");
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_is_no_agent_stops_a_deploy() {
+    let dir = deployed();
+    let p = dir.path();
+    std::fs::create_dir(p.join("deploy/staging/agents/Old Bot")).unwrap();
+    let before = tree(p);
+    let (code, _, err) = lab(p, &["deploy", "my-bot", "staging"]);
+    assert!(code == 1 && err.contains("\"Old Bot\""), "{code}: {err}");
+    assert_eq!(tree(p), before);
+}
+
+#[test]
+fn unusual_text_that_kustomize_can_write_is_deployed() {
+    let dir = team();
+    let p = dir.path();
+    let text = "a\tb\0\u{2028} \"'{}\n";
+    write(p, "agents/my-bot/odd '{}\u{2028}.txt", text);
+    new_env(p, "staging", "flux", &CANARY);
+    ok(p, &["deploy", "my-bot", "staging"]);
+    let Some(objects) = render(&p.join("deploy/staging/agents/my-bot")) else {
+        return;
+    };
+    let mut maps = objects.iter().filter(|(n, _)| n.contains("-files-"));
+    let data = maps.next().unwrap().1["data"].as_object().unwrap();
+    assert!(data.values().any(|v| v == text), "{data:?}");
 }
 
 #[test]
@@ -726,7 +841,10 @@ fn a_new_environment_does_not_follow_a_link_out_of_the_team_folder() {
     let args = "env new staging --gitops flux --repository https://git.example/a --no-canary";
     let args: Vec<&str> = args.split(' ').chain(["--image", IMAGE]).collect();
     let (code, _, err) = lab(dir.path(), &args);
-    assert!(code == 1 && err.contains("leads out of"), "{code}: {err}");
+    assert!(
+        code == 1 && err.contains("outside the team folder"),
+        "{code}: {err}"
+    );
     assert_eq!(tree(outside.path()), BTreeMap::new());
 }
 
