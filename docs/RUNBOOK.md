@@ -134,12 +134,13 @@ An agent deployed in another way has no canary from here: deploy the fix as usua
 
 1. Run `kubectl argo rollouts get rollout <agent>-agent -n <namespace>`.
    - `Healthy`, and the last merge to `deploy/<env>/` has arrived: go on. It has when the tool shows its commit or a later one: Argo CD as `Synced` in `kubectl -n argocd get application <namespace>.<agent> -o wide`, Flux as `Applied revision` in `kubectl -n <namespace> get kustomizations.kustomize.toolkit.fluxcd.io agent-<agent>`.
+   - `Healthy`, but the last merge has not arrived: let the tool look at Git, as in step 4, and look again.
    - Anything else, such as `Paused`, `Progressing` or `Degraded`: **Git has a version that is not checked or has failed, and step 6 would give it to every user.** [Revert it first](#first-revert-the-failed-version).
-2. Make the fix in a new checkout of the main branch, and run `lab deploy <agent> <env>`, also for production: with `--from`, you would get everything that the other environment has.
+2. Make the fix in a new checkout of the main branch, and run `lab deploy <agent> <env>`, also for production: with `--from`, you would get everything that the other environment has. For the image or a setting in `environment.yaml`, run `lab env update <env>` instead, with `--image` for a new image, and commit all of `deploy/<env>/`. That changes every agent there, so look at each one in step 1, and do steps 5 to 7 for each.
 3. Run `git add deploy && git diff --cached deploy/<env>`. New prompt versions may stay, because no `production` label moves. Any other change besides the fix was never deployed, or has failed. Take it out:
    - Copy the deployed file over its source: `git show HEAD:./deploy/<env>/agents/<agent>/files/agent/<file> > agents/<agent>/<file>`. Without `agent/` in the first path, it belongs to `models.yaml`, or to `platform.yaml`, `tools.yaml` or `specs/` in `deploy/<env>/`. Delete the source of a new file. If the fix was in one of them, make it again.
    - Deploy and look again. Then commit only `deploy/<env>/agents/<agent>/`, so that nobody's work in the sources is undone. Bring the fix to its source in a pull request of its own, or the next deploy loses it.
-4. Merge it, and let the tool look at Git now:
+4. Until step 7 is done, nobody else may merge anything to `deploy/<env>/`: it would skip its checks too. Bring your branch up to date with main, and check that nothing else reached that folder since step 2. Merge it, and let the tool look at Git now:
    - Argo CD: `kubectl -n argocd annotate application <namespace>.<agent> argocd.argoproj.io/refresh=normal --overwrite`
    - Flux: `kubectl -n <namespace> annotate gitrepository agents reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite`
 5. Wait until the command of step 1 shows a higher revision than before. In an environment without a canary, go on with step 7.
@@ -152,7 +153,7 @@ If the fix is for the version that failed or is still in its canary, nothing is 
 
 1. Note the name of the ReplicaSet that `get rollout` marks as `stable`.
 2. Revert the whole pull request that brought the version to `deploy/<env>/`, also when it only changed the image, a setting or the agent's `kustomization.yaml`. Merge that, and let the tool look at Git, as in step 4 above. The old pods are still there, so it takes effect at once. If Git reports a conflict, first revert the later pull requests to that folder, newest first. Other agents that the pull request changed go back too.
-3. Wait until `get rollout` shows `Healthy`, and the ReplicaSet from step 1 is `stable` and has the highest revision. Then the revert has arrived. Anything else means that another version is in between, such as an earlier one that failed too: start again with step 1 above.
+3. Wait until `get rollout` shows `Healthy`, and the ReplicaSet from step 1 is `stable` and has the highest revision. The tool must also show the commit of the revert or a later one, as in step 1 above. Anything else means that another version is in between, such as an earlier one that failed too: start again with step 1 above.
 4. Go on with step 2 above, on the main branch as it is now.
 
 If that pull request also moved a `production` label, users get the old prompt back. Bring the new one out again after the fix, as usual. If the revert also removed it from `agents/`, save it again first.
