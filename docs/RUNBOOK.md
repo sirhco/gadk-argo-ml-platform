@@ -136,7 +136,7 @@ In an environment with a canary, one of four pods gets the fix for 10 minutes, a
 2. Let the tool look at Git now:
    - Argo CD: `kubectl -n argocd annotate application <namespace>.<agent> argocd.argoproj.io/refresh=normal --overwrite`
    - Flux: `kubectl -n <namespace> annotate gitrepository agents reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite`
-3. Wait until `kubectl argo rollouts get rollout <agent>-agent -n <namespace>` shows a new revision as `canary`. Before that, the next command does nothing, but reports success.
+3. Wait until `kubectl argo rollouts get rollout <agent>-agent -n <namespace>` shows the fix as `canary`: a higher revision than before the merge. Run the next command too early, and it brings out the version of an earlier canary that is unfinished or went back; without one it does nothing. It reports success either way.
 4. `kubectl argo rollouts promote <agent>-agent -n <namespace> --full`. It ends a check that is running and skips the others, so none can stop the fix. It also works when the canary is paused or went back.
 5. Watch `get rollout` until the new revision is `stable` and no old pod is left. Old pods go one after the other as new ones get ready, and first finish their runs, for up to `drain_timeout_seconds`. If new pods do not get ready, see [Agent Does Not Get Ready](#agent-does-not-get-ready). Nothing compares the versions now, so watch the errors yourself.
 
