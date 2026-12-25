@@ -767,19 +767,37 @@ fn repository_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, 
     })
 }
 
+/// An http or https URL with a host, and without a user name, a password or a query.
+fn is_plain_http_url(url: &str) -> bool {
+    is_http_url(url) && is_plain(url, b"/:%~+")
+}
+
 fn prometheus<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let expected = "`prometheus` to be an http or https URL with a host";
     checked(d, expected, |s: &Option<String>| {
-        s.as_deref()
-            .is_none_or(|u| is_http_url(u) && is_plain(u, b"/:%~+"))
+        s.as_deref().is_none_or(is_plain_http_url)
     })
 }
 
 fn environment_env<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
     let expected = format!("`env` to have only {}", ENVIRONMENT_ENV.join(", "));
-    checked(d, &expected, |env: &BTreeMap<String, String>| {
+    let env = checked(d, &expected, |env: &BTreeMap<String, String>| {
         env.keys().all(|k| ENVIRONMENT_ENV.contains(&k.as_str()))
-    })
+    })?;
+    if env
+        .get(OTLP_ENDPOINT)
+        .is_some_and(|u| !is_plain_http_url(u))
+    {
+        let expected = format!(
+            "`env.{OTLP_ENDPOINT}` to be an http or https URL with a host, without a user name, \
+             a password or a query"
+        );
+        return Err(D::Error::invalid_value(
+            Unexpected::Other("value"),
+            &expected.as_str(),
+        ));
+    }
+    Ok(env)
 }
 
 /// An agent's `deploy.yaml`.
@@ -1335,6 +1353,15 @@ mod tests {
         ] {
             let e = read(bad).unwrap_err();
             assert!(e.contains(want), "{bad}: {e}");
+        }
+        for start in ["canary: false\n", canary] {
+            for value in ["", "collector", "http://u:hunter2@c:4318"] {
+                let env = format!("env: {{OTEL_EXPORTER_OTLP_ENDPOINT: '{value}'}}");
+                let e = read(&format!("{start}{env}")).expect_err(value);
+                let want = "`env.OTEL_EXPORTER_OTLP_ENDPOINT` to be an http or https URL";
+                assert!(e.contains(want), "{value}: {e}");
+                assert!(!e.contains("hunter2"), "{e}");
+            }
         }
         for url in [
             "git@github.com:a/b.git",
