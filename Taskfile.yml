@@ -29,10 +29,11 @@ tasks:
       - cargo test --workspace --lib --bins --locked
 
   test:integration:
-    desc: Run the integration tests, and test the image when Docker is available
+    desc: Run the integration tests, and test the image and the canary's queries when Docker is available
     cmds:
       - cargo test --workspace --test '*' --locked
       - ./scripts/image-test.sh
+      - ./scripts/query-test.sh
 
   test:race:
     desc: Run every test with eight threads, to expose shared state
