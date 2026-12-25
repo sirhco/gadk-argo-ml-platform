@@ -6,7 +6,7 @@ The platform is built on [gadk](https://github.com/sirhco/gadk-rust), a communit
 
 > **In active development.** Commands, file formats and setup can change between versions, and nothing has been tried on Google Cloud yet.
 >
-> Stage 2 of 4: experiments run on your machine or on a Kubernetes cluster. Later stages add GitOps delivery with Argo CD or Flux, canary releases, and Google Cloud infrastructure. See [ADR-0004](docs/adr/0004-four-stages.md).
+> Stage 3 of 4 has begun: experiments run on your machine or on a Kubernetes cluster, and agents are delivered with Argo CD or Flux and canary releases. Gradual prompt rollouts and Google Cloud infrastructure come later. See [ADR-0004](docs/adr/0004-four-stages.md).
 
 ## Try it
 
@@ -47,14 +47,15 @@ agents/my-bot/
   evals/smoke.yaml          test conversations
   experiments/first.yaml    variants to compare
   deploy.yaml               optional limits
+deploy/staging/             optional: an environment, mostly written by `lab`
 ```
 
-[docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md) describes every file. To run experiments on a cluster, see [docs/CLUSTER.md](docs/CLUSTER.md).
+[docs/DATA_CONTRACTS.md](docs/DATA_CONTRACTS.md) describes every file. To run experiments on a cluster, see [docs/CLUSTER.md](docs/CLUSTER.md). To deploy agents, see [docs/DELIVERY.md](docs/DELIVERY.md).
 
 | Command | Result |
 |---|---|
 | `lab new <agent>` | Create an agent folder |
-| `lab validate [agent]` | Check one agent or all, without calling anything |
+| `lab validate [agent]` | Check one agent, or all and every environment, without calling anything |
 | `lab run <agent> [message] [--live-tools]` | Send one message, or chat |
 | `lab experiment <agent> <name> [--out <folder or gs:// URL>]` | Compare variants and store a report. Ctrl-C stops it and keeps what has finished. |
 | `lab submit <agent> <name> [--detach]` | Run the experiment on a cluster and follow it. Ctrl-C ends only the following. |
@@ -62,6 +63,10 @@ agents/my-bot/
 | `lab logs <job>` | Print a job's output and follow it |
 | `lab stop <job>` | Stop a job, which keeps what has finished |
 | `lab prompt save <agent> <prompt> --file <path> [--label production]` | Add a prompt version |
+| `lab env new <env> --gitops <argo-cd or flux> …` | Create an environment in `deploy/` |
+| `lab env update <env> [--image <image>]` | Write its shared files again |
+| `lab deploy <agent> <env> [--from <env>]` | Write an agent's files for an environment |
+| `lab prompt use <agent> <prompt> <version> --in <env>` | Use a prompt version in an environment |
 | `lab serve <agent> [--live-tools] [--listen <address>]` | Serve on this machine |
 
 `lab run` and `lab serve` use the test endpoints of tools, unless given `--live-tools`.
@@ -91,7 +96,7 @@ curl -X POST localhost:8080/run_sse -H 'Content-Type: application/json' -d '{
 | `crates/lab` | The researcher's command |
 | `examples/team` | An example team folder |
 | `deploy/experiments` | What an operator applies for each team that runs experiments on a cluster |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [experiments on a cluster](docs/CLUSTER.md), [contracts](docs/DATA_CONTRACTS.md), [runbook](docs/RUNBOOK.md), decisions and the [handoff checklist](docs/HANDOFF_ACCEPTANCE.md) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [experiments on a cluster](docs/CLUSTER.md), [delivery](docs/DELIVERY.md), [contracts](docs/DATA_CONTRACTS.md), [runbook](docs/RUNBOOK.md), decisions and the [handoff checklist](docs/HANDOFF_ACCEPTANCE.md) |
 | `ops/` | Alerts, a dashboard and a local telemetry viewer |
 
 ```bash

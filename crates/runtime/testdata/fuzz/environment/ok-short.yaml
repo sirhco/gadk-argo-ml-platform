@@ -1,0 +1,1 @@
+{gitops: argo-cd, repository: "https://git.example/team", namespace: a, image: "r@sha256:0000000000000000000000000000000000000000000000000000000000000000", canary: false}

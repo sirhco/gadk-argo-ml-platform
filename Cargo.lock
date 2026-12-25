@@ -2356,7 +2356,10 @@ dependencies = [
  "granit-parser",
  "jiff 1.1.1",
  "runtime",
+ "serde",
+ "serde-saphyr",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
@@ -3297,6 +3300,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "clap",
  "futures",
  "gadk-agent",
  "gadk-anthropic",

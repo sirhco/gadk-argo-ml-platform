@@ -78,6 +78,37 @@ jobs:
           restore-keys: cluster-${{ runner.os }}-
       - run: task test:cluster
 
+  DeliveryTestPerTool:
+    name: Delivery Test (${{ matrix.tool }})
+    needs: QualityAndLint
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [argo-cd, flux]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: delivery-${{ runner.os }}-${{ hashFiles('mise.toml', 'Cargo.lock') }}
+          restore-keys: delivery-${{ runner.os }}-
+      - run: task test:delivery -- ${{ matrix.tool }}
+
+  # The required check. It must also fail when a job above was skipped or cancelled.
+  DeliveryTest:
+    name: Delivery Test
+    needs: DeliveryTestPerTool
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.DeliveryTestPerTool.result }}" = success
+
   FuzzAndSecurity:
     name: Fuzz Smoke, Vulnerability & Secret Scanning
     needs: UnitAndIntegrationTests

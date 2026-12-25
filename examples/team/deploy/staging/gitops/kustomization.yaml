@@ -1,0 +1,4 @@
+# Written by `lab`: one entry for each agent of this environment.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: ["agent-support-bot.yaml"]

@@ -1,0 +1,17 @@
+      steps:
+        - setWeight: 25
+        - pause: { duration: 10m }
+        - analysis:
+            templates: [{ templateName: canary }]
+            args:
+              - { name: namespace, value: @@namespace@@ }
+              - { name: new, valueFrom: { podTemplateHashValue: Latest } }
+              - { name: old, valueFrom: { podTemplateHashValue: Stable } }
+        - setWeight: 50
+        - pause: { duration: 10m }
+        - analysis:
+            templates: [{ templateName: canary }]
+            args:
+              - { name: namespace, value: @@namespace@@ }
+              - { name: new, valueFrom: { podTemplateHashValue: Latest } }
+              - { name: old, valueFrom: { podTemplateHashValue: Stable } }

@@ -118,6 +118,30 @@
           "legendFormat": "{{gen_ai_token_type}}"
         }
       ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Runs by revision",
+      "description": "During a canary, new pods beside old ones. Failed runs are shown separately.",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (revision) (rate(agent_runs_total{agent=~\"$agent\",revision!=\"\"}[5m]))",
+          "legendFormat": "{{revision}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (revision) (rate(agent_runs_total{agent=~\"$agent\",revision!=\"\",outcome=\"error\"}[5m]))",
+          "legendFormat": "{{revision}} failed"
+        }
+      ]
     }
   ]
 }

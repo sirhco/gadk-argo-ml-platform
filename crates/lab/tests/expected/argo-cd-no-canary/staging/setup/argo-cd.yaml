@@ -1,0 +1,46 @@
+# What the agents of this environment may be, and one Application for each folder in agents/.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata: { name: agents.agents-staging, namespace: argocd }
+spec:
+  sourceRepos: ["https://git.example/team.git"]
+  destinations: [{ server: https://kubernetes.default.svc, namespace: "agents-staging" }]
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - { group: "", kind: ConfigMap }
+    - { group: "", kind: Service }
+    - { group: "", kind: ServiceAccount }
+    - { group: argoproj.io, kind: AnalysisTemplate }
+    - { group: argoproj.io, kind: Rollout }
+    - { group: networking.k8s.io, kind: NetworkPolicy }
+    - { group: policy, kind: PodDisruptionBudget }
+---
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata: { name: agents.agents-staging, namespace: argocd }
+spec:
+  goTemplate: true
+  goTemplateOptions: [missingkey=error]
+  generators:
+    - git:
+        repoURL: "https://git.example/team.git"
+        revision: "live"
+        # Argo CD compares the text as it is. A path that matches nothing deletes every agent.
+        directories: [{ path: "a/b/deploy/staging/agents/*" }]
+  template:
+    metadata:
+      name: 'agents-staging.{{ .path.basename }}'
+      finalizers: [resources-finalizer.argocd.argoproj.io]
+    spec:
+      project: agents.agents-staging
+      source:
+        repoURL: "https://git.example/team.git"
+        targetRevision: "live"
+        path: '{{ .path.path }}'
+      destination: { server: https://kubernetes.default.svc, namespace: "agents-staging" }
+      syncPolicy:
+        automated: { prune: true, selfHeal: true }
+        # Without `refresh`, a merged fix waits until the retries of the old commit end.
+        retry: { limit: 5, refresh: true }
+        # Without it, a ConfigMap over 256 KiB cannot be applied.
+        syncOptions: [ServerSideApply=true]

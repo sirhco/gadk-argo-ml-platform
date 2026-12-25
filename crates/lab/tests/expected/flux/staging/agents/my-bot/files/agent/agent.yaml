@@ -1,0 +1,6 @@
+name: my_bot
+model: main
+instruction_prompt: main
+tools:
+  - {name: RemoteTool, args: {endpoint: orders}}
+sub_agents: [{config_path: parts/refunds.yaml}]

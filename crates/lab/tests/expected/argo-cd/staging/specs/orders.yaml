@@ -1,0 +1,21 @@
+openapi: 3.0.3
+info: { title: Orders, version: "1" }
+paths:
+  /orders/{order_id}:
+    get:
+      operationId: lookup_order
+      summary: Finds an order by its number.
+      parameters:
+        - name: order_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The order.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }

@@ -1,0 +1,22 @@
+# Yours: `lab` writes this file with the first deploy and never changes it. To change a value,
+# remove the `# ` before its lines and before those above it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [files]
+# patches:
+#   - target: { kind: Rollout }
+#     patch: |
+#       - { op: replace, path: /spec/replicas, value: 3 }
+#       - op: replace
+#         path: /spec/template/spec/containers/0/resources
+#         value: { requests: { cpu: 250m, memory: 256Mi }, limits: { memory: 512Mi } }
+#   - target: { kind: AnalysisTemplate }
+#     patch: |
+#       # With fewer runs than this at a check, the canary pauses until a person decides.
+#       - { op: replace, path: /spec/args/0/value, value: "20" }
+#       # The canary goes back when the share of failed runs is above this ...
+#       - { op: replace, path: /spec/args/1/value, value: "0.05" }
+#       # ... and above this many times the share of the old pods.
+#       - { op: replace, path: /spec/args/2/value, value: "2" }
+#       # It goes back when the slowest runs (95th percentile) take this many times as long.
+#       - { op: replace, path: /spec/args/3/value, value: "1.5" }

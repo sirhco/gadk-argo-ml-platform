@@ -1,0 +1,16 @@
+# Where the agents of this environment run. After a change, run `lab env update production`.
+gitops: flux
+repository: "https://github.com/my-org/my-team.git"
+branch: "main"
+# The folder with models.yaml in the repository.
+path: "examples/team"
+# The Secret with the credentials for a private repository.
+# repository_secret: team-git
+namespace: "agents-production"
+# From the release notes. `lab env update production --image` changes it.
+image: "ghcr.io/sirhco/gadk-ml-platform/runner@sha256:b68384d7facce451ff9def2fd7e8a6d5c431252c73c19cfa9486217b2840f5c2"
+# Whether new versions start with a few pods, which are compared with the old ones.
+canary: true
+prometheus: "http://prometheus.monitoring:9090"
+env:
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector.monitoring:4318"

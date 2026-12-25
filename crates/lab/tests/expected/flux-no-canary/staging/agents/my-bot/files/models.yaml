@@ -1,0 +1,5 @@
+models:
+  main: {provider: openai, model: m, api_key_env: MAIN_KEY, fallback: spare}
+  spare: {provider: openai, model: s, api_key_env: SPARE_KEY}
+  other: {provider: openai, model: o, api_key_env: OTHER_KEY}
+  scripted: {provider: fake, model: f}

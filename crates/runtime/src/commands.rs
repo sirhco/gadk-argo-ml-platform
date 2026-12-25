@@ -11,15 +11,15 @@ use gadk_eval::{Outcome as ScoreOutcome, ScoreResult};
 use gadk_eval_monitor::ExperimentReport;
 use gadk_platform::env::{EnvProvider, ProcessEnv};
 use gadk_prompts::DEFAULT_REFRESH_INTERVAL;
-use gadk_server::authn::{GoogleOidcConfig, google_oidc};
+use gadk_server::authn::{Authenticator, GoogleOidcConfig, google_oidc};
 pub use gadk_server::lifecycle::shutdown_signal;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentBundle, LoadOptions, RootHeader, Team};
-use crate::config::{AuthType, PlatformFile, Provider, read_yaml};
+use crate::config::{AuthEntry, AuthType, PlatformFile, Provider, SessionsEntry, read_yaml};
 use crate::cost::{COST_CAP_REACHED, INTERRUPTED};
-use crate::error::Error;
+use crate::error::{Error, Problem};
 use crate::experiment::{ExperimentPlan, GitState, Outcome, RunOptions};
 use crate::output::Output;
 use crate::serve::{ServeConfig, serve};
@@ -90,26 +90,39 @@ pub async fn serve_platform(
     platform: &Path,
 ) -> Result<(), Error> {
     let file: PlatformFile = read_yaml(platform)?;
-    let missing = |what: &str| Error::Setup(format!("{}: {what}", platform.display()));
-    let auth = file
-        .auth
-        .ok_or_else(|| missing("auth: is required outside local mode"))?;
-    let url_env = file
-        .sessions
-        .ok_or_else(|| missing("sessions: is required outside local mode"))?
-        .url_env;
-    let url = ProcessEnv
-        .var(&url_env)
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| missing(&format!("environment variable {url_env} is not set")))?;
-    refuse_fake_models(team, agent_dir, endpoints).await?;
+    let (auth, _) = required(platform, &file)?;
     let authenticator = match auth.kind {
         AuthType::GoogleOidc => google_oidc(GoogleOidcConfig {
-            audience: auth.audience,
-            allowed_service_accounts: auth.allowed_service_accounts,
+            audience: auth.audience.clone(),
+            allowed_service_accounts: auth.allowed_service_accounts.clone(),
         })
-        .map_err(|e| missing(&format!("auth: {e}")))?,
+        .map_err(|e| missing(platform, &format!("auth: {e}")))?,
     };
+    serve_authenticated(team, agent_dir, endpoints, platform, authenticator).await
+}
+
+/// Like [`serve_platform`], with another sign-in than the one that `platform.yaml` names. For the
+/// delivery test, whose cluster has no Google accounts.
+pub async fn serve_authenticated(
+    team: &Team,
+    agent_dir: &Path,
+    endpoints: EndpointKind,
+    platform: &Path,
+    authenticator: Arc<dyn Authenticator>,
+) -> Result<(), Error> {
+    let file: PlatformFile = read_yaml(platform)?;
+    let (auth, sessions) = required(platform, &file)?;
+    let url_env = &sessions.url_env;
+    let url = ProcessEnv
+        .var(url_env)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            missing(
+                platform,
+                &format!("environment variable {url_env} is not set"),
+            )
+        })?;
+    refuse_fake_models(team, agent_dir, endpoints).await?;
     let cfg = async {
         Ok(ServeConfig {
             sessions: sessions::postgres(&url).await?,
@@ -122,7 +135,25 @@ pub async fn serve_platform(
     start(team, agent_dir, endpoints, file.listen, cfg).await
 }
 
-async fn refuse_fake_models(
+fn missing(platform: &Path, what: &str) -> Error {
+    Problem::new(platform, what).into()
+}
+
+/// What `platform.yaml` must have outside local mode.
+pub fn required<'a>(
+    platform: &Path,
+    file: &'a PlatformFile,
+) -> Result<(&'a AuthEntry, &'a SessionsEntry), Error> {
+    let auth = file.auth.as_ref();
+    let auth = auth.ok_or_else(|| missing(platform, "auth: is required outside local mode"))?;
+    let sessions = file.sessions.as_ref();
+    let sessions =
+        sessions.ok_or_else(|| missing(platform, "sessions: is required outside local mode"))?;
+    Ok((auth, sessions))
+}
+
+/// Refuses an agent that uses a `fake` model, also as a fallback. It contacts nothing.
+pub async fn refuse_fake_models(
     team: &Team,
     agent_dir: &Path,
     endpoints: EndpointKind,

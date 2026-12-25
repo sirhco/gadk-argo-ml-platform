@@ -60,6 +60,23 @@ impl Team {
     }
 }
 
+impl Team {
+    /// The environment variables with the keys that these models, their fallbacks and these tools
+    /// need.
+    pub fn env_names<'a>(
+        &'a self,
+        models: impl IntoIterator<Item = &'a String>,
+        tools: impl IntoIterator<Item = &'a String>,
+    ) -> BTreeSet<String> {
+        let models = models
+            .into_iter()
+            .flat_map(|m| self.models.with_fallback(m))
+            .filter_map(|m| self.models.entry(m)?.key_env());
+        let tools = tools.into_iter().filter_map(|t| self.tools.bearer_env(t));
+        models.chain(tools).map(str::to_owned).collect()
+    }
+}
+
 /// How to build an agent.
 #[derive(Clone)]
 pub struct LoadOptions {

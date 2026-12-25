@@ -10,6 +10,8 @@ use runtime::commands::print_result;
 use runtime::config::{ModelsFile, Provider, parse_yaml};
 use runtime::error::Problem;
 
+use crate::files::check_inside;
+
 const MODELS: &str = include_str!("../templates/models.yaml");
 const TOOLS: &str = include_str!("../templates/tools.yaml");
 const SMOKE: &str = include_str!("../templates/smoke.yaml");
@@ -51,12 +53,7 @@ pub async fn new_agent(cwd: &Path, team_root: Option<&Path>, agent: &str) -> Res
     }
     let agents = cwd.join("agents");
     let dir = agents.join(agent);
-    if exists(&agents) && !is_inside(&agents, cwd)? {
-        return Err(Error::Setup(format!(
-            "{} leads out of this folder",
-            agents.display()
-        )));
-    }
+    check_inside(&agents, cwd)?;
     if exists(&dir) {
         return Err(Error::Setup(format!("{} already exists", dir.display())));
     }
@@ -197,11 +194,6 @@ fn yaml_string(s: &str) -> String {
 /// Whether there is anything at `path`, a link that leads nowhere included.
 fn exists(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
-}
-
-fn is_inside(path: &Path, dir: &Path) -> Result<bool, Error> {
-    let real = |p: &Path| p.canonicalize().map_err(|e| Problem::new(p, e));
-    Ok(real(path)?.starts_with(real(dir)?))
 }
 
 fn failed(path: &Path, e: &std::io::Error) -> Error {

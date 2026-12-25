@@ -1,0 +1,5 @@
+# Written by `lab`. Change environment.yaml and run `lab env update` instead.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: @@resources@@
+configurations: [names.yaml]

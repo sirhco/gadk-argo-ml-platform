@@ -1,7 +1,10 @@
 //! `lab`: create, check, try, compare and serve agents from a team folder.
 
 mod chat;
+mod check;
 mod cluster;
+mod deploy;
+mod env;
 mod files;
 mod follow;
 mod job;
@@ -9,6 +12,8 @@ mod known;
 mod kubectl;
 mod new;
 mod prompt;
+mod render;
+mod stage;
 
 use std::io::IsTerminal as _;
 use std::net::SocketAddr;
@@ -16,11 +21,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use runtime::agent::{AgentBundle, LoadOptions};
 use runtime::chat::Chat;
 use runtime::commands::{ExperimentRun, print_note, print_result, shutdown_signal, there_are};
-use runtime::config::{ClusterFile, read_yaml};
+use runtime::config::{ClusterFile, GitopsTool, read_yaml};
 use runtime::experiment::git_state;
 use runtime::output::random_hex;
 use runtime::tools::EndpointKind;
@@ -28,6 +33,7 @@ use runtime::validate::validate;
 use runtime::{Error, commands};
 use tokio::io::BufReader;
 
+use crate::env::{Environment, NewEnvironment};
 use crate::job::Submission;
 use crate::kubectl::Kubectl;
 
@@ -46,9 +52,9 @@ enum Command {
         /// In agent.yaml each '-' becomes '_'.
         agent: String,
     },
-    /// Check one agent, or all of them.
+    /// Check one agent, or all of them and the environments in deploy/.
     Validate {
-        /// A folder in agents/; without it, all of them.
+        /// A folder in agents/; without it, all of them, and every environment.
         agent: Option<String>,
     },
     /// Send one message, or chat until end of input.
@@ -114,6 +120,22 @@ enum Command {
         #[command(flatten)]
         cluster: ClusterArgs,
     },
+    /// Manage environments: the Kubernetes files in deploy/ that agents share.
+    Env {
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
+    /// Write an agent's files for an environment to deploy/. Nothing reaches the cluster until they
+    /// are merged.
+    Deploy {
+        /// The agent's folder in agents/.
+        agent: String,
+        /// The environment's folder in deploy/.
+        env: String,
+        /// Take the agent as it is in this environment, for example to promote it from staging.
+        #[arg(long)]
+        from: Option<String>,
+    },
     /// Manage prompts.
     Prompt {
         #[command(subcommand)]
@@ -137,6 +159,59 @@ impl ClusterArgs {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Gitops {
+    ArgoCd,
+    Flux,
+}
+
+#[derive(clap::Args)]
+struct NewEnv {
+    /// Its name, by the rule for agent names.
+    env: String,
+    /// The tool that brings what is merged to the cluster.
+    #[arg(long)]
+    gitops: Gitops,
+    /// The URL of this repository, as the cluster reaches it.
+    #[arg(long)]
+    repository: String,
+    /// The runner: <name>@sha256:<digest>, from the release notes.
+    #[arg(long)]
+    image: String,
+    /// The folder with models.yaml in the repository.
+    #[arg(long, default_value = ".")]
+    path: String,
+    /// The branch that is deployed.
+    #[arg(long, default_value = "main")]
+    branch: String,
+    /// The Kubernetes namespace [default: agents-<env>].
+    #[arg(long)]
+    namespace: Option<String>,
+    /// The URL of Prometheus, which decides on a canary.
+    #[arg(long, required_unless_present = "no_canary")]
+    prometheus: Option<String>,
+    /// The URL of the OpenTelemetry collector that agents send metrics to.
+    #[arg(long, required_unless_present = "no_canary")]
+    otlp_endpoint: Option<String>,
+    /// Replace pods one after the other as new ones get ready, without comparing them.
+    #[arg(long)]
+    no_canary: bool,
+}
+
+#[derive(Subcommand)]
+enum EnvCommand {
+    /// Create an environment in deploy/.
+    New(NewEnv),
+    /// Write base/, setup/ and gitops/ again, after a change to environment.yaml or a new `lab`.
+    Update {
+        /// The environment's folder in deploy/.
+        env: String,
+        /// Another runner: <name>@sha256:<digest>.
+        #[arg(long)]
+        image: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 enum PromptCommand {
     /// Add a version of a prompt.
@@ -152,6 +227,18 @@ enum PromptCommand {
         /// Move this label to the new version, for example `production`.
         #[arg(long)]
         label: Option<String>,
+    },
+    /// Use another version of a prompt in an environment.
+    Use {
+        /// The agent's folder in deploy/<env>/agents/.
+        agent: String,
+        /// The prompt's name, with its folder if it is in one.
+        prompt: String,
+        /// A version that the environment has. `lab deploy` brings new ones.
+        version: u32,
+        /// The environment's folder in deploy/.
+        #[arg(long = "in", value_name = "ENV")]
+        env: String,
     },
 }
 
@@ -186,24 +273,23 @@ async fn run(command: Command) -> Result<u8, Error> {
     match command {
         Command::New { .. } => Ok(0),
         Command::Validate { agent } => {
-            let agents = match agent {
-                Some(a) => vec![a],
+            let (agents, environments) = match agent {
+                Some(a) => {
+                    let dirs = [agent_dir(&root, &a)?];
+                    validate(&root.join("models.yaml"), &root.join("tools.yaml"), &dirs).await?;
+                    (vec![a], Vec::new())
+                }
                 None => {
-                    let names = agent_names(&root)?;
-                    if names.is_empty() {
-                        let dir = root.join("agents");
-                        return Err(Error::Setup(format!("no agents in {}", dir.display())));
-                    }
-                    names
+                    let agents = agent_names(&root)?;
+                    let environments = check::all(&root, &agents).await?;
+                    (agents, environments)
                 }
             };
-            let dirs = agents
-                .iter()
-                .map(|a| agent_dir(&root, a))
-                .collect::<Result<Vec<_>, _>>()?;
-            validate(&root.join("models.yaml"), &root.join("tools.yaml"), &dirs).await?;
             for agent in agents {
                 print_result(format_args!("{agent}: ok"))?;
+            }
+            for env in environments {
+                print_result(format_args!("deploy/{env}: ok"))?;
             }
             Ok(0)
         }
@@ -298,6 +384,53 @@ async fn run(command: Command) -> Result<u8, Error> {
         Command::Stop { job, cluster } => {
             let kube = connect(&cluster_file(&root)?, &cluster).await?;
             cluster::stop(&kube, &job, cluster.limit()).await
+        }
+        Command::Env {
+            command: EnvCommand::New(new),
+        } => {
+            let new = NewEnvironment {
+                name: new.env,
+                gitops: match new.gitops {
+                    Gitops::ArgoCd => GitopsTool::ArgoCd,
+                    Gitops::Flux => GitopsTool::Flux,
+                },
+                repository: new.repository,
+                branch: new.branch,
+                path: new.path,
+                namespace: new.namespace,
+                image: new.image,
+                prometheus: new.prometheus,
+                otlp_endpoint: new.otlp_endpoint,
+                canary: !new.no_canary,
+            };
+            env::new_environment(&root, &new)?;
+            Ok(0)
+        }
+        Command::Env {
+            command: EnvCommand::Update { env, image },
+        } => {
+            env::update(&root, &env, image.as_deref()).await?;
+            Ok(0)
+        }
+        Command::Deploy { agent, env, from } => {
+            if from.is_none() {
+                agent_dir(&root, &agent)?;
+            }
+            let env = Environment::load(&root, &env)?;
+            deploy::deploy(&root, &agent, &env, from.as_deref()).await?;
+            Ok(0)
+        }
+        Command::Prompt {
+            command:
+                PromptCommand::Use {
+                    agent,
+                    prompt,
+                    version,
+                    env,
+                },
+        } => {
+            prompt::use_version(&Environment::load(&root, &env)?, &agent, &prompt, version)?;
+            Ok(0)
         }
         Command::Prompt {
             command:

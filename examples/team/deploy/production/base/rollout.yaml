@@ -1,0 +1,77 @@
+# Written by `lab`. Change environment.yaml and run `lab env update` instead.
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata: { name: agent }
+spec:
+  replicas: 3
+  revisionHistoryLimit: 3
+  progressDeadlineSeconds: 600
+  selector: { matchLabels: {} }
+  strategy:
+    canary:
+      maxSurge: 1
+      maxUnavailable: 0
+      steps:
+        - setWeight: 25
+        - pause: { duration: 10m }
+        - analysis:
+            templates: [{ templateName: canary }]
+            args:
+              - { name: namespace, value: "agents-production" }
+              - { name: new, valueFrom: { podTemplateHashValue: Latest } }
+              - { name: old, valueFrom: { podTemplateHashValue: Stable } }
+        - setWeight: 50
+        - pause: { duration: 10m }
+        - analysis:
+            templates: [{ templateName: canary }]
+            args:
+              - { name: namespace, value: "agents-production" }
+              - { name: new, valueFrom: { podTemplateHashValue: Latest } }
+              - { name: old, valueFrom: { podTemplateHashValue: Stable } }
+  template:
+    metadata: { labels: {} }
+    spec:
+      serviceAccountName: agent
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: {} }
+      containers:
+        - name: runner
+          image: "ghcr.io/sirhco/gadk-ml-platform/runner@sha256:b68384d7facce451ff9def2fd7e8a6d5c431252c73c19cfa9486217b2840f5c2"
+          args:
+            - serve
+            - --agent=/team/agent
+            - --models=/team/models.yaml
+            - --tools=/team/tools.yaml
+            - --platform=/team/platform.yaml
+          env:
+            - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: POD_NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
+            - { name: POD_AGENT, valueFrom: { fieldRef: { fieldPath: "metadata.labels['app.kubernetes.io/instance']" } } }
+            - { name: POD_HASH, valueFrom: { fieldRef: { fieldPath: "metadata.labels['rollouts-pod-template-hash']" } } }
+            # The canary compares the metrics of new and old pods by it.
+            - { name: AGENT_REVISION, value: $(POD_NAMESPACE).$(POD_AGENT).$(POD_HASH) }
+            # Keeps the metrics of pods apart.
+            - { name: OTEL_RESOURCE_ATTRIBUTES, value: service.instance.id=$(POD_NAME) }
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://collector.monitoring:4318" }
+          ports: [{ name: http, containerPort: 8080 }]
+          startupProbe: { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 2, failureThreshold: 60 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8080 } }
+          readinessProbe: { httpGet: { path: /readyz, port: 8080 }, periodSeconds: 5 }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts: [{ name: team, mountPath: /team, readOnly: true }]

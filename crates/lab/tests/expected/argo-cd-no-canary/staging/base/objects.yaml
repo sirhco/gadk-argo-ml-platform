@@ -1,0 +1,28 @@
+# Written by `lab`. Each agent adds its own label to the selectors.
+apiVersion: v1
+kind: Service
+metadata: { name: agent }
+spec:
+  type: ClusterIP
+  selector: {}
+  ports: [{ name: http, port: 80, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: agent }
+automountServiceAccountToken: false
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: agent }
+spec:
+  maxUnavailable: 1
+  selector: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: agent }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress: [{ ports: [{ port: 8080 }] }]

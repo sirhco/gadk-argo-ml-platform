@@ -242,12 +242,7 @@ impl ExperimentPlan {
 
     /// The environment variables with the keys that the experiment's models and tools need.
     pub fn env_names(&self, team: &Team) -> BTreeSet<String> {
-        let models = self
-            .prices
-            .keys()
-            .filter_map(|m| team.models.entry(m)?.key_env());
-        let tools = self.tools.iter().filter_map(|t| team.tools.bearer_env(t));
-        models.chain(tools).map(str::to_owned).collect()
+        team.env_names(self.prices.keys(), &self.tools)
     }
 
     /// Runs every variant and stores the report and its run record in the folder or bucket `out`.
@@ -419,24 +414,33 @@ impl ExperimentPlan {
         Ok(inputs)
     }
 
-    /// The agent files of the variants that are not where their name says, by that place, with where
-    /// they really are: a link leads there, or the disk ignores case. In a copy without links, such a
-    /// name, or what the file refers to, can be another file.
+    /// [`moved_agent_files`] of every variant.
     pub fn moved_agent_files(&self) -> Result<BTreeMap<PathBuf, PathBuf>, Error> {
-        // The agent folder itself may be a link.
-        let dir = self.agent_dir.canonicalize();
-        let dir = dir.map_err(|e| Problem::new(&self.agent_dir, e))?;
-        let mut moved = BTreeMap::new();
-        for variant in &self.variants {
-            for file in agent_files(&dir, &variant.file)? {
-                if file.place != file.real {
-                    let place = file.place.strip_prefix(&dir).unwrap_or(&file.place);
-                    moved.insert(self.agent_dir.join(place), file.real);
-                }
+        moved_agent_files(&self.agent_dir, self.variants.iter().map(|v| &v.file))
+    }
+}
+
+/// Those of the agent files `files`, and of the files they refer to, that are not where their name
+/// says, by that place, with where they really are: a link leads there, or the disk ignores case. In
+/// a copy without links, such a name, or what the file refers to, can be another file. The files must
+/// have been loaded once.
+pub fn moved_agent_files<'a>(
+    agent_dir: &Path,
+    files: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<BTreeMap<PathBuf, PathBuf>, Error> {
+    // The agent folder itself may be a link.
+    let dir = agent_dir.canonicalize();
+    let dir = dir.map_err(|e| Problem::new(agent_dir, e))?;
+    let mut moved = BTreeMap::new();
+    for file in files {
+        for file in agent_files(&dir, file)? {
+            if file.place != file.real {
+                let place = file.place.strip_prefix(&dir).unwrap_or(&file.place);
+                moved.insert(agent_dir.join(place), file.real);
             }
         }
-        Ok(moved)
     }
+    Ok(moved)
 }
 
 /// The conversations of an experiment. gadk's evaluator runs each one by itself, so that the

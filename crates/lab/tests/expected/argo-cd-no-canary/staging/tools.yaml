@@ -1,0 +1,7 @@
+# The team's tools.
+tools:
+  orders:
+    type: openapi
+    spec: "specs/orders.yaml" # ours
+    endpoints: {live: 'https://orders.example'}
+    auth: {bearer_env: ORDERS_TOKEN}

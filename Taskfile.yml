@@ -29,10 +29,11 @@ tasks:
       - cargo test --workspace --lib --bins --locked
 
   test:integration:
-    desc: Run the integration tests, and test the image when Docker is available
+    desc: Run the integration tests, and test the image and the canary's queries when Docker is available
     cmds:
       - cargo test --workspace --test '*' --locked
       - ./scripts/image-test.sh
+      - ./scripts/query-test.sh
 
   test:race:
     desc: Run every test with eight threads, to expose shared state
@@ -43,6 +44,14 @@ tasks:
     desc: Run experiments on a kind cluster made for the test, when Docker is available
     cmds:
       - ./scripts/cluster-test.sh
+
+  test:delivery:
+    desc: Deliver agents with Argo CD and with Flux on kind clusters made for the test, when Docker is available (add `-- flux` or `-- argo-cd` for one)
+    cmds:
+      - for: { var: TOOLS }
+        cmd: ./scripts/delivery-test.sh {{.ITEM}}
+    vars:
+      TOOLS: '{{.CLI_ARGS | default "argo-cd flux"}}'
 
   fuzz:
     desc: Replay the parser seeds

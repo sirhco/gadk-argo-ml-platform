@@ -54,6 +54,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+clap.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest = { workspace = true, features = ["json", "stream"] }
 sqlx.workspace = true

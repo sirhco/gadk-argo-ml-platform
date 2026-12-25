@@ -1,0 +1,7 @@
+name: support_bot
+description: Answers questions about orders.
+model: default-fast
+instruction_prompt: main
+tools:
+  - name: RemoteTool
+    args: { endpoint: orders, tools: [lookup_order] }

@@ -1,0 +1,15 @@
+{
+  "lab": "0.2.0",
+  "source": "agents",
+  "files": {
+    "agent/agent.yaml": "662ae5faec3cfb20565ae8abd9feb65b244b744333e3dea61d8f635042547de5",
+    "agent/deploy.yaml": "3b9bb65de90a8a754f7f531423573a71874d45e6a317aaaa8e1eb19c42411306",
+    "agent/prompts/main.yaml": "58859681286271cb0f190546dd200f37aacf3262b93aa28ab07c67b80e4c2c70",
+    "kustomization.yaml": "c08a1e3efb308585e7e0298b15d38ac2c2e4c30afb49907e52593ac116ba0a9e",
+    "models.yaml": "a01712b1e1f429c367830a125f7757c9b21df3cccc6e65c42fb73ab0fd8064ea",
+    "patch.yaml": "31b0dbca4ade8a7504a9ebb987868fa84e7e08081d602aba3025adaa7016e1a4",
+    "platform.yaml": "5b5c2480d8785aea45d4598ecea882bf55ede171e044c499dd8ac10f967d4ccc",
+    "specs/orders.yaml": "d6f6f1e0114a2bd108a36308946d44ac15c53fe6a8be7696442a245cc40ce8dc",
+    "tools.yaml": "f44654a19f97ccba91d14fb4585a58e7df2deb364269e92100debf78c9947383"
+  }
+}

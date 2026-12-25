@@ -632,6 +632,172 @@ fn cluster_env<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Strin
     })
 }
 
+/// `deploy/<env>/environment.yaml`: where an environment's agents run, and which tool brings them
+/// there. Read it with [`EnvironmentFile::load`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentFile {
+    pub gitops: GitopsTool,
+    /// The URL that the tool reads.
+    #[serde(deserialize_with = "repository")]
+    pub repository: String,
+    #[serde(default = "default_branch", deserialize_with = "branch")]
+    pub branch: String,
+    /// The team folder in the repository, without `./` at the start and `/` at the end.
+    #[serde(default = "default_path", deserialize_with = "team_path")]
+    pub path: String,
+    /// Flux only: the Secret with the credentials for the repository.
+    #[serde(default, deserialize_with = "repository_secret")]
+    pub repository_secret: Option<String>,
+    #[serde(deserialize_with = "namespace")]
+    pub namespace: String,
+    /// `<name>@sha256:<digest>`.
+    #[serde(deserialize_with = "image")]
+    pub image: String,
+    pub canary: bool,
+    /// The URL that Argo Rollouts asks.
+    #[serde(default, deserialize_with = "prometheus")]
+    pub prometheus: Option<String>,
+    /// Plain settings; keys belong in the Secret.
+    #[serde(default, deserialize_with = "environment_env")]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitopsTool {
+    ArgoCd,
+    Flux,
+}
+
+/// The settings `env` may have in an environment.
+const ENVIRONMENT_ENV: [&str; 3] = ["GOOGLE_CLOUD_PROJECT", OTLP_ENDPOINT, OTLP_PROTOCOL];
+const OTLP_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+const OTLP_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
+
+impl EnvironmentFile {
+    /// Reads and checks the file.
+    pub fn load(path: &Path) -> Result<Self, Problem> {
+        let text = std::fs::read_to_string(path).map_err(|e| Problem::new(path, e))?;
+        Self::parse(&text).map_err(|e| Problem::new(path, e))
+    }
+
+    /// Like [`load`](Self::load), for the text of a file.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let file: Self = parse_yaml(text)?;
+        if file.repository_secret.is_some() && file.gitops == GitopsTool::ArgoCd {
+            let why = "is only for Flux; Argo CD keeps the credentials for repositories itself";
+            return Err(format!("repository_secret: {why}"));
+        }
+        if file.canary && file.prometheus.is_none() {
+            return Err("prometheus: is required with a canary, which asks it".to_owned());
+        }
+        if file.canary && !file.env.contains_key(OTLP_ENDPOINT) {
+            let why = "is required with a canary, which compares the agents' metrics";
+            return Err(format!("env.{OTLP_ENDPOINT}: {why}"));
+        }
+        Ok(file)
+    }
+}
+
+fn default_branch() -> String {
+    "main".to_owned()
+}
+
+fn default_path() -> String {
+    ".".to_owned()
+}
+
+/// Whether a template or a pattern of the GitOps tool takes every character of `s` as it is.
+fn is_plain(s: &str, more: &[u8]) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b) || more.contains(&b);
+    !s.is_empty() && s.bytes().all(plain)
+}
+
+fn repository<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let expected = "`repository` to be a URL with https://, ssh:// or http://, without a password";
+    checked(d, expected, |s: &String| {
+        // The parser alone would read `https:///x` as the host `x`, and take `HTTPS://`.
+        let starts_well = s.split_once("://").is_some_and(|(scheme, rest)| {
+            ["https", "ssh", "http"].contains(&scheme) && !rest.starts_with('/')
+        });
+        starts_well
+            && is_plain(s, b"/:@%~+")
+            && url::Url::parse(s).is_ok_and(|u| {
+                u.host_str().is_some_and(|h| !h.is_empty())
+                    && u.password().is_none()
+                    && (u.scheme() == "ssh" || u.username().is_empty())
+            })
+    })
+}
+
+fn branch<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let expected = "`branch` to be a branch of letters, digits, '-', '_', '.' and '/'";
+    checked(d, expected, |s: &String| {
+        is_plain(s, b"/") && !s.starts_with('-')
+    })
+}
+
+fn team_path<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let expected = "`path` to be a folder in the repository: relative, without '..', and of \
+                    letters, digits, '-', '_', '.' and '/'";
+    let mut path = checked(d, expected, |s: &String| {
+        is_plain(s, b"/") && !s.starts_with('/') && !s.split('/').any(|part| part == "..")
+    })?;
+    path = path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok(if path.is_empty() {
+        default_path()
+    } else {
+        path
+    })
+}
+
+fn repository_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let expected = "`repository_secret` to be a Kubernetes name";
+    checked(d, expected, |s: &Option<String>| {
+        s.as_deref().is_none_or(is_resource_name)
+    })
+}
+
+/// An http or https URL with a host, and without a user name, a password or a query.
+fn is_plain_http_url(url: &str) -> bool {
+    is_http_url(url) && is_plain(url, b"/:%~+")
+}
+
+fn prometheus<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let expected = "`prometheus` to be an http or https URL with a host";
+    checked(d, expected, |s: &Option<String>| {
+        s.as_deref().is_none_or(is_plain_http_url)
+    })
+}
+
+fn environment_env<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let expected = format!("`env` to have only {}", ENVIRONMENT_ENV.join(", "));
+    let env = checked(d, &expected, |env: &BTreeMap<String, String>| {
+        env.keys().all(|k| ENVIRONMENT_ENV.contains(&k.as_str()))
+    })?;
+    let wrong = |key: &str, ok: fn(&str) -> bool| env.get(key).is_some_and(|v| !ok(v));
+    let expected = if wrong(OTLP_ENDPOINT, is_plain_http_url) {
+        format!(
+            "`env.{OTLP_ENDPOINT}` to be an http or https URL with a host, without a user name, \
+             a password or a query"
+        )
+    } else if wrong(OTLP_PROTOCOL, |v| v == "http/protobuf") {
+        // The runner sends nothing else, and would ignore another value.
+        format!("`env.{OTLP_PROTOCOL}` to be http/protobuf")
+    } else {
+        return Ok(env);
+    };
+    Err(D::Error::invalid_value(
+        Unexpected::Other("value"),
+        &expected.as_str(),
+    ))
+}
+
 /// An agent's `deploy.yaml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1143,5 +1309,86 @@ mod tests {
             let text = base.replacen(from, to, 1);
             assert!(parse_yaml::<ClusterFile>(&text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn an_environment_file_is_read_strictly() {
+        let image = format!("r.example/runner@sha256:{}", "0a".repeat(32));
+        let base = format!(
+            "gitops: flux\nrepository: https://git.example/team.git\nnamespace: agents-staging\nimage: '{image}'\n"
+        );
+        let read = |more: &str| EnvironmentFile::parse(&format!("{base}{more}\n"));
+        let f = read("canary: false").unwrap();
+        assert_eq!((f.branch.as_str(), f.path.as_str()), ("main", "."));
+        assert!(f.env.is_empty() && f.prometheus.is_none());
+        let canary = "canary: true\nprometheus: http://p.monitoring:9090\n";
+        let endpoint = "env: {OTEL_EXPORTER_OTLP_ENDPOINT: 'http://c:4318'}";
+        read(&format!("{canary}{endpoint}")).unwrap();
+        for (path, want) in [
+            (".", "."),
+            ("./", "."),
+            ("./examples/team/", "examples/team"),
+            ("a//b", "a/b"),
+        ] {
+            let f = read(&format!("canary: false\npath: {path}")).unwrap();
+            assert_eq!(f.path, want, "{path}");
+        }
+        for (bad, want) in [
+            ("canary: true", "prometheus: is required"),
+            (canary, "env.OTEL_EXPORTER_OTLP_ENDPOINT: is required"),
+            ("canary: false\nqueue: fast", "queue"),
+            ("canary: false\npath: /a", "`path`"),
+            ("canary: false\npath: a/../b", "`path`"),
+            ("canary: false\npath: 'a*'", "`path`"),
+            ("canary: false\nbranch: '{{ x }}'", "`branch`"),
+            ("canary: false\nprometheus: p:9090", "`prometheus`"),
+            (
+                "canary: false\nrepository_secret: a/b",
+                "`repository_secret`",
+            ),
+            ("canary: false\nenv: {OPENAI_API_KEY: k}", "`env`"),
+            ("canary: false\nenv: {STORAGE_EMULATOR_HOST: k}", "`env`"),
+        ] {
+            let e = read(bad).unwrap_err();
+            assert!(e.contains(want), "{bad}: {e}");
+        }
+        for start in ["canary: false\n", canary] {
+            for value in ["", "collector", "http://u:hunter2@c:4318"] {
+                let env = format!("env: {{OTEL_EXPORTER_OTLP_ENDPOINT: '{value}'}}");
+                let e = read(&format!("{start}{env}")).expect_err(value);
+                let want = "`env.OTEL_EXPORTER_OTLP_ENDPOINT` to be an http or https URL";
+                assert!(e.contains(want), "{value}: {e}");
+                assert!(!e.contains("hunter2"), "{e}");
+            }
+        }
+        let protocol = |value: &str| {
+            let env = format!("env: {{OTEL_EXPORTER_OTLP_PROTOCOL: '{value}'}}");
+            read(&format!("canary: false\n{env}"))
+        };
+        protocol("http/protobuf").unwrap();
+        for value in ["grpc", "http/json", ""] {
+            let e = protocol(value).expect_err(value);
+            let want = "`env.OTEL_EXPORTER_OTLP_PROTOCOL` to be http/protobuf";
+            assert!(e.contains(want), "{value}: {e}");
+            assert!(value.is_empty() || !e.contains(value), "{value}: {e}");
+        }
+        for url in [
+            "HTTPS://git.example/team",
+            "git@github.com:a/b.git",
+            "file:///a",
+            "https:///a",
+            "https://user:pass@git.example/a",
+            "https://token@git.example/a",
+            "https://git.example/{{a}}",
+        ] {
+            let text = base.replace("https://git.example/team.git", &format!("'{url}'"));
+            let e = EnvironmentFile::parse(&format!("{text}canary: false\n")).unwrap_err();
+            assert!(e.contains("`repository`"), "{url}: {e}");
+        }
+        let ssh = base.replace("https://", "ssh://git@");
+        EnvironmentFile::parse(&format!("{ssh}canary: false\n")).unwrap();
+        let argo = base.replace("flux", "argo-cd");
+        let e = EnvironmentFile::parse(&format!("{argo}canary: false\nrepository_secret: s\n"));
+        assert!(e.unwrap_err().contains("only for Flux"));
     }
 }

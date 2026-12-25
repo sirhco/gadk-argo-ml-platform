@@ -1,0 +1,50 @@
+# Written by `lab`. Compares new pods with old ones. Every definition is in parentheses, because `/`
+# and `*` bind tighter than `or` and `>=`.
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata: { name: canary }
+spec:
+  args:
+    # Agents change the first four by their place in this list.
+    - { name: min-runs, value: "20" }
+    - { name: max-error-rate, value: "0.05" }
+    - { name: max-error-ratio, value: "2" }
+    - { name: max-time-ratio, value: "1.5" }
+    - { name: namespace }
+    - { name: agent }
+    - { name: new }
+    - { name: old }
+  metrics:
+    # Neither good nor bad below the minimum, which pauses the canary for a person.
+    - name: enough-runs
+      successCondition: result[0] >= {{args.min-runs}}
+      failureCondition: "false"
+      provider:
+        prometheus:
+          address: "http://prometheus.monitoring:9090"
+          query: |
+            sum(agent_runs_total{revision="{{args.namespace}}.{{args.agent}}.{{args.new}}"}) or vector(0)
+    - name: errors
+      successCondition: result[0] == 0
+      failureCondition: result[0] > 0
+      provider:
+        prometheus:
+          address: "http://prometheus.monitoring:9090"
+          query: |
+            (
+              ((sum(agent_runs_total{revision="{{args.namespace}}.{{args.agent}}.{{args.new}}"})) >= bool {{args.min-runs}})
+              * (((sum(agent_runs_total{revision="{{args.namespace}}.{{args.agent}}.{{args.new}}",outcome="error"}) or vector(0)) / (sum(agent_runs_total{revision="{{args.namespace}}.{{args.agent}}.{{args.new}}"}))) > bool {{args.max-error-rate}})
+              * (((sum(agent_runs_total{revision="{{args.namespace}}.{{args.agent}}.{{args.new}}",outcome="error"}) or vector(0)) / (sum(agent_runs_total{revision="{{args.namespace}}.{{args.agent}}.{{args.new}}"}))) > bool {{args.max-error-ratio}} * ((sum(increase(agent_runs_total{revision="{{args.namespace}}.{{args.agent}}.{{args.old}}",outcome="error"}[10m])) or vector(0)) / ((sum(increase(agent_runs_total{revision="{{args.namespace}}.{{args.agent}}.{{args.old}}"}[10m]))) > 0) or vector(0)))
+            ) or vector(0)
+    - name: slowest-runs
+      successCondition: result[0] == 0
+      failureCondition: result[0] > 0
+      provider:
+        prometheus:
+          address: "http://prometheus.monitoring:9090"
+          query: |
+            (
+              ((sum(agent_runs_total{revision="{{args.namespace}}.{{args.agent}}.{{args.new}}"})) >= bool {{args.min-runs}})
+              * ((histogram_quantile(0.95, sum by (le) (agent_run_duration_seconds_bucket{revision="{{args.namespace}}.{{args.agent}}.{{args.new}}"})))
+                > bool {{args.max-time-ratio}} * (histogram_quantile(0.95, sum by (le) (increase(agent_run_duration_seconds_bucket{revision="{{args.namespace}}.{{args.agent}}.{{args.old}}"}[10m])))))
+            ) or vector(0)

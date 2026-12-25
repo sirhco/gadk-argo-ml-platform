@@ -980,6 +980,10 @@ fn help_explains_every_argument() {
         &["logs"],
         &["stop"],
         &["prompt", "save"],
+        &["env", "new"],
+        &["env", "update"],
+        &["deploy"],
+        &["prompt", "use"],
     ] {
         let out = ok(dir.path(), &[args, &["--help"]].concat());
         let arguments = out.split("Arguments:\n").nth(1).unwrap();

@@ -13,7 +13,8 @@ const RUN_SECONDS: [f64; 16] = [
 
 #[derive(Clone)]
 pub struct Metrics {
-    agent: KeyValue,
+    /// On every metric: the agent and, when it is known, its revision.
+    common: Vec<KeyValue>,
     runs: Counter<u64>,
     duration: Histogram<f64>,
     shed: Counter<u64>,
@@ -24,12 +25,19 @@ pub struct Metrics {
 impl Metrics {
     /// Create after the telemetry providers are installed.
     pub fn new(agent: &str) -> Self {
-        Self::on(&opentelemetry::global::meter("agent-runtime"), agent)
+        let revision = std::env::var("AGENT_REVISION").ok();
+        let meter = opentelemetry::global::meter("agent-runtime");
+        Self::on(&meter, agent, revision.as_deref())
     }
 
-    pub(crate) fn on(meter: &Meter, agent: &str) -> Self {
+    /// `revision` tells the pods of one version from those of another. An empty one is none.
+    pub(crate) fn on(meter: &Meter, agent: &str, revision: Option<&str>) -> Self {
+        let mut common = vec![KeyValue::new("agent", agent.to_owned())];
+        if let Some(revision) = revision.filter(|r| !r.is_empty()) {
+            common.push(KeyValue::new("revision", revision.to_owned()));
+        }
         Self {
-            agent: KeyValue::new("agent", agent.to_owned()),
+            common,
             runs: meter.u64_counter("agent.runs").build(),
             duration: meter
                 .f64_histogram("agent.run.duration")
@@ -46,28 +54,30 @@ impl Metrics {
     }
 
     pub fn run(&self, outcome: &'static str, took: Duration) {
-        let labels = [self.agent.clone(), KeyValue::new("outcome", outcome)];
+        let labels = self.labels("outcome", outcome);
         self.runs.add(1, &labels);
         self.duration.record(took.as_secs_f64(), &labels);
     }
 
     pub fn shed(&self) {
-        self.shed.add(1, std::slice::from_ref(&self.agent));
+        self.shed.add(1, &self.common);
     }
 
     pub fn limit_hit(&self, limit: &'static str) {
-        self.limit_hits
-            .add(1, &[self.agent.clone(), KeyValue::new("limit", limit)]);
+        self.limit_hits.add(1, &self.labels("limit", limit));
     }
 
     /// `kind` is `input` or `output`.
     pub fn tokens(&self, kind: &'static str, count: i32) {
         if let Ok(n) = u64::try_from(count) {
-            self.tokens.record(
-                n,
-                &[self.agent.clone(), KeyValue::new("gen_ai.token.type", kind)],
-            );
+            self.tokens
+                .record(n, &self.labels("gen_ai.token.type", kind));
         }
+    }
+
+    fn labels(&self, key: &'static str, value: &'static str) -> Vec<KeyValue> {
+        let own = KeyValue::new(key, value);
+        self.common.iter().cloned().chain([own]).collect()
     }
 }
 
@@ -86,7 +96,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
             .build();
-        Metrics::on(&provider.meter("test"), "bot").run("ok", Duration::from_secs(51));
+        Metrics::on(&provider.meter("test"), "bot", None).run("ok", Duration::from_secs(51));
         provider.force_flush().unwrap();
         let exported = exporter.get_finished_metrics().unwrap();
         let duration = exported
@@ -104,5 +114,56 @@ mod tests {
         // 51 s must count as under the alert's 60 s.
         let bucket = point.bucket_counts().position(|n| n == 1).unwrap();
         assert!((bounds[bucket] - 60.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn every_metric_has_the_revision_when_there_is_one() {
+        for (revision, want) in [
+            (Some("ns.bot.5d9"), Some("ns.bot.5d9")),
+            (Some(""), None),
+            (None, None),
+        ] {
+            let exporter = InMemoryMetricExporter::default();
+            let provider = SdkMeterProvider::builder()
+                .with_periodic_exporter(exporter.clone())
+                .build();
+            let metrics = Metrics::on(&provider.meter("test"), "bot", revision);
+            metrics.run("ok", Duration::from_secs(1));
+            metrics.shed();
+            metrics.limit_hit("max_model_calls");
+            metrics.tokens("input", 3);
+            provider.force_flush().unwrap();
+            let exported = exporter.get_finished_metrics().unwrap();
+            let all = exported.iter().flat_map(|r| r.scope_metrics());
+            let mut seen = 0;
+            for metric in all.flat_map(|s| s.metrics()) {
+                let labels: Vec<KeyValue> = match metric.data() {
+                    AggregatedMetrics::U64(MetricData::Sum(d)) => d
+                        .data_points()
+                        .flat_map(|p| p.attributes())
+                        .cloned()
+                        .collect(),
+                    AggregatedMetrics::U64(MetricData::Histogram(d)) => d
+                        .data_points()
+                        .flat_map(|p| p.attributes())
+                        .cloned()
+                        .collect(),
+                    AggregatedMetrics::F64(MetricData::Histogram(d)) => d
+                        .data_points()
+                        .flat_map(|p| p.attributes())
+                        .cloned()
+                        .collect(),
+                    _ => panic!("{}: another kind of metric", metric.name()),
+                };
+                let value = |key: &str| {
+                    let found = labels.iter().find(|l| l.key.as_str() == key);
+                    found.map(|l| l.value.to_string())
+                };
+                assert_eq!(value("agent").as_deref(), Some("bot"), "{}", metric.name());
+                assert_eq!(value("revision").as_deref(), want, "{}", metric.name());
+                seen += 1;
+            }
+            assert_eq!(seen, 5);
+        }
     }
 }

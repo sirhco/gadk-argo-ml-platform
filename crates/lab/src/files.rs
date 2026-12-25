@@ -1,9 +1,10 @@
-//! What `lab submit` sends: the files that the input hash covers, by their place in the team folder.
+//! The files that go to a cluster, by their place in the team folder, and what `lab submit` sends:
+//! those that the input hash covers.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use runtime::Error;
 use runtime::commands::{experiment_path, load_team};
@@ -60,12 +61,26 @@ async fn read(root: &Path, agent: &str, experiment: &str) -> Result<(TeamFiles, 
     let path = experiment_path(&dir, experiment)?;
     let plan = ExperimentPlan::load(&dir, &team, &path).await?;
     let inputs = plan.inputs(&team, &[])?;
+    let read = inputs.files().map(|i| (i.path.clone(), i.content.clone()));
+    let files = places(root, read, plan.moved_agent_files()?)?;
+    let env_names = plan.env_names(&team);
+    Ok((TeamFiles { files, env_names }, inputs.sha256()))
+}
+
+/// Files that were read from the team folder `root`, by their place in it. Refuses those that must
+/// not leave it, or that would be other files in a pod, which has no links. `moved` has the agent
+/// files that are not where their name says.
+pub fn places(
+    root: &Path,
+    read: impl IntoIterator<Item = (PathBuf, Vec<u8>)>,
+    moved: BTreeMap<PathBuf, PathBuf>,
+) -> Result<BTreeMap<String, Vec<u8>>, Error> {
     let real_root = root.canonicalize().map_err(|e| Problem::new(root, e))?;
     let mut files = BTreeMap::new();
     let mut names: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut refused = BTreeSet::new();
-    for input in inputs.files() {
-        let path = &input.path;
+    for (path, content) in read {
+        let path = &path;
         let failed = |e| Problem::new(path, e);
         let real = path.canonicalize().map_err(failed)?;
         let place = match allowed_place(root, &real_root, path, &real) {
@@ -77,9 +92,9 @@ async fn read(root: &Path, agent: &str, experiment: &str) -> Result<(TeamFiles, 
         };
         // The link may have led elsewhere when the content was read. What is sent is what the path
         // that was checked has.
-        let is_same = std::fs::read(&real).map_err(failed)? == input.content;
-        let before = files.insert(place.clone(), input.content.clone());
-        if !is_same || before.is_some_and(|b| b != input.content) {
+        let is_same = std::fs::read(&real).map_err(failed)? == content;
+        let before = files.insert(place.clone(), content.clone());
+        if !is_same || before.is_some_and(|b| b != content) {
             return Err(Problem::new(path, "changed while it was read; try again").into());
         }
         names.entry(real).or_default().insert(place);
@@ -95,7 +110,7 @@ async fn read(root: &Path, agent: &str, experiment: &str) -> Result<(TeamFiles, 
     }
     // What an agent file refers to is looked for where a link leads, and in the pod where it is
     // written. Both can exist and differ.
-    for (path, real) in plan.moved_agent_files()? {
+    for (path, real) in moved {
         refused.insert(format!(
             "{}: leads to {}, and in the pod, which has no links, an agent file can then use others than here; put the file itself in the agent folder, and refer to it by its own name",
             path.display(),
@@ -104,21 +119,24 @@ async fn read(root: &Path, agent: &str, experiment: &str) -> Result<(TeamFiles, 
     }
     if !refused.is_empty() {
         let list = refused.into_iter().collect::<Vec<_>>().join("\n");
-        return Err(Error::Setup(format!(
-            "not to be sent to a cluster:\n{list}"
-        )));
+        return Err(Error::Setup(format!("not for a cluster:\n{list}")));
     }
-    let env_names = plan.env_names(&team);
-    Ok((TeamFiles { files, env_names }, inputs.sha256()))
+    Ok(files)
 }
 
-/// The place of the file `path`, which leads to `real`, or why it is not sent.
-fn allowed_place(
-    root: &Path,
-    real_root: &Path,
-    path: &Path,
-    real: &Path,
-) -> Result<String, String> {
+/// Refuses a `path` that leads out of the team folder `root`, or to something hidden in it. There
+/// may be nothing at `path`.
+pub fn check_inside(path: &Path, root: &Path) -> Result<(), Error> {
+    if path.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let real = |p: &Path| p.canonicalize().map_err(|e| Problem::new(p, e));
+    check_real(&real(root)?, &real(path)?).map_err(|why| Problem::new(path, why))?;
+    Ok(())
+}
+
+/// Why nothing may be used that is really at `real`.
+fn check_real(real_root: &Path, real: &Path) -> Result<(), String> {
     let to = real.display();
     let Ok(below) = real.strip_prefix(real_root) else {
         let root = real_root.display();
@@ -128,9 +146,21 @@ fn allowed_place(
     if below.iter().any(is_hidden) {
         return Err(format!("leads to {to}, which is hidden"));
     }
+    Ok(())
+}
+
+/// The place of the file `path`, which leads to `real`, or why it is not sent.
+fn allowed_place(
+    root: &Path,
+    real_root: &Path,
+    path: &Path,
+    real: &Path,
+) -> Result<String, String> {
+    check_real(real_root, real)?;
     let place = place(root, path).ok_or("by its name, it is outside the team folder")?;
     // `..` after a link leads to another folder than the name says.
     if root.join(&place).canonicalize().ok().as_deref() != Some(real) {
+        let to = real.display();
         return Err(format!(
             "leads through a link to {to}, and in the pod, which has no links, it would not"
         ));
@@ -165,7 +195,8 @@ fn place(root: &Path, path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn check_size(files: &BTreeMap<String, Vec<u8>>) -> Result<(), Error> {
+/// Whether one ConfigMap and the object that names its files can hold them.
+pub fn check_size(files: &BTreeMap<String, Vec<u8>>) -> Result<(), Error> {
     let total: usize = files.values().map(Vec::len).sum();
     if total > MAX_BYTES {
         let mut largest: Vec<_> = files.iter().map(|(place, c)| (c.len(), place)).collect();

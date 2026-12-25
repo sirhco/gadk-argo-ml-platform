@@ -1,12 +1,19 @@
-//! `lab prompt save`.
+//! `lab prompt save`, `lab prompt use`, and the prompts of a deploy.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use gadk_prompts::{FileStore, Label, NewVersion, PromptStore as _, validate_name};
+use gadk_prompts::{FileStore, Label, NewVersion, PromptStore as _, PromptVersion, validate_name};
 use granit_parser::{Event, Parser};
-use runtime::commands::{print_note, print_result};
-use runtime::config::{PromptDoc, check_names};
-use runtime::{Error, Problem};
+use runtime::commands::{print_note, print_result, there_are};
+use runtime::config::{PromptDoc, check_names, parse_yaml};
+use runtime::{Error, Problem, Problems};
+use serde::{Deserialize, Serialize};
+
+use crate::deploy;
+use crate::env::Environment;
+use crate::render::{Files, PROMPTS};
+use crate::stage::{Staged, put_in_place, read_folder};
 
 /// Adds the text in `file` as a version of `prompt` in the agent's folder `dir`.
 pub async fn save(
@@ -85,6 +92,246 @@ pub async fn save(
             shell_word(&file.display().to_string())
         ))?;
     }
+    Ok(())
+}
+
+/// A prompt file in an environment, in the form in which gadk writes it. It has no `rollouts`:
+/// until a later version of the platform handles them, an environment must not have any.
+#[derive(Clone, Serialize, Deserialize)]
+struct PromptFile {
+    name: String,
+    #[serde(default)]
+    labels: BTreeMap<String, u32>,
+    #[serde(default)]
+    versions: Vec<PromptVersion>,
+}
+
+impl PromptFile {
+    /// `path` names the file in a message.
+    fn parse(path: &Path, content: &[u8]) -> Result<Self, Problem> {
+        let bad = |e: &dyn std::fmt::Display| Problem::new(path, e);
+        let text = std::str::from_utf8(content).map_err(|e| bad(&e))?;
+        parse_yaml(text).map_err(|e| bad(&e))
+    }
+
+    fn to_yaml(&self) -> Result<Vec<u8>, Error> {
+        let text = serde_saphyr::to_string(self).map_err(Error::runtime)?;
+        Ok(text.into_bytes())
+    }
+
+    fn newest(&self) -> Option<u32> {
+        self.versions.last().map(|v| v.version)
+    }
+}
+
+/// Refuses `rollouts` in a prompt file of an environment.
+pub fn refuse_rollouts(path: &Path, content: &[u8]) -> Result<(), Problem> {
+    let text = String::from_utf8_lossy(content);
+    let doc: PromptDoc = parse_yaml(&text).map_err(|e| Problem::new(path, e))?;
+    if doc.rollouts.is_empty() {
+        return Ok(());
+    }
+    let why = "rollouts: an environment cannot have any yet; remove the key";
+    Err(Problem::new(path, why))
+}
+
+/// The prompts of a deploy, and what to tell about them.
+pub struct Merged {
+    pub files: Files,
+    pub notes: Vec<String>,
+}
+
+/// What a deploy knows about the prompts besides their files.
+pub struct Origin<'a> {
+    pub agent: &'a str,
+    /// The agent's folder in the environment that the source is, or `None` for `agents/`.
+    pub other: Option<&'a Path>,
+    /// Whether the environment's files were compared with their checksums.
+    pub has_sums: bool,
+}
+
+impl Origin<'_> {
+    /// Why version `version` of the prompt `name` is refused, and what helps. `current` is the
+    /// environment's file.
+    fn differs(&self, name: &str, version: &PromptVersion, current: &Path) -> String {
+        let (number, current) = (version.version, current.display());
+        let what = match self.other {
+            None => "the new text",
+            Some(_) => "the text from here",
+        };
+        // `lab prompt save` takes neither.
+        let new = match name.contains('/') || version.config.is_some() {
+            true => format!("add {what} to the file with the next number"),
+            false => format!(
+                "save {what} with `lab prompt save {} {name} --file <file>`",
+                self.agent
+            ),
+        };
+        match self.other {
+            None => format!(
+                "version {number} differs from the one in {current}, and versions never change; first put the old one back from there, then {new}"
+            ),
+            Some(other) => format!(
+                "version {number} differs from the one in {current}: the two environments have different ones for one number, and versions never change. The one here needs a new version in agents/: give {number} there what {current} has, then {new}. After that, start that environment over from agents/: {}. Then repeat this deploy",
+                deploy::start_over(other)
+            ),
+        }
+    }
+}
+
+/// Adds the versions in `source` to the prompt files that the environment has in `current`, whose
+/// labels stay. Both are by the place in `files/`, and come with the agent folder they are in, for
+/// messages.
+pub fn merge(
+    (source_dir, source): (&Path, &Files),
+    (current_dir, current): (&Path, &Files),
+    origin: &Origin<'_>,
+) -> Result<Merged, Error> {
+    let mut out = Merged {
+        files: Files::new(),
+        notes: Vec::new(),
+    };
+    if !origin.has_sums {
+        let why = "the environment's lab.json could not be read, so check these production labels:";
+        out.notes.push(why.to_owned());
+    }
+    let mut problems = Problems::default();
+    for place in source.keys().chain(current.keys()).collect::<BTreeSet<_>>() {
+        let new = source.get(place);
+        let old = current.get(place);
+        let below = place.strip_prefix("agent/").unwrap_or(place);
+        let (new_path, old_path) = (source_dir.join(below), current_dir.join(below));
+        let new = new.map(|c| PromptFile::parse(&new_path, c)).transpose()?;
+        let old = match old {
+            Some(content) => {
+                let old = PromptFile::parse(&old_path, content).map_err(|e| {
+                    let why = format!("{}; get the file back from Git", e.message);
+                    Problem::new(&old_path, why)
+                })?;
+                refuse_rollouts(&old_path, content)?;
+                Some(old)
+            }
+            None => None,
+        };
+        let name = place.strip_prefix(PROMPTS).unwrap_or(place);
+        let name = name.trim_end_matches(".yaml");
+        let is_kept = old
+            .as_ref()
+            .is_some_and(|old| old.labels.contains_key("production"));
+        let merged = match (new, old) {
+            (Some(new), None) => new,
+            (Some(new), Some(old)) => {
+                let mut changed = Vec::new();
+                let merged = merge_one(new, old, &mut changed);
+                for version in changed {
+                    problems.push(&new_path, origin.differs(name, &version, &old_path));
+                }
+                merged
+            }
+            (None, Some(old)) => {
+                out.notes.push(format!(
+                    "prompt {name} stays in the environment, although the agent no longer has it"
+                ));
+                old
+            }
+            (None, None) => continue,
+        };
+        if !origin.has_sums {
+            out.notes.push(match merged.labels.get("production") {
+                Some(live) if is_kept => format!("prompt {name}: production stays version {live}"),
+                Some(live) => {
+                    format!("prompt {name}: production is version {live}, from the source")
+                }
+                None => format!("prompt {name}: no version is in production"),
+            });
+        }
+        if let (Some(live), Some(newest)) = (merged.labels.get("production"), merged.newest())
+            && *live != newest
+        {
+            out.notes.push(format!(
+                "prompt {name}: production is version {live}, the newest is {newest}"
+            ));
+        }
+        out.files.insert(place.clone(), merged.to_yaml()?);
+    }
+    problems.into_result()?;
+    Ok(out)
+}
+
+/// `old` with the versions and labels that only `new` has. Puts the versions with another text or
+/// config into `changed`.
+fn merge_one(new: PromptFile, old: PromptFile, changed: &mut Vec<PromptVersion>) -> PromptFile {
+    let mut versions: BTreeMap<u32, PromptVersion> =
+        old.versions.into_iter().map(|v| (v.version, v)).collect();
+    for version in new.versions {
+        match versions.get(&version.version) {
+            Some(v) if v.template != version.template || v.config != version.config => {
+                changed.push(version);
+            }
+            Some(_) => {}
+            None => {
+                versions.insert(version.version, version);
+            }
+        }
+    }
+    let mut labels = new.labels;
+    labels.extend(old.labels);
+    PromptFile {
+        name: old.name,
+        labels,
+        versions: versions.into_values().collect(),
+    }
+}
+
+/// `lab prompt use`: points the `production` label of a prompt in an environment at `version`.
+pub fn use_version(
+    env: &Environment,
+    agent: &str,
+    prompt: &str,
+    version: u32,
+) -> Result<(), Error> {
+    let dir = env.agent_files(agent)?;
+    let mut files = read_folder(&dir)?;
+    deploy::check_sums(&dir, &files).into_result()?;
+    let place = format!("{PROMPTS}{prompt}.yaml");
+    let Some(content) = files.get(&place) else {
+        let names = files.keys().filter_map(|p| {
+            let name = p.strip_prefix(PROMPTS)?;
+            name.strip_suffix(".yaml").map(str::to_owned)
+        });
+        return Err(Error::Setup(format!(
+            "no prompt {prompt:?} in {}; {}",
+            dir.display(),
+            there_are(names.collect())
+        )));
+    };
+    let path = dir.join(&place);
+    refuse_rollouts(&path, content)?;
+    let mut file = PromptFile::parse(&path, content)?;
+    if !file.versions.iter().any(|v| v.version == version) {
+        let have: Vec<_> = file
+            .versions
+            .iter()
+            .map(|v| v.version.to_string())
+            .collect();
+        let have = have.join(", ");
+        let why = format!("no version {version}; there are: {have}");
+        return Err(Problem::new(&path, why).into());
+    }
+    let before = file.labels.insert("production".to_owned(), version);
+    if before == Some(version) {
+        print_result(format_args!("{prompt}: production is version {version}"))?;
+        return Ok(());
+    }
+    let content = file.to_yaml()?;
+    deploy::set_sum(&dir, &mut files, &place, &content)?;
+    files.insert(place, content);
+    put_in_place(vec![Staged::write(&dir, &files)?])?;
+    let was = before.map_or("no version".to_owned(), |v| format!("version {v}"));
+    print_result(format_args!(
+        "{prompt}: production is now version {version} in {}, before {was}",
+        env.name
+    ))?;
     Ok(())
 }
 

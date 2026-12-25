@@ -1,0 +1,32 @@
+# Written by `lab`. Change the agent and deploy it again instead.
+- { op: replace, path: /spec/selector/matchLabels, value: {"app.kubernetes.io/instance":"my-bot"} }
+- { op: replace, path: /spec/template/metadata/labels, value: {"app.kubernetes.io/instance":"my-bot"} }
+- { op: replace, path: /spec/template/spec/topologySpreadConstraints/0/labelSelector/matchLabels, value: {"app.kubernetes.io/instance":"my-bot"} }
+- { op: add, path: /spec/template/spec/terminationGracePeriodSeconds, value: 315 }
+- { op: add, path: /spec/template/spec/containers/0/env/-, value: {"name":"MAIN_KEY","valueFrom":{"secretKeyRef":{"key":"MAIN_KEY","name":"my-bot-keys"}}} }
+- { op: add, path: /spec/template/spec/containers/0/env/-, value: {"name":"ORDERS_TOKEN","valueFrom":{"secretKeyRef":{"key":"ORDERS_TOKEN","name":"my-bot-keys"}}} }
+- { op: add, path: /spec/template/spec/containers/0/env/-, value: {"name":"SESSION_DATABASE_URL","valueFrom":{"secretKeyRef":{"key":"SESSION_DATABASE_URL","name":"my-bot-keys"}}} }
+- { op: add, path: /spec/template/spec/containers/0/env/-, value: {"name":"SPARE_KEY","valueFrom":{"secretKeyRef":{"key":"SPARE_KEY","name":"my-bot-keys"}}} }
+- { op: add, path: /spec/strategy/canary/steps/2/analysis/args/-, value: {"name":"agent","value":"my-bot"} }
+- { op: add, path: /spec/strategy/canary/steps/5/analysis/args/-, value: {"name":"agent","value":"my-bot"} }
+- op: add
+  path: /spec/template/spec/volumes
+  value:
+    - name: team
+      projected:
+        sources:
+          - configMap:
+              name: files
+              items:
+                - {"key":"f0","path":"agent/agent.yaml"}
+                - {"key":"f1","path":"agent/deploy.yaml"}
+                - {"key":"f2","path":"agent/parts/refunds.yaml"}
+                - {"key":"f3","path":"models.yaml"}
+                - {"key":"f4","path":"platform.yaml"}
+                - {"key":"f5","path":"specs/orders.yaml"}
+                - {"key":"f6","path":"tools.yaml"}
+          - configMap:
+              name: prompts
+              items:
+                - {"key":"billing.SLASH.refund.yaml","path":"agent/prompts/billing/refund.yaml"}
+                - {"key":"main.yaml","path":"agent/prompts/main.yaml"}
