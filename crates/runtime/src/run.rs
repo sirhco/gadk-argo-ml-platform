@@ -386,7 +386,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
             .build();
-        let metrics = Metrics::on(&provider.meter("test"), "bot");
+        let metrics = Metrics::on(&provider.meter("test"), "bot", None);
         let slots = Arc::new(Semaphore::new(1));
         let drive_all = {
             let slots = slots.clone();
