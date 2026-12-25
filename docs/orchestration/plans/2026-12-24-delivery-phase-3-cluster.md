@@ -27,6 +27,8 @@ Also: work on branch `feat/delivery`, made from `docs/delivery-design`. Run comm
 
 **The delivery test has run.** On 2026-12-24, on a machine with 2 CPUs for Docker, the scripts below passed every scenario with both tools, image build included: 11 minutes with Flux and 11 with Argo CD after the preparation, which took up to 5 minutes. They have not run on GitHub's machines, and nothing here has run on Google Cloud.
 
+**From phase 1.** Nothing has tested the sign-in of the example `test_server` yet. In Task 10, the delivery test must also check that a request without a token and one with a wrong token get 401.
+
 ## Spec Coverage
 
 | Requirement | Task(s) |
@@ -1559,7 +1561,7 @@ Change `docs/DATA_CONTRACTS.md`:
 +| `image` | required | The runner, `<name>@sha256:<digest>` |
 +| `canary` | required | Whether a new version starts with a few pods |
 +| `prometheus` | none | URL that Argo Rollouts asks. Required with a canary. |
-+| `env` | none | Plain settings. Only `GOOGLE_CLOUD_PROJECT`, `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_PROTOCOL` are allowed, so that no key ends up here. The endpoint is required with a canary. |
++| `env` | none | Plain settings. Only `GOOGLE_CLOUD_PROJECT`, `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_PROTOCOL` are allowed, so that no key ends up here. The endpoint is required with a canary; it is an http or https URL without a user name, a password or a query. The protocol may only be `http/protobuf`, the one the runner sends. |
 +
 +In `deploy/<env>/platform.yaml`, `listen` must be `0.0.0.0:8080`. A prompt file in `deploy/` must have no `rollouts`.
 +

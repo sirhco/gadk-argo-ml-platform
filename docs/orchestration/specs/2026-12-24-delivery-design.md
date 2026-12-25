@@ -131,7 +131,7 @@ Agents are in `agents/`, so that an agent can be called `base` or `setup`. `lab 
 | `image` | The runner, `<name>@sha256:<digest>` |
 | `canary` | `true` or `false` |
 | `prometheus` | URL that Argo Rollouts asks; required with a canary |
-| `env` | Plain settings: `GOOGLE_CLOUD_PROJECT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL`. The endpoint is required with a canary |
+| `env` | Plain settings: `GOOGLE_CLOUD_PROJECT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL`. The endpoint is required with a canary; it is an http or https URL without a user name, a password or a query. The protocol may only be `http/protobuf`, the one the runner sends |
 
 ### Files of an agent
 
