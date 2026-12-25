@@ -10,6 +10,13 @@ use serde_json::Value;
 
 const IMAGE: &str =
     "r.example/runner@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const CANARY: [&str; 4] = [
+    "--prometheus",
+    "http://prometheus.monitoring:9090",
+    "--otlp-endpoint",
+    "http://collector.monitoring:4318",
+];
+
 /// Runs `lab` and returns its exit code, stdout and stderr.
 fn lab(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_lab"))
@@ -156,6 +163,40 @@ fn new_env(dir: &Path, name: &str, tool: &str, more: &[&str]) {
     ok(dir, &[&args, more].concat());
 }
 
+/// A team with `my-bot` in the environment `staging`, with Flux and a canary.
+fn deployed() -> tempfile::TempDir {
+    let dir = team();
+    new_env(dir.path(), "staging", "flux", &CANARY);
+    ok(dir.path(), &["deploy", "my-bot", "staging"]);
+    dir
+}
+
+const FILES: &str = "deploy/staging/agents/my-bot/files";
+
+/// The objects of a Kustomize folder by kind and name; `None` without kubectl on a laptop.
+fn render(dir: &Path) -> Option<BTreeMap<String, Value>> {
+    let out = Command::new("kubectl").arg("kustomize").arg(dir).output();
+    let out = match out {
+        Ok(out) => out,
+        Err(e) if std::env::var_os("CI").is_none() => {
+            eprintln!("not rendered, without kubectl: {e}");
+            return None;
+        }
+        Err(e) => panic!("kubectl: {e}"),
+    };
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}: {err}", dir.display());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let docs = text.split("\n---\n").filter(|d| !d.trim().is_empty());
+    let objects = docs.map(|doc| {
+        let object: Value = serde_saphyr::from_str(doc).unwrap();
+        let (kind, name) = (&object["kind"], &object["metadata"]["name"]);
+        let name = format!("{}/{}", kind.as_str().unwrap(), name.as_str().unwrap());
+        (name, object)
+    });
+    Some(objects.collect())
+}
+
 #[test]
 fn documents_with_one_name_stay_apart() {
     let dir = team();
@@ -175,6 +216,421 @@ fn documents_with_one_name_stay_apart() {
         let copy = read(p, &format!("deploy/staging/{spec}"));
         assert_eq!(copy.contains("# other"), is_other, "{tool}: {spec}");
     }
+}
+
+/// Every name that `lab new` allows works, those of `lab`'s own files too.
+#[test]
+fn an_agent_can_have_the_name_of_a_file() {
+    let dir = deployed();
+    let p = dir.path();
+    for name in ["kustomization", "setup", "files"] {
+        std::fs::create_dir(p.join("agents").join(name)).unwrap();
+        for (path, text) in tree(&p.join("agents/my-bot")) {
+            let text = text.replace("name: my_bot", &format!("name: {name}"));
+            let text = text.replace("name: refunds", &format!("name: {name}_refunds"));
+            write(p, &format!("agents/{name}/{path}"), &text);
+        }
+        ok(p, &["deploy", name, "staging"]);
+    }
+    let Some(entries) = render(&p.join("deploy/staging/gitops")) else {
+        return;
+    };
+    let names: Vec<_> = entries.keys().map(String::as_str).collect();
+    let want =
+        ["files", "kustomization", "my-bot", "setup"].map(|n| format!("Kustomization/agent-{n}"));
+    assert_eq!(names, want);
+}
+
+#[test]
+fn an_agent_has_the_objects_and_settings_of_the_contract() {
+    let dir = deployed();
+    let Some(objects) = render(&dir.path().join("deploy/staging/agents/my-bot")) else {
+        return;
+    };
+    let names: Vec<_> = objects.keys().map(String::as_str).collect();
+    let files = names
+        .iter()
+        .find(|n| n.starts_with("ConfigMap/my-bot-files-"));
+    let files = *files.unwrap();
+    assert_eq!(
+        names,
+        [
+            "AnalysisTemplate/my-bot-canary",
+            files,
+            "ConfigMap/my-bot-prompts",
+            "NetworkPolicy/my-bot-agent",
+            "PodDisruptionBudget/my-bot-agent",
+            "Rollout/my-bot-agent",
+            "Service/my-bot-agent",
+            "ServiceAccount/my-bot-agent",
+        ]
+    );
+    for (name, object) in &objects {
+        assert_eq!(object["metadata"]["namespace"], "agents-staging", "{name}");
+    }
+    let meta = &objects[files]["metadata"];
+    assert_eq!(meta["labels"]["lab/files"], "hashed");
+    for (key, value) in [
+        ("argocd.argoproj.io/sync-options", "Prune=false"),
+        ("argocd.argoproj.io/compare-options", "IgnoreExtraneous"),
+        ("kustomize.toolkit.fluxcd.io/prune", "disabled"),
+    ] {
+        assert_eq!(meta["annotations"][key], value);
+    }
+    let prompts = &objects["ConfigMap/my-bot-prompts"];
+    assert!(prompts["metadata"]["annotations"].is_null());
+    assert!(prompts["data"]["billing.SLASH.refund.yaml"].is_string());
+
+    let spec = &objects["Rollout/my-bot-agent"]["spec"];
+    let pod = &spec["template"]["spec"];
+    let instance = |v: &Value| v["app.kubernetes.io/instance"] == "my-bot";
+    assert!(instance(&spec["selector"]["matchLabels"]));
+    assert!(instance(&spec["template"]["metadata"]["labels"]));
+    assert!(instance(
+        &objects["Service/my-bot-agent"]["spec"]["selector"]
+    ));
+    for (object, path) in [
+        ("PodDisruptionBudget/my-bot-agent", "selector"),
+        ("NetworkPolicy/my-bot-agent", "podSelector"),
+    ] {
+        assert!(
+            instance(&objects[object]["spec"][path]["matchLabels"]),
+            "{object}"
+        );
+    }
+    assert_eq!(spec["replicas"], 3);
+    assert_eq!(pod["serviceAccountName"], "my-bot-agent");
+    assert_eq!(pod["automountServiceAccountToken"], false);
+    assert_eq!(pod["terminationGracePeriodSeconds"], 315);
+    let sources = pod["volumes"][0]["projected"]["sources"]
+        .as_array()
+        .unwrap();
+    let maps: Vec<_> = sources.iter().map(|s| &s["configMap"]["name"]).collect();
+    assert_eq!(
+        maps,
+        [files.strip_prefix("ConfigMap/").unwrap(), "my-bot-prompts"]
+    );
+
+    // Each key as a reference, and no other.
+    let env = pod["containers"][0]["env"].as_array().unwrap();
+    let secrets = env.iter().filter_map(|e| {
+        let from = &e["valueFrom"]["secretKeyRef"];
+        assert!(from.is_null() || (from["name"] == "my-bot-keys" && from["key"] == e["name"]));
+        from["key"].as_str()
+    });
+    let want = [
+        "MAIN_KEY",
+        "ORDERS_TOKEN",
+        "SESSION_DATABASE_URL",
+        "SPARE_KEY",
+    ];
+    assert_eq!(secrets.collect::<Vec<_>>(), want);
+    assert!(
+        env.iter()
+            .any(|e| e["name"] == "OTEL_EXPORTER_OTLP_ENDPOINT")
+    );
+
+    let steps = spec["strategy"]["canary"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 6);
+    for step in [2, 5] {
+        let analysis = &steps[step]["analysis"];
+        assert_eq!(analysis["templates"][0]["templateName"], "my-bot-canary");
+        let args = analysis["args"].as_array().unwrap();
+        let names: Vec<_> = args.iter().map(|a| a["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["namespace", "new", "old", "agent"]);
+        assert_eq!(args[3]["value"], "my-bot");
+    }
+}
+
+#[test]
+fn the_team_can_change_replicas_resources_and_thresholds() {
+    let dir = deployed();
+    let p = dir.path();
+    let path = "deploy/staging/agents/my-bot/kustomization.yaml";
+    let text = read(p, path);
+    let (head, patches) = text.split_once("# patches:").unwrap();
+    let patches = format!("# patches:{patches}").replace("\n# ", "\n");
+    let patches = patches.trim_start_matches("# ");
+    let changed = patches
+        .replace("replicas, value: 3", "replicas, value: 5")
+        .replace("cpu: 250m", "cpu: 2")
+        .replace("args/0/value, value: \"20\"", "args/0/value, value: \"7\"");
+    write(p, path, &format!("{head}{changed}"));
+    let Some(objects) = render(&p.join("deploy/staging/agents/my-bot")) else {
+        return;
+    };
+    let spec = &objects["Rollout/my-bot-agent"]["spec"];
+    assert_eq!(spec["replicas"], 5);
+    let container = &spec["template"]["spec"]["containers"][0];
+    assert_eq!(container["resources"]["requests"]["cpu"], 2);
+    assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
+    let args = &objects["AnalysisTemplate/my-bot-canary"]["spec"]["args"];
+    assert_eq!(
+        (&args[0]["name"], &args[0]["value"]),
+        (&"min-runs".into(), &"7".into())
+    );
+    assert_eq!(args.as_array().unwrap().len(), 8);
+    // It stays as it is in every later deploy.
+    ok(p, &["deploy", "my-bot", "staging"]);
+    assert!(read(p, path).contains("replicas, value: 5"));
+}
+
+#[test]
+fn a_deploy_copies_what_the_pod_needs() {
+    let dir = deployed();
+    let p = dir.path();
+    let files = tree(&p.join(FILES));
+    let names: Vec<_> = files.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "agent/agent.yaml",
+            "agent/deploy.yaml",
+            "agent/parts/refunds.yaml",
+            "agent/prompts/billing/refund.yaml",
+            "agent/prompts/main.yaml",
+            "kustomization.yaml",
+            "lab.json",
+            "models.yaml",
+            "patch.yaml",
+            "platform.yaml",
+            "specs/orders.yaml",
+            "tools.yaml",
+        ]
+    );
+    let tools = read(p, "deploy/staging/tools.yaml");
+    assert!(
+        tools.contains("spec: \"specs/orders.yaml\" # ours"),
+        "{tools}"
+    );
+    assert!(tools.starts_with("# The team's tools."), "{tools}");
+    assert!(
+        read(p, "deploy/staging/gitops/kustomization.yaml").contains("[\"agent-my-bot.yaml\"]")
+    );
+}
+
+#[test]
+fn production_gets_what_staging_has() {
+    let dir = deployed();
+    let p = dir.path();
+    new_env(p, "production", "flux", &CANARY);
+    edit(
+        p,
+        "deploy/production/platform.yaml",
+        "audience: a",
+        "audience: production",
+    );
+    // The source goes on; staging is what was tested.
+    edit(p, "agents/my-bot/agent.yaml", "model: main", "model: other");
+    edit(p, "models.yaml", "model: m,", "model: m2,");
+    write(
+        p,
+        "agents/my-bot/prompts/main.yaml",
+        &prompt("main", &["One.", "Two."]),
+    );
+    ok(p, &["deploy", "my-bot", "production", "--from", "staging"]);
+    let staging = tree(&p.join(FILES));
+    let production = tree(&p.join("deploy/production/agents/my-bot/files"));
+    for (path, text) in &staging {
+        let same = !["platform.yaml", "kustomization.yaml", "lab.json"].contains(&path.as_str());
+        assert_eq!(production[path] == *text, same, "{path}");
+    }
+    assert_eq!(staging.len(), production.len());
+    assert!(production["platform.yaml"].contains("production"));
+    assert!(production["lab.json"].contains("\"source\": \"staging\""));
+
+    // From itself, it gets only the environment's own files.
+    edit(
+        p,
+        "deploy/staging/platform.yaml",
+        "audience: a",
+        "audience: b",
+    );
+    ok(p, &["deploy", "my-bot", "staging", "--from", "staging"]);
+    let after = tree(&p.join(FILES));
+    assert!(after["platform.yaml"].contains("audience: b"));
+    assert_eq!(after["agent/agent.yaml"], staging["agent/agent.yaml"]);
+    assert_eq!(after["models.yaml"], staging["models.yaml"]);
+}
+
+#[test]
+fn prompts_keep_the_labels_of_the_environment() {
+    let dir = deployed();
+    let p = dir.path();
+    let source = "agents/my-bot/prompts/main.yaml";
+    let there = format!("{FILES}/agent/prompts/main.yaml");
+    let deploy = ["deploy", "my-bot", "staging"];
+    let mut text = prompt("main", &["One.", "Two."]);
+    text = text.replace("production: 1", "production: 2\n  beta: 2");
+    text += "rollouts: {production: {version: 1, percent: 10}}\n";
+    // Only the notes on version 1 change.
+    text = text.replacen("message: ''", "message: 'why'", 1);
+    write(p, source, &text);
+    let said = ok(p, &deploy);
+    assert!(
+        said.contains("prompt main: production is version 1, the newest is 2"),
+        "{said}"
+    );
+    let got = read(p, &there);
+    assert!(
+        got.contains("production: 1") && got.contains("beta: 2"),
+        "{got}"
+    );
+    assert!(got.contains("Two.") && !got.contains("rollouts"), "{got}");
+    assert!(!got.contains("why"), "{got}");
+
+    // A version never changes.
+    let before = tree(p);
+    write(p, source, &text.replace("template: One.", "template: Uno."));
+    let (code, _, err) = lab(p, &deploy);
+    assert!(code == 1 && err.contains("version 1 differs"), "{err}");
+    assert!(err.contains("agents/my-bot/prompts/main.yaml"), "{err}");
+    write(p, source, &text);
+    assert_eq!(tree(p), before);
+
+    // A prompt that is gone stays, because old pods may still read it.
+    std::fs::remove_file(p.join("agents/my-bot/prompts/billing/refund.yaml")).unwrap();
+    let parts = "agents/my-bot/parts/refunds.yaml";
+    edit(
+        p,
+        parts,
+        "instruction_prompt: billing/refund",
+        "instruction: Refund.",
+    );
+    let said = ok(p, &deploy);
+    assert!(said.contains("prompt billing/refund stays"), "{said}");
+    read(p, &format!("{FILES}/agent/prompts/billing/refund.yaml"));
+
+    new_env(p, "production", "flux", &CANARY);
+    let rollout = "\nrollouts: {production: {version: 1, percent: 10}}\n";
+    write(p, &there, &(read(p, &there) + rollout));
+    let (code, _, err) = lab(p, &deploy);
+    assert!(code == 1 && err.contains("rollouts:"), "{err}");
+    let promote = ["deploy", "my-bot", "production", "--from", "staging"];
+    let (code, _, err) = lab(p, &promote);
+    assert!(code == 1 && err.contains("rollouts:"), "{err}");
+    assert!(!p.join("deploy/production/agents").exists());
+}
+
+#[test]
+fn a_refused_deploy_changes_nothing() {
+    let big = format!("# {}\n", "x".repeat(1_000_001));
+    let many = prompt("main", &["One.", "x".repeat(930_000).as_str()]);
+    let agent = "agents/my-bot/agent.yaml";
+    let env = "deploy/staging";
+    let models = MODELS.replace("api_key_env: SPARE_KEY", "api_key_env: POD_NAME");
+    let endpoint = MODELS.replace("SPARE_KEY", "OTEL_EXPORTER_OTLP_ENDPOINT");
+    let scripted = "name: my_bot\nmodel: scripted\ninstruction: Hi.\n";
+    let fallback = "models:\n  main: {provider: fake, model: m, fallback: spare}\n  spare: {provider: fake, model: s}\n";
+    let platform = read(team().path(), "platform.yaml");
+    let port = format!("listen: 0.0.0.0:9000\n{platform}");
+    let outside = "tools:\n  orders: {type: openapi, spec: ../../documents/orders.yaml, endpoints: {live: 'https://o.example'}}\n";
+    for (path, text, want) in [
+        (agent.to_owned(), scripted, "\"scripted\" is fake"),
+        ("models.yaml".to_owned(), fallback, "is fake"),
+        ("agents/my-bot/big.txt".to_owned(), big.as_str(), "1000000"),
+        ("agents/my-bot/a=b".to_owned(), "", "'='"),
+        (
+            "agents/my-bot/prompts/main.yaml".to_owned(),
+            &many,
+            "900 KiB",
+        ),
+        (
+            format!("{env}/platform.yaml"),
+            &port,
+            "listen: must be 0.0.0.0:8080",
+        ),
+        (format!("{env}/platform.yaml"), "{}", "auth: is required"),
+        (
+            format!("{env}/tools.yaml"),
+            outside,
+            "outside the team folder",
+        ),
+        ("models.yaml".to_owned(), &models, "POD_NAME is a variable"),
+        ("models.yaml".to_owned(), &endpoint, "ENDPOINT is set twice"),
+    ] {
+        for first in [true, false] {
+            let dir = team();
+            let p = dir.path();
+            new_env(p, "staging", "flux", &CANARY);
+            if !first {
+                ok(p, &["deploy", "my-bot", "staging"]);
+            }
+            write(p, &path, text);
+            let before = tree(p);
+            let (code, _, err) = lab(p, &["deploy", "my-bot", "staging"]);
+            assert_eq!(code, 1, "{path}: {err}");
+            let shown = &err[..err.len().min(900)];
+            assert!(err.contains(want), "{path} lacks {want:?}: {shown}");
+            assert_eq!(tree(p), before, "{path}");
+            assert_eq!(p.join("deploy/staging/agents").exists(), !first, "{path}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deploy_takes_no_file_from_elsewhere() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "secret.txt", "s");
+    std::fs::write(outside.path().join("bytes"), [0xff, 0xfe]).unwrap();
+    let dir = deployed();
+    let p = dir.path();
+    let agent = p.join("agents/my-bot");
+    let before = tree(&p.join("deploy"));
+    for (link, target, want) in [
+        (
+            "notes.txt",
+            outside.path().join("secret.txt"),
+            "outside the team folder",
+        ),
+        ("notes.txt", agent.join(".notes"), "which is hidden"),
+        (
+            "parts/refunds.yaml",
+            agent.join("real.yaml"),
+            "has no links",
+        ),
+    ] {
+        let old = std::fs::read_to_string(agent.join(link)).ok();
+        write(&agent, "real.yaml", &read(&agent, "parts/refunds.yaml"));
+        let _ = std::fs::remove_file(agent.join(link));
+        symlink(&target, agent.join(link)).unwrap();
+        let (code, _, err) = lab(p, &["deploy", "my-bot", "staging"]);
+        assert!(code == 1 && err.contains(want), "{link}: {err}");
+        assert_eq!(tree(&p.join("deploy")), before);
+        std::fs::remove_file(agent.join(link)).unwrap();
+        std::fs::remove_file(agent.join("real.yaml")).unwrap();
+        if let Some(old) = old {
+            write(&agent, link, &old);
+        }
+    }
+    std::fs::copy(outside.path().join("bytes"), agent.join("bytes")).unwrap();
+    let (code, _, err) = lab(p, &["deploy", "my-bot", "staging"]);
+    assert!(code == 1 && err.contains("is not UTF-8"), "{err}");
+    assert_eq!(tree(&p.join("deploy")), before);
+}
+
+#[test]
+fn argo_cd_gets_a_warning_about_another_path() {
+    let dir = team();
+    let p = dir.path();
+    new_env(p, "staging", "argo-cd", &CANARY);
+    ok(p, &["deploy", "my-bot", "staging"]);
+    let update = ["env", "update", "staging"];
+    assert!(!ok(p, &update).contains("warning"));
+    edit(
+        p,
+        "deploy/staging/environment.yaml",
+        "path: \".\"",
+        "path: examples/team",
+    );
+    let said = ok(p, &update);
+    assert!(
+        said.contains("examples/team/deploy/staging/agents/*"),
+        "{said}"
+    );
+    assert!(!p.join("deploy/staging/gitops").exists());
 }
 
 #[test]
@@ -236,6 +692,9 @@ fn a_new_environment_is_whole_or_absent() {
     std::fs::remove_file(p.join("platform.yaml")).unwrap();
     new_env(p, "other", "argo-cd", &["--no-canary"]);
     assert!(read(p, "deploy/other/platform.yaml").contains("SESSION_DATABASE_URL"));
+    ok(p, &["validate"]);
+    assert_eq!(lab(p, &["deploy", "my-bot", "nope"]).0, 1);
+    assert_eq!(lab(p, &["deploy", "nope", "other"]).0, 1);
 }
 
 #[test]

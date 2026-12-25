@@ -2,6 +2,7 @@
 
 mod chat;
 mod cluster;
+mod deploy;
 mod env;
 mod files;
 mod follow;
@@ -31,7 +32,7 @@ use runtime::validate::validate;
 use runtime::{Error, commands};
 use tokio::io::BufReader;
 
-use crate::env::NewEnvironment;
+use crate::env::{Environment, NewEnvironment};
 use crate::job::Submission;
 use crate::kubectl::Kubectl;
 
@@ -122,6 +123,17 @@ enum Command {
     Env {
         #[command(subcommand)]
         command: EnvCommand,
+    },
+    /// Write an agent's files for an environment to deploy/. Nothing reaches the cluster until they
+    /// are merged.
+    Deploy {
+        /// The agent's folder in agents/.
+        agent: String,
+        /// The environment's folder in deploy/.
+        env: String,
+        /// Take the agent as it is in this environment, for example to promote it from staging.
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Manage prompts.
     Prompt {
@@ -386,6 +398,14 @@ async fn run(command: Command) -> Result<u8, Error> {
             command: EnvCommand::Update { env, image },
         } => {
             env::update(&root, &env, image.as_deref())?;
+            Ok(0)
+        }
+        Command::Deploy { agent, env, from } => {
+            if from.is_none() {
+                agent_dir(&root, &agent)?;
+            }
+            let env = Environment::load(&root, &env)?;
+            deploy::deploy(&root, &agent, &env, from.as_deref()).await?;
             Ok(0)
         }
         Command::Prompt {

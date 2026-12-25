@@ -46,6 +46,19 @@ impl Environment {
     pub fn agents(&self) -> Result<BTreeSet<String>, Error> {
         folders(&self.dir.join("agents"))
     }
+
+    /// The `files/` of an agent that is deployed there.
+    pub fn agent_files(&self, agent: &str) -> Result<PathBuf, Error> {
+        let dir = self.dir.join("agents").join(agent).join("files");
+        if check_agent_name(agent).is_ok() && dir.is_dir() {
+            return Ok(dir);
+        }
+        let names = there_are(self.agents()?.into_iter().collect());
+        Err(Error::Setup(format!(
+            "no agent {agent:?} in the environment {}; {names}",
+            self.name
+        )))
+    }
 }
 
 /// The environments: the folders in `deploy/` with an `environment.yaml`.

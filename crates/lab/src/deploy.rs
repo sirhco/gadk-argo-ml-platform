@@ -1,0 +1,299 @@
+//! `lab deploy`: an agent's files for an environment.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use runtime::agent::{AgentBundle, LoadOptions};
+use runtime::commands::{load_team, print_note, print_result, refuse_fake_models, required};
+use runtime::config::{PlatformFile, ToolsFile, read_yaml};
+use runtime::experiment::moved_agent_files;
+use runtime::inputs::folder_files;
+use runtime::tools::EndpointKind;
+use runtime::validate::validate;
+use runtime::{Error, Problem, Problems};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::env::{Environment, shared};
+use crate::files::{check_size, places};
+use crate::prompt::{self, Merged};
+use crate::render::{self, Files, OWN_VARIABLES, prompt_key};
+use crate::stage::{Staged, put_in_place, read_folder};
+
+/// What `lab` knows about an agent's `files/`, which holds this file.
+const RECORD: &str = "lab.json";
+/// What pods mount, and what is only for Kustomize.
+const GENERATED: [&str; 3] = ["kustomization.yaml", "patch.yaml", RECORD];
+/// A key of a ConfigMap has at most this many characters.
+const MAX_KEY: usize = 253;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    /// The version of `lab`.
+    lab: String,
+    /// `agents`, or the environment the files came from.
+    source: String,
+    /// The SHA-256 of every other file.
+    files: BTreeMap<String, String>,
+}
+
+/// Where the files of a deploy come from.
+struct Source {
+    name: String,
+    /// The folder that the files may not leave.
+    root: PathBuf,
+    /// The agent folder, relative to `root`.
+    agent: String,
+}
+
+/// Writes the agent's files to the environment, from `agents/` or from another environment.
+pub async fn deploy(
+    root: &Path,
+    agent: &str,
+    env: &Environment,
+    from: Option<&str>,
+) -> Result<(), Error> {
+    let source = match from {
+        None => Source {
+            name: "agents".to_owned(),
+            root: root.to_path_buf(),
+            agent: format!("agents/{agent}"),
+        },
+        Some(other) => Source {
+            name: other.to_owned(),
+            root: Environment::load(root, other)?.agent_files(agent)?,
+            agent: "agent".to_owned(),
+        },
+    };
+    let own = env.dir.join("agents").join(agent);
+    let target = own.join("files");
+    let is_first = own.symlink_metadata().is_err();
+    if !is_first && !own.join("kustomization.yaml").is_file() {
+        return Err(Error::Setup(format!(
+            "{} has no kustomization.yaml, which is the team's; get it back from Git, or remove the folder to deploy anew",
+            own.display()
+        )));
+    }
+
+    let mut files = collect(&source, env).await?;
+    let new = split_prompts(&mut files);
+    if from.is_some() {
+        for (place, content) in &new {
+            prompt::refuse_rollouts(&source.root.join(place), content)?;
+        }
+    }
+    let mut current = match target.is_dir() {
+        true => read_folder(&target)?,
+        false => Files::new(),
+    };
+    let current = split_prompts(&mut current);
+    let Merged {
+        files: prompts,
+        notes,
+    } = prompt::merge(
+        (&source.root.join(&source.agent), &new),
+        (&target.join("agent"), &current),
+    )?;
+    check(&files, &prompts, &own)?;
+    files.extend(prompts);
+
+    // The first deploy makes the whole folder, a later one only `files/`.
+    let (staged, below) = match is_first {
+        true => {
+            let own_file = render::team_kustomization(env).into_bytes();
+            let first = [("kustomization.yaml".to_owned(), own_file)].into();
+            (Staged::write(&own, &first)?, "files")
+        }
+        false => (Staged::write(&target, &Files::new())?, ""),
+    };
+    staged.add(below, &files)?;
+    let copy = staged.path().join(below);
+    let elsewhere = |e: Error| match e {
+        Error::Runtime(_) => e,
+        e => Error::Setup(format!("the files do not work in the environment: {e}")),
+    };
+    check_copy(&copy).await.map_err(elsewhere)?;
+    let mut generated = generate(env, agent, &copy, &files)
+        .await
+        .map_err(elsewhere)?;
+    let sums = files.iter().chain(&generated);
+    let record = Record {
+        lab: env!("CARGO_PKG_VERSION").to_owned(),
+        source: source.name,
+        files: sums.map(|(p, c)| (p.clone(), sha256(c))).collect(),
+    };
+    generated.insert(RECORD.to_owned(), to_json(&record)?);
+    staged.add(below, &generated)?;
+
+    let mut all = vec![staged];
+    let mut agents = env.agents()?;
+    agents.insert(agent.to_owned());
+    for (folder, files) in shared(env, &agents) {
+        if folder == "gitops" {
+            all.push(Staged::write(&env.dir.join(folder), &files)?);
+        }
+    }
+    put_in_place(all)?;
+    print_result(format_args!("wrote {}", target.display()))?;
+    for note in notes {
+        print_note(note);
+    }
+    print_result("next: commit it and open a pull request")?;
+    Ok(())
+}
+
+/// The agent's files, `models.yaml`, and the environment's `platform.yaml`, `tools.yaml` and OpenAPI
+/// documents, by their place in `files/`. The agent works with them where they are.
+async fn collect(source: &Source, env: &Environment) -> Result<Files, Error> {
+    let models = source.root.join("models.yaml");
+    let tools = env.dir.join("tools.yaml");
+    let dir = source.root.join(&source.agent);
+    let team = load_team(&models, &tools)?;
+    AgentBundle::load(&dir, &team, &stand_ins()).await?;
+    let read = |path: PathBuf| match std::fs::read(&path) {
+        Ok(content) => Ok((path, content)),
+        Err(e) => Err(Problem::new(&path, e)),
+    };
+
+    let skipped = ["evals", "experiments"].map(|n| dir.join(n).canonicalize());
+    let skipped: Vec<PathBuf> = skipped.into_iter().flatten().collect();
+    let mut found = Vec::new();
+    for (_, path) in folder_files("agent", &dir, &skipped)? {
+        found.push(read(path)?);
+    }
+    found.push(read(models)?);
+    let moved = moved_agent_files(&dir, [&PathBuf::from("agent.yaml")])?;
+    let prefix = format!("{}/", source.agent);
+    let mut files: Files = places(&source.root, found, moved)?
+        .into_iter()
+        .map(|(place, content)| match place.strip_prefix(&prefix) {
+            Some(rest) => (format!("agent/{rest}"), content),
+            None => (place, content),
+        })
+        .collect();
+
+    let mut found = vec![read(env.dir.join("platform.yaml"))?, read(tools.clone())?];
+    let file = ToolsFile::load(&tools).map_err(Error::Invalid)?;
+    for spec in file.tools.values().filter_map(|t| t.spec.as_ref()) {
+        found.push(read(env.dir.join(spec))?);
+    }
+    for (place, content) in places(&env.dir, found, BTreeMap::new())? {
+        if GENERATED.contains(&place.as_str()) || files.contains_key(&place) {
+            let path = env.dir.join(&place);
+            let why = "an agent's files already have this name; move it to specs/";
+            return Err(Problem::new(path, why).into());
+        }
+        files.insert(place, content);
+    }
+    Ok(files)
+}
+
+fn stand_ins() -> LoadOptions {
+    LoadOptions {
+        stand_ins: true,
+        ..LoadOptions::new(EndpointKind::Live)
+    }
+}
+
+/// Takes the prompt files out of `files`.
+fn split_prompts(files: &mut Files) -> Files {
+    let (prompts, rest) = std::mem::take(files)
+        .into_iter()
+        .partition(|(place, _)| prompt_key(place).is_some());
+    *files = rest;
+    prompts
+}
+
+/// What Kustomize and ConfigMaps can hold.
+fn check(files: &Files, prompts: &Files, own: &Path) -> Result<(), Error> {
+    check_size(files)?;
+    let mut problems = Problems::default();
+    for (place, content) in files.iter().chain(prompts) {
+        let path = own.join("files").join(place);
+        if std::str::from_utf8(content).is_err() {
+            problems.push(&path, "is not UTF-8 text, and only text can be deployed");
+        }
+        if place.contains('=') {
+            problems.push(&path, "Kustomize does not take a '=' in the name of a file");
+        }
+        if prompt_key(place).is_some_and(|key| key.len() > MAX_KEY) {
+            problems.push(&path, "the prompt's name is too long for a ConfigMap");
+        }
+    }
+    problems.into_result()
+}
+
+/// Checks an agent's `files/` as the pod will find them.
+pub async fn check_copy(dir: &Path) -> Result<(), Error> {
+    let agent = [dir.join("agent")];
+    validate(&dir.join("models.yaml"), &dir.join("tools.yaml"), &agent).await
+}
+
+/// `kustomization.yaml` and `patch.yaml` for the files in `dir`, which are `files`. Refuses what
+/// `runner serve` would refuse in the pod.
+pub async fn generate(
+    env: &Environment,
+    agent: &str,
+    dir: &Path,
+    files: &Files,
+) -> Result<Files, Error> {
+    let team = load_team(&dir.join("models.yaml"), &dir.join("tools.yaml"))?;
+    let folder = dir.join("agent");
+    let bundle = AgentBundle::load(&folder, &team, &stand_ins()).await?;
+    refuse_fake_models(&team, &folder, EndpointKind::Live).await?;
+    let path = dir.join("platform.yaml");
+    let platform = read_platform(&path)?;
+    let mut keys = team.env_names(&bundle.models, &bundle.tools);
+    let (_, sessions) = required(&path, &platform)?;
+    keys.insert(sessions.url_env.clone());
+    check_variables(env, &keys)?;
+    let agent = render::Agent {
+        name: agent,
+        files,
+        keys: &keys,
+        grace_seconds: platform.drain_delay_seconds + platform.drain_timeout_seconds + 10,
+    };
+    Ok(render::agent(env, &agent))
+}
+
+/// Reads an environment's `platform.yaml`, which must fit the pods.
+pub fn read_platform(path: &Path) -> Result<PlatformFile, Error> {
+    let file: PlatformFile = read_yaml(path)?;
+    required(path, &file)?;
+    if file.listen != SocketAddr::from(([0, 0, 0, 0], 8080)) {
+        let why = "listen: must be 0.0.0.0:8080, where the pod's probes and its Service look";
+        return Err(Problem::new(path, why).into());
+    }
+    Ok(file)
+}
+
+/// Kubernetes takes the last value of a variable that is there twice.
+fn check_variables(env: &Environment, keys: &BTreeSet<String>) -> Result<(), Error> {
+    let mut twice = Vec::new();
+    for key in keys {
+        if env.file.env.contains_key(key) {
+            twice.push(format!(
+                "{key} is set twice: as a key in models.yaml, tools.yaml or platform.yaml and in `env` in environment.yaml"
+            ));
+        } else if OWN_VARIABLES.contains(&key.as_str()) {
+            twice.push(format!("{key} is a variable that the platform sets itself"));
+        }
+    }
+    if twice.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Setup(twice.join("\n")))
+}
+
+fn to_json(record: &Record) -> Result<Vec<u8>, Error> {
+    let mut text = serde_json::to_vec_pretty(record).map_err(Error::runtime)?;
+    text.push(b'\n');
+    Ok(text)
+}
+
+fn sha256(content: &[u8]) -> String {
+    let digest = Sha256::digest(content);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
