@@ -15,6 +15,8 @@ curl -sS -w ' %{http_code}\n' "$SERVICE_URL/readyz"    # 200 ready, 503 starting
 
 **Alert:** `AgentHighErrorRate`
 
+For an agent deployed with Argo CD or Flux, first run `kubectl -n <namespace> describe rollout <agent>-agent`. When it is `Degraded`, or `Paused` for more than 10 minutes, see [Canary Went Back](#canary-went-back) or [Canary Is Paused](#canary-is-paused). When a canary is running and its new pods are the cause, [stop it](DELIVERY.md#go-on-stop-or-go-back).
+
 **Check**
 
 1. Which limit, if any: `sum by (limit) (rate(agent_limit_hits_total[5m]))`.
@@ -35,6 +37,8 @@ curl -sS -w ' %{http_code}\n' "$SERVICE_URL/readyz"    # 200 ready, 503 starting
 ## High Latency
 
 **Alert:** `AgentHighLatency`
+
+First look for a canary, as in [High Error Rate](#high-error-rate).
 
 **Check** a slow trace: is the time in model calls, in tool calls, or in many small steps?
 
@@ -117,15 +121,15 @@ The runner prints the reason to stderr and exits 1.
 
 The Rollout is `Degraded`, and Argo CD or Flux shows the agent as degraded. The old version serves everyone, so users are not affected. The commands need the plugin of Argo Rollouts; [the guide](DELIVERY.md#go-on-stop-or-go-back) has them all.
 
-1. Find the check that failed: `kubectl -n <namespace> get analysisruns`, then `kubectl -n <namespace> describe analysisrun <name>`.
-2. Act on its name:
+1. Find the check that failed: `kubectl -n <namespace> get analysisruns --sort-by=.metadata.creationTimestamp`, then `kubectl -n <namespace> describe analysisrun <name>` for the agent's last one. Its name is `<agent>-agent-<hash>-<revision>-<step>`. The hash is that of the new version, also in its argument `new`. It must be the `Current Pod Hash` that `kubectl -n <namespace> describe rollout <agent>-agent` shows; otherwise this version had no check, and none failed. After a failed check the new pods are gone, and the pods that you see are old ones.
+2. Act on the name of the check:
 
 | Check | Do |
 |---|---|
-| `errors` | Follow [High Error Rate](#high-error-rate) for the runs of the new version: add `revision="<namespace>.<agent>.<hash>"` to the queries. The hash is in the name of its pods. |
-| `slowest-runs` | Follow [High Latency](#high-latency) in the same way. |
+| `errors` | Follow [High Error Rate](#high-error-rate) for the runs of the new version: add `revision="<namespace>.<agent>.<hash>"` to the queries, with the hash from step 1, and set their time to that of the AnalysisRun. They look back 5 minutes, so soon afterwards they are empty. |
+| `slowest-runs` | Follow [High Latency](#high-latency) with the same hash and time. |
 | Any, with `Error` instead of `Failed` | Prometheus did not answer. Repair it. The version may be good. |
-| None failed | See [Agent Does Not Get Ready](#agent-does-not-get-ready). |
+| None failed | A person stopped it, or see [Agent Does Not Get Ready](#agent-does-not-get-ready). |
 
 3. Merge a revert, also when the version is good: Git must say what runs. It takes effect without a canary. To try the version again, merge it again.
 
@@ -133,9 +137,9 @@ The Rollout is `Degraded`, and Argo CD or Flux shows the agent as degraded. The 
 
 The Rollout is `Paused`. For up to 10 minutes after each step this is normal. If it stays, the reason is `InconclusiveAnalysisRun`: the new pods had too few runs to judge.
 
-1. Look at what they had: `sum by (outcome) (agent_runs_total{revision="<namespace>.<agent>.<hash>"})`.
+1. Look at what they had: `sum by (outcome) (agent_runs_total{revision="<namespace>.<agent>.<hash>"})`. The hash is in the name of the agent's last AnalysisRun, as in [Canary Went Back](#canary-went-back).
 2. With a person's approval, go on with `kubectl argo rollouts promote <agent>-agent -n <namespace>`, or merge a revert.
-3. If this agent never has 20 runs in 10 minutes, lower `min-runs` in its `kustomization.yaml`.
+3. The 20 runs must reach the new pods, which at first are one of four. If this agent often has fewer than about 80 runs in 10 minutes, lower `min-runs` in its `kustomization.yaml`.
 
 ## Agent Does Not Get Ready
 
@@ -150,9 +154,9 @@ New pods do not become ready. After 10 minutes the Rollout is `Degraded`; old po
 | `ErrImagePull` or `ImagePullBackOff` | Check the digest in `environment.yaml`, and whether the cluster may pull the image. |
 | `Insufficient cpu` or `memory` | Add nodes, or lower `resources` in the agent's `kustomization.yaml`. |
 
-2. If the container starts and ends, read its log and see [Does Not Start](#does-not-start).
-3. If there are no pods, the GitOps tool has not applied the agent. The tool says why:
-   - Argo CD: `kubectl -n argocd describe application <namespace>.<agent>`
+2. If the container starts and ends, read its log with `kubectl -n <namespace> logs <pod> --previous` and see [Does Not Start](#does-not-start).
+3. If there are no new pods, the GitOps tool has not applied the version. Old pods can still run. The tool says why:
+   - Argo CD: `kubectl -n argocd describe application <namespace>.<agent>`, and `applicationset agents.<namespace>` when there is no such object.
    - Flux: `kubectl -n <namespace> describe kustomizations.kustomize.toolkit.fluxcd.io agent-<agent>`, and `root` when there is no such object.
 
    `not permitted in project` and `forbidden` mean that the agent's folder has an object that agents may not have. Remove it. An `Application` that was refused can take five minutes to go away after its folder is removed.
@@ -188,7 +192,7 @@ For an agent deployed with Argo CD or Flux, the steps are the same for both tool
 
 - *Prompt.* In a clean checkout, run `lab prompt use <agent> <prompt> <old version> --in <env>`, and merge that change. Running pods pick it up, up to three minutes after the tool has applied it.
 - *Anything else, during a canary or after it went back.* Revert the commit in `deploy/<env>/`, and merge it. The old pods are still there and take over at once.
-- *Anything else, after the canary finished.* The same, but the old version is then a new one with its own canary, over 20 minutes. `kubectl argo rollouts promote <agent>-agent -n <namespace> --full` skips it.
+- *Anything else, after the canary finished.* The same, but the old version is then a new one with its own canary, over 20 minutes. `kubectl argo rollouts promote <agent>-agent -n <namespace> --full` skips it. Run it only once `kubectl argo rollouts get rollout <agent>-agent -n <namespace>` shows the new canary: before that it does nothing, but reports success.
 
 For an agent deployed in another way:
 

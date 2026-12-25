@@ -5,6 +5,8 @@ Brings an agent to a cluster through reviewed pull requests, with Argo CD or Flu
 `lab` only writes files. Nothing reaches a cluster until they are merged. What each file holds is in [the contract](DATA_CONTRACTS.md#deployenv).
 
 > This has been tested on kind clusters with Argo CD 3.6.7, Flux 2.10.2, Argo Rollouts 1.11.0 and Prometheus 3.17.0, with a fixed token in place of Google's sign-in. It has not been tried on Google Cloud. It needs a runner later than 0.2.0: older ones do not report the version of their metrics, so every canary pauses.
+>
+> No test on a cluster covers `promote`, `promote --full`, `abort`, an environment without a canary, a private repository, a team folder below the root of its repository, a collector between the agents and Prometheus, or deleting `setup/`.
 
 ## Set up an environment
 
@@ -115,9 +117,11 @@ A change to a prompt that the agent already has reaches the running pods, up to 
 | The slowest runs (95th percentile) take more than 1.5 times as long as those of the old pods | It goes back |
 | No answer from Prometheus, five times in a row | It goes back |
 
-An agent with few users pauses at every canary. Lower the first number, `min-runs`, in its `kustomization.yaml`, or go on by hand. During a canary, requests of one conversation can reach old and new pods.
+The 20 runs must reach the new pods. At first these are one of four, so an agent with fewer than about 80 runs in 10 minutes pauses. Lower the first number, `min-runs`, in its `kustomization.yaml`, or go on by hand. During a canary, requests of one conversation can reach old and new pods.
 
 After a canary went back, Git still has the new version, and the tool shows the agent as degraded. Merge a revert.
+
+**No alert says that a canary is paused or went back**, so someone must watch it after the merge. [The runbook](RUNBOOK.md#canary-went-back) has the steps for both.
 
 ## Change a prompt
 
@@ -141,7 +145,7 @@ These change production, so they need a person's approval. `<ns>` is the environ
 | It is paused, and you are sure of it | `kubectl argo rollouts promote my-bot-agent -n <ns>` |
 | Stop it now | `kubectl argo rollouts abort my-bot-agent -n <ns>`, then merge a revert |
 | It has not finished, or went back | Merge a revert. The old pods are still there, so it takes effect at once |
-| It has finished | Merge a revert, which is a new version with a canary of its own, over 20 minutes. `kubectl argo rollouts promote my-bot-agent -n <ns> --full` skips that |
+| It has finished | Merge a revert, which is a new version with a canary of its own, over 20 minutes. `kubectl argo rollouts promote my-bot-agent -n <ns> --full` skips that, but only once `get rollout` shows the new canary: before that it does nothing, and reports success |
 | Only a prompt is bad | `lab prompt use my-bot main 1 --in production`, and merge it |
 
 A person who changes the cluster by hand sees it undone: the tool restores what Git says.
@@ -169,8 +173,8 @@ After a change of `gitops` or `namespace`, the old root object stays in the clus
 
 So never change `gitops` without `namespace`. These steps follow from the files and the tools' documentation; they have not been tested:
 
-1. Change `environment.yaml`, run `lab env update staging` and the deploys that it prints, and merge.
-2. Apply `setup/`, and create the agents' Secrets in the new namespace.
+1. Install the new tool, if it changes, and [give it access to the repository](#3-give-access-to-the-repository). Change `environment.yaml`: `repository_secret` is only for Flux, so set it for a private repository or remove it. Run `lab env update staging` and the deploys that it prints, and merge.
+2. Apply `setup/`. Create the agents' Secrets in the new namespace and, for Flux, the one that `repository_secret` names. On Google Cloud, bind the service accounts of the new namespace, because the old bindings do not count there.
 3. Wait until every agent is healthy there, and its callers use the new address, `my-bot-agent.<new namespace>`.
 4. Delete the old root object, and wait until the old agents are gone:
    - Argo CD: `kubectl -n argocd delete applicationset agents.<old namespace>`. When its `Application` objects are gone too, `kubectl -n argocd delete appproject agents.<old namespace>`. Not before: without the project, Argo CD cannot delete them.
@@ -198,7 +202,7 @@ It prints the context of `kubectl` first, and stops when there is none. Check it
 
 ## Remove an environment
 
-Remove its agents as above and wait until their pods are gone. Then delete what `setup/` made, which includes the namespace with its Secrets:
+Remove its agents as above and wait until their pods are gone. With Argo CD, also wait until `kubectl -n argocd get applications` shows none whose name starts with `agents-staging.`: the next step deletes the `AppProject`, without which Argo CD cannot delete them. Then delete what `setup/` made, which includes the namespace with its Secrets:
 
 ```bash
 kubectl delete -k deploy/staging/setup
